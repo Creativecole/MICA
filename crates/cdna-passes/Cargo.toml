@@ -1,0 +1,15 @@
+[package]
+name = "cdna-passes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Deterministic register allocation, CFG waitcnt lowering/verification, CDNA hardware hazards, and static safety checks"
+
+[dependencies]
+cdna-isa.workspace = true
+cdna-ir.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "cdna-codegen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Deterministic CDNA compilation pipeline, AMDHSA assembly renderer, and ELF64 code-object emitter"
+
+[dependencies]
+cdna-isa.workspace = true
+cdna-ir.workspace = true
+cdna-passes.workspace = true
+cdna-audit.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

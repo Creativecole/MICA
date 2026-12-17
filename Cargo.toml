@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cdna-isa",
+    "crates/cdna-ir",
+    "crates/cdna-passes",
+    "crates/cdna-codegen",
+    "crates/cdna-audit",
+    "crates/cdna-py",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.86"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+cdna-isa = { path = "crates/cdna-isa", version = "0.1.0" }
+cdna-ir = { path = "crates/cdna-ir", version = "0.1.0" }
+cdna-passes = { path = "crates/cdna-passes", version = "0.1.0" }
+cdna-codegen = { path = "crates/cdna-codegen", version = "0.1.0" }
+cdna-audit = { path = "crates/cdna-audit", version = "0.1.0" }
+pyo3 = { version = "0.24", features = ["abi3-py312"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+debug = 1
+lto = "thin"
+codegen-units = 16

@@ -1,0 +1,24 @@
+[package]
+name = "cdna-py"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Minimal conversion-only PyO3 Python extension for cdna-kit"
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+cdna-isa.workspace = true
+cdna-ir.workspace = true
+cdna-passes.workspace = true
+cdna-codegen.workspace = true
+cdna-audit.workspace = true
+pyo3 = { workspace = true, features = ["generate-import-lib"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
