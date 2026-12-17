@@ -33,6 +33,7 @@ struct ProducerEvent {
     states_elapsed: u32,
     producer_text: String,
     producer_line: Option<usize>,
+    mfma_passes: u8,
     mfma_to_valu: u32,
     mfma_to_ab: u32,
     mfma_to_c: u32,
@@ -256,11 +257,16 @@ fn check_consumer_need(
                 }
             }
             ProducerKind::Mfma => {
-                if spec.is_some_and(|s| s.is_mfma()) {
+                if let Some(cspec) = spec.filter(|s| s.is_mfma()) {
                     if mfma_ab.iter().any(|r| prod.written.contains(r)) {
                         consider(prod.mfma_to_ab, "MFMA_RAW_TO_MFMA_AB", prod);
                     }
-                    if mfma_c.iter().any(|r| prod.written.contains(r)) {
+                    // On CDNA 3 (gfx942) and CDNA 4 (gfx950), same-pass-count MFMA -> MFMA SrcC
+                    // accumulator forwarding is hardware-pipelined (0 manual wait states).
+                    // Mismatched pass counts still require explicit wait states.
+                    if cspec.mfma_passes != prod.mfma_passes
+                        && mfma_c.iter().any(|r| prod.written.contains(r))
+                    {
                         consider(prod.mfma_to_c, "MFMA_RAW_TO_MFMA_C", prod);
                     }
                 } else if reads.iter().any(|r| prod.written.contains(r)) {
@@ -338,6 +344,7 @@ fn record_ir_producer(
                 states_elapsed: 0,
                 producer_text: text,
                 producer_line: line,
+                mfma_passes: 0,
                 mfma_to_valu: 0,
                 mfma_to_ab: 0,
                 mfma_to_c: 0,
@@ -350,6 +357,7 @@ fn record_ir_producer(
                 states_elapsed: 0,
                 producer_text: text,
                 producer_line: line,
+                mfma_passes: s.mfma_passes,
                 mfma_to_valu: u32::from(s.mfma_to_valu_states),
                 mfma_to_ab: u32::from(s.mfma_to_mfma_ab_states),
                 mfma_to_c: u32::from(s.mfma_to_mfma_c_states),
@@ -363,6 +371,7 @@ fn record_ir_producer(
                     states_elapsed: 0,
                     producer_text: text.clone(),
                     producer_line: line,
+                    mfma_passes: 0,
                     mfma_to_valu: 0,
                     mfma_to_ab: 0,
                     mfma_to_c: 0,
@@ -375,6 +384,7 @@ fn record_ir_producer(
                     states_elapsed: 0,
                     producer_text: text.clone(),
                     producer_line: line,
+                    mfma_passes: 0,
                     mfma_to_valu: 0,
                     mfma_to_ab: 0,
                     mfma_to_c: 0,
@@ -390,6 +400,7 @@ fn record_ir_producer(
                     states_elapsed: 0,
                     producer_text: text,
                     producer_line: line,
+                    mfma_passes: 0,
                     mfma_to_valu: 0,
                     mfma_to_ab: 0,
                     mfma_to_c: 0,
@@ -418,6 +429,7 @@ fn record_asm_producer(
                 states_elapsed: 0,
                 producer_text: ins.text.clone(),
                 producer_line: line,
+                mfma_passes: 0,
                 mfma_to_valu: 0,
                 mfma_to_ab: 0,
                 mfma_to_c: 0,
@@ -430,6 +442,7 @@ fn record_asm_producer(
                 states_elapsed: 0,
                 producer_text: ins.text.clone(),
                 producer_line: line,
+                mfma_passes: s.mfma_passes,
                 mfma_to_valu: u32::from(s.mfma_to_valu_states),
                 mfma_to_ab: u32::from(s.mfma_to_mfma_ab_states),
                 mfma_to_c: u32::from(s.mfma_to_mfma_c_states),
@@ -446,6 +459,7 @@ fn record_asm_producer(
                 states_elapsed: 0,
                 producer_text: ins.text.clone(),
                 producer_line: line,
+                mfma_passes: 0,
                 mfma_to_valu: 0,
                 mfma_to_ab: 0,
                 mfma_to_c: 0,

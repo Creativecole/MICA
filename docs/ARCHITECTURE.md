@@ -15,8 +15,9 @@
 4. **Independent Verification & Negative Controls**
    - `cdna_passes::waitcnt::verify_asm_waits` parses rendered `.s` text from scratch with independent physical register FIFO tracking—it shares no state with `lower_waits`.
    - `tests/test_mutants.py` injects real-world CDNA bugs (off-by-one `vmcnt`/`lgkmcnt`, dropped `s_nop 0` after `m0`, unwaited LDS DMA before `s_barrier`, WAW dead load overwrite, 32-bit 4 GiB wraparound, round-toward-zero truncation) to guarantee every detector catches regressions.
-5. **Reversible Binary Codec Law**
-   - Every machine instruction decoded by `cdna_isa::decode_stream` must re-encode via `cdna_isa::encode_instruction` to identical bytes.
+5. **Table-Driven Official ISA Decoding & Round-Trip Law**
+   - `tools/isagen.py` compiles AMD's official MIT-licensed `amdgpu_isa_cdna3.xml` (`gfx942`, 1,487 entries) and `amdgpu_isa_cdna4.xml` (`gfx950`, 1,586 entries) into embedded JSON decode tables in `crates/cdna-isa/data/`.
+   - `cdna_isa::decode_stream_for_target` decodes all 20 CDNA encoding families natively in pure Rust, and every instruction emitted by `cdna_isa::encode_instruction` round-trips through the XML table decoder to identical bytes.
 
 ## Compilation Pipeline
 

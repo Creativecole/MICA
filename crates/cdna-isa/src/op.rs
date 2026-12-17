@@ -332,7 +332,9 @@ pub const OP_TABLE: &[OpSpec] = &[
     ds_op("ds_write2_b64", OpClass::DsWrite, false),
     // --- Vector ALU & Conversions ---
     valu("v_mov_b32", false, false),
+    valu("v_accvgpr_read", false, false),
     valu("v_accvgpr_read_b32", false, false),
+    valu("v_accvgpr_write", false, false),
     valu("v_accvgpr_write_b32", false, false),
     valu("v_add_u32", false, false),
     valu("v_add_co_u32", false, false),
@@ -457,7 +459,121 @@ pub fn lookup_op(raw_mnemonic: &str, has_lds_mod: bool) -> Option<&'static OpSpe
                 .find(|o| o.mnemonic == "global_load_lds_dwordx4");
         }
     }
-    OP_TABLE.iter().find(|o| o.mnemonic == norm)
+    if let Some(exact) = OP_TABLE.iter().find(|o| o.mnemonic == norm) {
+        return Some(exact);
+    }
+
+    // Fallback for any official CDNA 3 / CDNA 4 ISA instruction present in the embedded
+    // AMD XML tables so full-binary decoding classifies every instruction accurately
+    // while still refusing unknown/non-ISA mnemonics.
+    if crate::table_decoder::is_known_isa_mnemonic(norm) {
+        return Some(classify_xml_mnemonic(norm, has_lds_mod));
+    }
+    None
+}
+
+fn classify_xml_mnemonic(norm: &str, has_lds_mod: bool) -> &'static OpSpec {
+    static FALLBACK_DS_READ: OpSpec = ds_op("<ds_read>", OpClass::DsRead, false);
+    static FALLBACK_DS_READ_950: OpSpec = ds_op("<ds_read_gfx950>", OpClass::DsRead, true);
+    static FALLBACK_DS_WRITE: OpSpec = ds_op("<ds_write>", OpClass::DsWrite, false);
+    static FALLBACK_VMEM_LOAD: OpSpec = base_op("<vmem_load>", OpClass::VmemLoad, WaitQueue::Vmcnt);
+    static FALLBACK_VMEM_STORE: OpSpec =
+        base_op("<vmem_store>", OpClass::VmemStore, WaitQueue::Vmcnt);
+    static FALLBACK_VMEM_LDS_DMA: OpSpec = OpSpec {
+        reads_m0: true,
+        ..base_op("<vmem_lds_dma>", OpClass::VmemLdsDma, WaitQueue::Vmcnt)
+    };
+    static FALLBACK_SCRATCH_LOAD: OpSpec =
+        base_op("<scratch_load>", OpClass::ScratchLoad, WaitQueue::Vmcnt);
+    static FALLBACK_SCRATCH_STORE: OpSpec =
+        base_op("<scratch_store>", OpClass::ScratchStore, WaitQueue::Vmcnt);
+    static FALLBACK_SMEM: OpSpec = base_op("<smem>", OpClass::Smem, WaitQueue::Lgkmcnt);
+    static FALLBACK_MFMA_4: OpSpec = mfma("<mfma_4p>", 4, 5, 4, 2, false);
+    static FALLBACK_MFMA_8: OpSpec = mfma("<mfma_8p>", 8, 9, 8, 4, false);
+    static FALLBACK_MFMA_4_950: OpSpec = mfma("<mfma_4p_950>", 4, 5, 4, 2, true);
+    static FALLBACK_MFMA_8_950: OpSpec = mfma("<mfma_8p_950>", 8, 9, 8, 4, true);
+    static FALLBACK_BRANCH: OpSpec = base_op("<branch>", OpClass::Branch, WaitQueue::None);
+    static FALLBACK_ENDPGM: OpSpec = base_op("<endpgm>", OpClass::Endpgm, WaitQueue::None);
+    static FALLBACK_SALU: OpSpec = salu("<salu>", false, false, false);
+    static FALLBACK_SALU_MUL32: OpSpec = salu("<salu_mul32>", false, false, true);
+    static FALLBACK_VALU: OpSpec = valu("<valu>", false, false);
+    static FALLBACK_VALU_TRUNC: OpSpec = valu("<valu_trunc>", false, true);
+
+    let is_950_only = crate::table_decoder::is_gfx950_only_mnemonic(norm);
+
+    if norm.starts_with("ds_write") {
+        return &FALLBACK_DS_WRITE;
+    }
+    if norm.starts_with("ds_") {
+        return if is_950_only {
+            &FALLBACK_DS_READ_950
+        } else {
+            &FALLBACK_DS_READ
+        };
+    }
+    if norm.starts_with("scratch_load") {
+        return &FALLBACK_SCRATCH_LOAD;
+    }
+    if norm.starts_with("scratch_store") || norm.starts_with("scratch_") {
+        return &FALLBACK_SCRATCH_STORE;
+    }
+    if norm.starts_with("buffer_load")
+        || norm.starts_with("global_load")
+        || norm.starts_with("flat_load")
+        || norm.starts_with("tbuffer_load")
+    {
+        if has_lds_mod || norm.contains("_lds") {
+            return &FALLBACK_VMEM_LDS_DMA;
+        }
+        return &FALLBACK_VMEM_LOAD;
+    }
+    if norm.starts_with("buffer_")
+        || norm.starts_with("global_")
+        || norm.starts_with("flat_")
+        || norm.starts_with("tbuffer_")
+    {
+        return &FALLBACK_VMEM_STORE;
+    }
+    if norm.starts_with("s_load_")
+        || norm.starts_with("s_buffer_load_")
+        || norm.starts_with("s_store_")
+        || norm.starts_with("s_buffer_store_")
+        || norm.starts_with("s_atomic_")
+        || norm.starts_with("s_dcache_")
+        || norm.starts_with("s_mem")
+    {
+        return &FALLBACK_SMEM;
+    }
+    if norm.starts_with("v_mfma_") || norm.starts_with("v_smfmac_") {
+        let is_8pass = norm.contains("_32x32x") || norm.contains("_16x16x4_f64");
+        return match (is_8pass, is_950_only) {
+            (true, true) => &FALLBACK_MFMA_8_950,
+            (true, false) => &FALLBACK_MFMA_8,
+            (false, true) => &FALLBACK_MFMA_4_950,
+            (false, false) => &FALLBACK_MFMA_4,
+        };
+    }
+    if norm.starts_with("s_cbranch_")
+        || norm == "s_branch"
+        || norm.starts_with("s_setpc_")
+        || norm.starts_with("s_swappc_")
+        || norm.starts_with("s_call_")
+    {
+        return &FALLBACK_BRANCH;
+    }
+    if norm.starts_with("s_endpgm") {
+        return &FALLBACK_ENDPGM;
+    }
+    if norm.starts_with("s_") {
+        if norm.starts_with("s_mulk_i32") {
+            return &FALLBACK_SALU_MUL32;
+        }
+        return &FALLBACK_SALU;
+    }
+    if norm.starts_with("v_cvt_pkrtz_") {
+        return &FALLBACK_VALU_TRUNC;
+    }
+    &FALLBACK_VALU
 }
 
 #[cfg(test)]

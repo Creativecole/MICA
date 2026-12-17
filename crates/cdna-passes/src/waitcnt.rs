@@ -605,6 +605,25 @@ fn physical_rw_sets(
 ) -> (Vec<PhysReg>, Vec<PhysReg>) {
     let mut writes = Vec::new();
     let mut reads = Vec::new();
+    let mnem = ins.mnemonic.as_str();
+
+    // Scalar comparisons, register-side-effect ops, and non-writing SOPP/SOPK ops read all operands.
+    if mnem.starts_with("s_cmp_")
+        || mnem.starts_with("s_cmpk_")
+        || mnem.starts_with("s_bitcmp")
+        || mnem.starts_with("s_setreg_")
+        || mnem.starts_with("s_sendmsg")
+        || matches!(
+            mnem,
+            "s_setprio" | "s_clause" | "s_sleep" | "s_trap" | "s_sethalt" | "s_setkill"
+        )
+    {
+        for op in &ins.operands {
+            expand_phys(op, &mut reads);
+        }
+        return (writes, reads);
+    }
+
     match class {
         Some(
             OpClass::VmemStore | OpClass::DsWrite | OpClass::ScratchStore | OpClass::VmemLdsDma,
@@ -626,8 +645,16 @@ fn physical_rw_sets(
             }
         }
         _ => {
+            let is_rmw = mnem.starts_with("s_addk_")
+                || mnem.starts_with("s_mulk_")
+                || mnem.starts_with("v_fmac_")
+                || mnem.starts_with("v_mac_")
+                || mnem.starts_with("v_dot");
             if let Some(op0) = ins.operands.first() {
                 expand_phys(op0, &mut writes);
+                if is_rmw {
+                    expand_phys(op0, &mut reads);
+                }
             }
             for op in ins.operands.iter().skip(1) {
                 expand_phys(op, &mut reads);

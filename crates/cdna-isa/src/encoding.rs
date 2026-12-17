@@ -19,7 +19,7 @@ pub struct CodecError {
 }
 
 impl CodecError {
-    fn new(offset: Option<usize>, msg: impl Into<String>) -> Self {
+    pub(crate) fn new(offset: Option<usize>, msg: impl Into<String>) -> Self {
         Self {
             offset,
             message: msg.into(),
@@ -139,8 +139,8 @@ pub fn encode_instruction(
         "s_add_u32" => encode_sop2(0x00, ins),
         "s_sub_u32" => encode_sop2(0x01, ins),
         "s_addc_u32" => encode_sop2(0x04, ins),
-        "s_and_b32" => encode_sop2(0x0E, ins),
-        "s_or_b32" => encode_sop2(0x10, ins),
+        "s_and_b32" => encode_sop2(0x0C, ins),
+        "s_or_b32" => encode_sop2(0x0E, ins),
         "s_lshl_b32" => encode_sop2(0x1C, ins),
         "s_lshr_b32" => encode_sop2(0x1E, ins),
         "s_mul_i32" => encode_sop2(0x24, ins),
@@ -163,7 +163,7 @@ pub fn encode_instruction(
         "ds_write_b128" => encode_ds(0xDF, ins, true),
         "ds_read_b32" => encode_ds(0x36, ins, false),
         "ds_read_b64" => encode_ds(0x76, ins, false),
-        "ds_read_b128" => encode_ds(0xFE, ins, false),
+        "ds_read_b128" => encode_ds(0xFF, ins, false),
 
         // --- VOP1 (bits [31:25] = 0b0111111 = 0x3F, vdst [24:17], op [16:9], src0 [8:0]) ---
         "v_mov_b32" | "v_mov_b32_e32" => encode_vop1(0x01, ins),
@@ -182,11 +182,11 @@ pub fn encode_instruction(
         "v_xor_b32" | "v_xor_b32_e32" => encode_vop2(0x15, ins),
         "v_add_u32" | "v_add_u32_e32" => encode_vop2(0x34, ins),
 
-        // --- VOP3P-ACCVGPR & MFMA (64-bit, bits [31:26] = 0b110100 = 0x34) ---
-        "v_accvgpr_read_b32" => encode_accvgpr_read(ins),
-        "v_mfma_f32_16x16x16_bf16" => encode_mfma(0x4D, ins),
-        "v_mfma_f32_32x32x8_bf16" => encode_mfma(0x4C, ins),
-        "v_mfma_f32_16x16x32_fp8_fp8" => encode_mfma(0x74, ins),
+        // --- VOP3P-ACCVGPR & MFMA (64-bit, bits [31:23] = 0b110100111 = 0x1A7) ---
+        "v_accvgpr_read" | "v_accvgpr_read_b32" => encode_accvgpr_read(ins),
+        "v_mfma_f32_32x32x8_bf16" => encode_mfma(0x60, ins),
+        "v_mfma_f32_16x16x16_bf16" => encode_mfma(0x61, ins),
+        "v_mfma_f32_16x16x32_fp8_fp8" => encode_mfma(0x73, ins),
 
         other => Err(CodecError::new(
             None,
@@ -195,342 +195,11 @@ pub fn encode_instruction(
     }
 }
 
-/// Decodes a slice of CDNA3/CDNA4 machine code bytes into canonical instructions,
-/// verifying the round-trip law on every decoded instruction.
+/// Decodes a slice of CDNA 3 (`gfx942`) machine-code bytes via the XML table decoder.
+///
+/// For explicit CDNA 4 (`gfx950`) decoding, call [`crate::decode_stream_for_target`].
 pub fn decode_stream(bytes: &[u8]) -> Result<Vec<DecodedWord>, CodecError> {
-    if bytes.len() % 4 != 0 {
-        return Err(CodecError::new(
-            Some(bytes.len()),
-            "code byte stream length must be a multiple of 4",
-        ));
-    }
-    let mut out = Vec::new();
-    let mut off = 0usize;
-
-    while off < bytes.len() {
-        let w0 = u32::from_le_bytes(bytes[off..off + 4].try_into().expect("4 bytes"));
-        // Stop at trailing s_code_end padding (0xBF9F0000) used between functions in ELF objects.
-        if w0 == 0xBF9F_0000 {
-            break;
-        }
-        let (size, text) = decode_one(bytes, off, w0)?;
-        out.push(DecodedWord {
-            offset: off,
-            size,
-            text,
-        });
-        off += size;
-    }
-
-    Ok(out)
-}
-
-fn decode_one(bytes: &[u8], off: usize, w0: u32) -> Result<(usize, String), CodecError> {
-    // 1. SOPP: bits [31:23] == 0x17F
-    if (w0 >> 23) == 0x17F {
-        let op = (w0 >> 16) & 0x7F;
-        let simm = (w0 & 0xFFFF) as u16;
-        let text = match op {
-            0x00 => format!("s_nop {simm}"),
-            0x01 => "s_endpgm".to_owned(),
-            0x02 => format_branch("s_branch", off, simm as i16),
-            0x04 => format_branch("s_cbranch_scc0", off, simm as i16),
-            0x05 => format_branch("s_cbranch_scc1", off, simm as i16),
-            0x06 => format_branch("s_cbranch_vccz", off, simm as i16),
-            0x07 => format_branch("s_cbranch_vccnz", off, simm as i16),
-            0x08 => format_branch("s_cbranch_execz", off, simm as i16),
-            0x09 => format_branch("s_cbranch_execnz", off, simm as i16),
-            0x0A => "s_barrier".to_owned(),
-            0x0C => {
-                let (vm, exp, lgkm) = decode_waitcnt_simm16(simm);
-                let mut parts = Vec::new();
-                if let Some(v) = vm {
-                    parts.push(format!("vmcnt({v})"));
-                }
-                if let Some(e) = exp {
-                    parts.push(format!("expcnt({e})"));
-                }
-                if let Some(l) = lgkm {
-                    parts.push(format!("lgkmcnt({l})"));
-                }
-                if parts.is_empty() {
-                    format!("s_waitcnt {simm:#x}")
-                } else {
-                    format!("s_waitcnt {}", parts.join(" "))
-                }
-            }
-            _ => {
-                return Err(CodecError::new(
-                    Some(off),
-                    format!("unsupported SOPP opcode {op:#x} (word {w0:#010x})"),
-                ))
-            }
-        };
-        return Ok((4, text));
-    }
-
-    // 2. SOP1: bits [31:23] == 0x17D
-    if (w0 >> 23) == 0x17D {
-        let sdst = ((w0 >> 16) & 0x7F) as u8;
-        let op = ((w0 >> 8) & 0xFF) as u8;
-        let ssrc0 = (w0 & 0xFF) as u8;
-        let (size, src_txt) = decode_ssrc(bytes, off, ssrc0, 4)?;
-        let dst_txt = decode_sdst(sdst, off)?;
-        let mnem = match op {
-            0x00 => "s_mov_b32",
-            _ => {
-                return Err(CodecError::new(
-                    Some(off),
-                    format!("unsupported SOP1 opcode {op:#x}"),
-                ))
-            }
-        };
-        return Ok((size, format!("{mnem} {dst_txt}, {src_txt}")));
-    }
-
-    // 2.5. SMEM (64-bit): bits [31:26] == 0x30
-    if (w0 >> 26) == 0x30 {
-        let w1 = read_w1(bytes, off)?;
-        let op = (w0 >> 18) & 0xFF;
-        let sdata = (w0 >> 6) & 0x7F;
-        let sbase = (w0 & 0x3F) * 2;
-        let offset = w1 & 0x001F_FFFF;
-        let (mnem, dwords) = match op {
-            0x00 => ("s_load_dword", 1u32),
-            0x01 => ("s_load_dwordx2", 2u32),
-            0x02 => ("s_load_dwordx4", 4u32),
-            _ => {
-                return Err(CodecError::new(
-                    Some(off),
-                    format!("unsupported SMEM opcode {op:#x}"),
-                ))
-            }
-        };
-        let dst_txt = fmt_reg('s', sdata, dwords);
-        let base_txt = fmt_reg('s', sbase, 2);
-        return Ok((8, format!("{mnem} {dst_txt}, {base_txt}, {offset:#x}")));
-    }
-
-    // 3. MUBUF (64-bit): bits [31:26] == 0x38
-    if (w0 >> 26) == 0x38 {
-        let w1 = read_w1(bytes, off)?;
-        let offset = w0 & 0x0FFF;
-        let offen = (w0 >> 12) & 1 != 0;
-        let idxen = (w0 >> 13) & 1 != 0;
-        let glc = (w0 >> 14) & 1 != 0;
-        let lds = (w0 >> 16) & 1 != 0;
-        let slc = (w0 >> 17) & 1 != 0;
-        let op = (w0 >> 18) & 0x7F;
-        let vaddr = w1 & 0xFF;
-        let vdata = (w1 >> 8) & 0xFF;
-        let srsrc = ((w1 >> 16) & 0x1F) * 4;
-        let soffset = ((w1 >> 24) & 0xFF) as u8;
-
-        let (mnem, dwords) = match op {
-            0x14 => ("buffer_load_dword", 1u32),
-            0x17 => ("buffer_load_dwordx4", 4u32),
-            0x1C => ("buffer_store_dword", 1u32),
-            0x1F => ("buffer_store_dwordx4", 4u32),
-            _ => {
-                return Err(CodecError::new(
-                    Some(off),
-                    format!("unsupported MUBUF opcode {op:#x}"),
-                ))
-            }
-        };
-        let soff_txt = decode_inline_ssrc(soffset, off)?;
-        let mut mods = Vec::new();
-        if idxen {
-            mods.push("idxen".to_owned());
-        }
-        if offen {
-            mods.push("offen".to_owned());
-        }
-        if offset != 0 {
-            mods.push(format!("offset:{offset}"));
-        }
-        if glc {
-            mods.push("glc".to_owned());
-        }
-        if slc {
-            mods.push("slc".to_owned());
-        }
-        if lds {
-            mods.push("lds".to_owned());
-        }
-        let mod_suffix = if mods.is_empty() {
-            String::new()
-        } else {
-            format!(" {}", mods.join(" "))
-        };
-        let text = if lds {
-            format!(
-                "{mnem} v{vaddr}, s[{srsrc}:{}], {soff_txt}{mod_suffix}",
-                srsrc + 3
-            )
-        } else {
-            let vdata_txt = fmt_reg('v', vdata, dwords);
-            format!(
-                "{mnem} {vdata_txt}, v{vaddr}, s[{srsrc}:{}], {soff_txt}{mod_suffix}",
-                srsrc + 3
-            )
-        };
-        return Ok((8, text));
-    }
-
-    // 4. DS (64-bit): bits [31:26] == 0x36
-    if (w0 >> 26) == 0x36 {
-        let w1 = read_w1(bytes, off)?;
-        let offset0 = w0 & 0xFF;
-        let offset1 = (w0 >> 8) & 0xFF;
-        let offset16 = offset0 | (offset1 << 8);
-        let op = (w0 >> 17) & 0xFF;
-        let addr = w1 & 0xFF;
-        let data0 = (w1 >> 8) & 0xFF;
-        let vdst = (w1 >> 24) & 0xFF;
-        let off_mod = if offset16 != 0 {
-            format!(" offset:{offset16}")
-        } else {
-            String::new()
-        };
-        let text = match op {
-            0x0D => format!("ds_write_b32 v{addr}, v{data0}{off_mod}"),
-            0x4D => format!("ds_write_b64 v{addr}, {}{off_mod}", fmt_reg('v', data0, 2)),
-            0xDF => format!("ds_write_b128 v{addr}, {}{off_mod}", fmt_reg('v', data0, 4)),
-            0x36 => format!("ds_read_b32 v{vdst}, v{addr}{off_mod}"),
-            0x76 => format!("ds_read_b64 {}, v{addr}{off_mod}", fmt_reg('v', vdst, 2)),
-            0xFE => format!("ds_read_b128 {}, v{addr}{off_mod}", fmt_reg('v', vdst, 4)),
-            _ => {
-                return Err(CodecError::new(
-                    Some(off),
-                    format!("unsupported DS opcode {op:#x}"),
-                ))
-            }
-        };
-        return Ok((8, text));
-    }
-
-    // 5. VOP3P-MFMA / ACCVGPR (64-bit): bits [31:26] == 0x34
-    if (w0 >> 26) == 0x34 {
-        let w1 = read_w1(bytes, off)?;
-        let op = (w0 >> 16) & 0x7F;
-        let vdst = w0 & 0xFF;
-        let acc_cd = (w0 >> 15) & 1 != 0;
-        let src0 = w1 & 0x1FF;
-        let src1 = (w1 >> 9) & 0x1FF;
-        let src2 = (w1 >> 18) & 0x1FF;
-        if op == 0x58 {
-            let asrc = src0.saturating_sub(256);
-            return Ok((8, format!("v_accvgpr_read_b32 v{vdst}, a{asrc}")));
-        }
-        let (mnem, dst_cnt, ab_cnt) = match op {
-            0x4D => ("v_mfma_f32_16x16x16_bf16", 4u32, 2u32),
-            0x4C => ("v_mfma_f32_32x32x8_bf16", 16u32, 2u32),
-            0x74 => ("v_mfma_f32_16x16x32_fp8_fp8", 4u32, 2u32),
-            _ => {
-                return Err(CodecError::new(
-                    Some(off),
-                    format!("unsupported VOP3P-MFMA opcode {op:#x}"),
-                ))
-            }
-        };
-        let d_file = if acc_cd { 'a' } else { 'v' };
-        let dst_txt = fmt_reg(d_file, vdst, dst_cnt);
-        let a_txt = fmt_reg('v', src0.saturating_sub(256), ab_cnt);
-        let b_txt = fmt_reg('v', src1.saturating_sub(256), ab_cnt);
-        let c_txt = if src2 >= 256 {
-            fmt_reg(d_file, src2 - 256, dst_cnt)
-        } else {
-            format!("{src2}")
-        };
-        return Ok((8, format!("{mnem} {dst_txt}, {a_txt}, {b_txt}, {c_txt}")));
-    }
-
-    // 6. SOP2: bits [31:30] == 0b10 (and not SOP1/SOPP/SOPK/SOPC)
-    if (w0 >> 30) == 0b10 {
-        let op = (w0 >> 23) & 0x7F;
-        let sdst = ((w0 >> 16) & 0x7F) as u8;
-        let ssrc1 = ((w0 >> 8) & 0xFF) as u8;
-        let ssrc0 = (w0 & 0xFF) as u8;
-        let mnem = match op {
-            0x00 => "s_add_u32",
-            0x01 => "s_sub_u32",
-            0x04 => "s_addc_u32",
-            0x0E => "s_and_b32",
-            0x10 => "s_or_b32",
-            0x1C => "s_lshl_b32",
-            0x1E => "s_lshr_b32",
-            0x24 => "s_mul_i32",
-            0x2C => "s_mul_hi_u32",
-            _ => {
-                return Err(CodecError::new(
-                    Some(off),
-                    format!("unsupported SOP2 opcode {op:#x}"),
-                ))
-            }
-        };
-        let dst_txt = decode_sdst(sdst, off)?;
-        let (size0, s0_txt) = decode_ssrc(bytes, off, ssrc0, 4)?;
-        let (size, s1_txt) = if ssrc1 == 255 {
-            decode_ssrc(bytes, off, ssrc1, size0)?
-        } else {
-            (size0, decode_inline_ssrc(ssrc1, off)?)
-        };
-        return Ok((size, format!("{mnem} {dst_txt}, {s0_txt}, {s1_txt}")));
-    }
-
-    // 7. VOP1: bits [31:25] == 0x3F
-    if (w0 >> 25) == 0x3F {
-        let vdst = (w0 >> 17) & 0xFF;
-        let op = (w0 >> 9) & 0xFF;
-        let src0 = (w0 & 0x1FF) as u16;
-        let mnem = match op {
-            0x01 => "v_mov_b32",
-            0x08 => "v_cvt_i32_f32",
-            0x1E => "v_rndne_f32",
-            0x20 => "v_exp_f32",
-            0x22 => "v_rcp_f32",
-            _ => {
-                return Err(CodecError::new(
-                    Some(off),
-                    format!("unsupported VOP1 opcode {op:#x}"),
-                ))
-            }
-        };
-        let (size, src_txt) = decode_vsrc9(bytes, off, src0)?;
-        return Ok((size, format!("{mnem} v{vdst}, {src_txt}")));
-    }
-
-    // 8. VOP2: bit [31] == 0
-    if (w0 >> 31) == 0 {
-        let op = (w0 >> 25) & 0x3F;
-        let vdst = (w0 >> 17) & 0xFF;
-        let vsrc1 = (w0 >> 9) & 0xFF;
-        let src0 = (w0 & 0x1FF) as u16;
-        let mnem = match op {
-            0x01 => "v_add_f32",
-            0x05 => "v_mul_f32",
-            0x06 => "v_mul_i32_i24",
-            0x10 => "v_lshrrev_b32",
-            0x12 => "v_lshlrev_b32",
-            0x13 => "v_and_b32",
-            0x15 => "v_xor_b32",
-            0x34 => "v_add_u32",
-            _ => {
-                return Err(CodecError::new(
-                    Some(off),
-                    format!("unsupported VOP2 opcode {op:#x}"),
-                ))
-            }
-        };
-        let (size, src0_txt) = decode_vsrc9(bytes, off, src0)?;
-        return Ok((size, format!("{mnem} v{vdst}, {src0_txt}, v{vsrc1}")));
-    }
-
-    Err(CodecError::new(
-        Some(off),
-        format!("unsupported instruction word {w0:#010x}"),
-    ))
+    crate::table_decoder::decode_stream_for_target(bytes, crate::target::Target::Gfx942)
 }
 
 fn sopp(op: u32, simm16: u16) -> Vec<u8> {
@@ -716,7 +385,7 @@ fn encode_accvgpr_read(ins: &ParsedInstruction) -> Result<Vec<u8>, CodecError> {
         }) if *start <= 255 => u32::from(*start) + 256,
         _ => return Err(CodecError::new(None, "v_accvgpr_read_b32 src must be AGPR")),
     };
-    let w0: u32 = (0x34 << 26) | (0x58 << 16) | (vdst & 0xFF);
+    let w0: u32 = (0x1A7 << 23) | (0x58 << 16) | (vdst & 0xFF);
     let w1: u32 = asrc & 0x1FF;
     let mut out = Vec::with_capacity(8);
     out.extend_from_slice(&w0.to_le_bytes());
@@ -745,7 +414,7 @@ fn encode_mfma(op: u32, ins: &ParsedInstruction) -> Result<Vec<u8>, CodecError> 
         Some(ParsedOperand::Int(0)) => 128,
         _ => return Err(CodecError::new(None, "MFMA src2 must be register or 0")),
     };
-    let w0: u32 = (0x34 << 26) | ((op & 0x7F) << 16) | (u32::from(acc_cd) << 15) | (dst & 0xFF);
+    let w0: u32 = (0x1A7 << 23) | ((op & 0x7F) << 16) | (u32::from(acc_cd) << 15) | (dst & 0xFF);
     let w1: u32 = ((c & 0x1FF) << 18) | ((b & 0x1FF) << 9) | (a & 0x1FF);
     let mut out = Vec::with_capacity(8);
     out.extend_from_slice(&w0.to_le_bytes());
@@ -821,83 +490,6 @@ fn encode_vsrc9(op: Option<&ParsedOperand>) -> Result<(u16, Option<u32>), CodecE
             Ok((u16::from(s), lit))
         }
     }
-}
-
-fn read_w1(bytes: &[u8], off: usize) -> Result<u32, CodecError> {
-    bytes
-        .get(off + 4..off + 8)
-        .map(|s| u32::from_le_bytes(s.try_into().expect("4 bytes")))
-        .ok_or_else(|| CodecError::new(Some(off), "truncated 64-bit instruction"))
-}
-
-fn decode_sdst(code: u8, off: usize) -> Result<String, CodecError> {
-    match code {
-        0..=105 => Ok(format!("s{code}")),
-        106 => Ok("vcc_lo".to_owned()),
-        107 => Ok("vcc_hi".to_owned()),
-        124 => Ok("m0".to_owned()),
-        126 => Ok("exec_lo".to_owned()),
-        127 => Ok("exec_hi".to_owned()),
-        _ => Err(CodecError::new(
-            Some(off),
-            format!("invalid sdst code {code}"),
-        )),
-    }
-}
-
-fn decode_inline_ssrc(code: u8, off: usize) -> Result<String, CodecError> {
-    match code {
-        0..=105 => Ok(format!("s{code}")),
-        106 => Ok("vcc_lo".to_owned()),
-        107 => Ok("vcc_hi".to_owned()),
-        124 => Ok("m0".to_owned()),
-        126 => Ok("exec_lo".to_owned()),
-        127 => Ok("exec_hi".to_owned()),
-        128..=192 => Ok(format!("{}", i32::from(code) - 128)),
-        193..=208 => Ok(format!("{}", -(i32::from(code) - 192))),
-        _ => Err(CodecError::new(
-            Some(off),
-            format!("unsupported scalar source code {code}"),
-        )),
-    }
-}
-
-fn decode_ssrc(
-    bytes: &[u8],
-    off: usize,
-    code: u8,
-    cur_size: usize,
-) -> Result<(usize, String), CodecError> {
-    if code == 255 {
-        let lit = bytes
-            .get(off + cur_size..off + cur_size + 4)
-            .map(|s| u32::from_le_bytes(s.try_into().expect("4 bytes")))
-            .ok_or_else(|| CodecError::new(Some(off), "truncated 32-bit literal"))?;
-        Ok((cur_size + 4, format!("{lit:#x}")))
-    } else {
-        Ok((cur_size, decode_inline_ssrc(code, off)?))
-    }
-}
-
-fn decode_vsrc9(bytes: &[u8], off: usize, code: u16) -> Result<(usize, String), CodecError> {
-    if code >= 256 {
-        Ok((4, format!("v{}", code - 256)))
-    } else {
-        decode_ssrc(bytes, off, code as u8, 4)
-    }
-}
-
-fn fmt_reg(file: char, start: u32, count: u32) -> String {
-    if count <= 1 {
-        format!("{file}{start}")
-    } else {
-        format!("{file}[{start}:{}]", start + count - 1)
-    }
-}
-
-fn format_branch(mnem: &str, off: usize, rel_dwords: i16) -> String {
-    let target = (off as i64) + 4 + (i64::from(rel_dwords) * 4);
-    format!("{mnem} .L{target:x}")
 }
 
 #[cfg(test)]

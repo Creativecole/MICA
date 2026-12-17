@@ -5,7 +5,7 @@
 use cdna_ir::Diag;
 use cdna_isa::{
     asm::{parse_asm, AsmItem},
-    decode_stream, lookup_op, OpClass, Residency, Target,
+    decode_stream_for_target, lookup_op, OpClass, Residency, Target,
 };
 use cdna_passes::{
     checks::{audit_asm_static, StaticAuditOptions},
@@ -128,7 +128,7 @@ pub fn audit_code_object(
                 .ok()
         });
 
-        match decode_stream(&k.code_bytes) {
+        match decode_stream_for_target(&k.code_bytes, obj.target) {
             Ok(words) => {
                 // Reconstruct label-annotated assembly text with byte offsets preserved.
                 let mut targets = std::collections::BTreeSet::new();

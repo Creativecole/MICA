@@ -8,6 +8,7 @@ description = "AMD CDNA 3 (gfx942) and CDNA 4 (gfx950) target specs, instruction
 
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

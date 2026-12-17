@@ -26,8 +26,10 @@ fn residency_json(
 }
 
 #[pyfunction]
-fn decode_machine_bytes(bytes: &[u8]) -> PyResult<Vec<(usize, usize, String)>> {
-    let words = cdna_isa::decode_stream(bytes).map_err(to_py_err)?;
+#[pyo3(signature = (bytes, target = "gfx942"))]
+fn decode_machine_bytes(bytes: &[u8], target: &str) -> PyResult<Vec<(usize, usize, String)>> {
+    let t = parse_target(target)?;
+    let words = cdna_isa::decode_stream_for_target(bytes, t).map_err(to_py_err)?;
     Ok(words
         .into_iter()
         .map(|w| (w.offset, w.size, w.text))

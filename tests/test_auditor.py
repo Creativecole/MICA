@@ -73,3 +73,72 @@ gemm_v3_swizzle_db,3648,15433140,2158000000,0,801000,199000,23600,100000
     assert s.lds_bank_conflicts == 0.0
     assert 91.0 < s.xdl_pipe_busy_pct < 93.0
     assert 79.0 < s.l2_hit_rate_pct < 81.0
+
+
+def test_flydsl_inline_asm_scanner_flags_m0_hazard_and_passes_fixed_version(tmp_path) -> None:
+    import json
+    from cdna_kit import audit_path, scan_flydsl_source
+
+    buggy_py = '''
+def emit_dma(rsrc, lds_ptr, global_offset, bits):
+    llvm.InlineAsmOp(
+        None,
+        [lds_ptr, global_offset, rsrc],
+        "s_mov_b32 m0, $0\\n\\tbuffer_load_dwordx4 $1, $2, 0 offen " + bits + " lds",
+        "s,v,s",
+        has_side_effects=True,
+    )
+'''
+    fixed_py = '''
+def emit_dma(rsrc, lds_ptr, global_offset, pol):
+    llvm.InlineAsmOp(
+        None,
+        [lds_ptr, global_offset, rsrc],
+        f"s_mov_b32 m0, $0\\n\\ts_nop 0\\n\\tbuffer_load_dwordx4 $1, $2, 0 offen {pol} lds",
+        "s,v,s",
+        has_side_effects=True,
+    )
+'''
+    bad_reps = scan_flydsl_source(buggy_py, source_name="buggy.py", target="gfx942")
+    assert len(bad_reps) == 1
+    assert any(
+        f["kind"] == "Hazard" and "SALU_WRITE_M0_TO_LDS_DMA" in f["message"]
+        for f in bad_reps[0]["findings"]
+    )
+
+    good_reps = scan_flydsl_source(fixed_py, source_name="fixed.py", target="gfx942")
+    assert len(good_reps) == 1
+    assert good_reps[0]["findings"] == []
+
+    # Also test AKLR-style JSON kernel package + batch directory scanning.
+    pkg = {
+        "kernel": {
+            "targets": ["gfx942"],
+            "sources": [{"path": "kernel.py", "content": buggy_py}],
+        }
+    }
+    (tmp_path / "sample.json").write_text(json.dumps(pkg), encoding="utf-8")
+    co_bytes = compile(build_gemm_v2_lds_mfma(target="gfx942"), insert_hazards=True).emit_co()
+    (tmp_path / "clean.co").write_bytes(co_bytes)
+
+    dir_reps = audit_path(tmp_path, scan_flydsl=True)
+    assert len(dir_reps) == 2
+    assert any(r["source_file"] == "clean.co" and r["decoded_ok"] for r in dir_reps)
+    assert any(
+        r["source_file"] == "sample.json"
+        and any("SALU_WRITE_M0_TO_LDS_DMA" in f["message"] for f in r["findings"])
+        for r in dir_reps
+    )
+
+
+def test_xml_table_decoder_decodes_cdna4_instructions_directly() -> None:
+    import struct
+    from cdna_kit import _native
+
+    # Real CDNA 4 words: v_mfma_f32_32x32x64_f8f6f4 + ds_read_b128
+    blob = struct.pack("<IIII", 0xD3AE_0034, 0x0202_0914, 0xD9FE_0200, 0x2400_00DA)
+    decoded = _native.decode_machine_bytes(blob, "gfx950")
+    assert len(decoded) == 2
+    assert decoded[0][2].startswith("v_mfma_f32_32x32x64_f8f6f4 ")
+    assert decoded[1][2].startswith("ds_read_b128 ")
+
