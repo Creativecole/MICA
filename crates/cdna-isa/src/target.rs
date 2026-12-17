@@ -7,7 +7,7 @@ use std::fmt;
 /// Supported AMD CDNA GPU architectures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Target {
-    /// CDNA 3 architecture (AMD Instinct MI300X / MI325X, `EF_AMDGPU_MACH = 0x42`).
+    /// CDNA 3 architecture (AMD Instinct MI300X / MI325X, `EF_AMDGPU_MACH = 0x4C`).
     Gfx942,
     /// CDNA 4 architecture (AMD Instinct MI350X / MI355X, `EF_AMDGPU_MACH = 0x4F`).
     Gfx950,
@@ -28,10 +28,10 @@ impl Target {
     /// Resolves a target from the low 8 bits (`EF_AMDGPU_MACH`) of ELF `e_flags`.
     pub fn from_elf_mach(mach: u32) -> Result<Self, String> {
         match mach & 0xFF {
-            0x42 => Ok(Self::Gfx942),
+            0x4C => Ok(Self::Gfx942),
             0x4F => Ok(Self::Gfx950),
             other => Err(format!(
-                "unsupported ELF EF_AMDGPU_MACH {other:#04x}: expected 0x42 (gfx942) or 0x4f (gfx950)"
+                "unsupported ELF EF_AMDGPU_MACH {other:#04x}: expected 0x4c (gfx942) or 0x4f (gfx950)"
             )),
         }
     }
@@ -55,7 +55,7 @@ impl Target {
     /// ELF `e_flags` value (`EF_AMDGPU_MACH` | `EF_AMDGPU_GENERIC_VERSION_V` code object v5).
     pub const fn elf_flags(self) -> u32 {
         match self {
-            Self::Gfx942 => 0x0000_0542,
+            Self::Gfx942 => 0x0000_054C,
             Self::Gfx950 => 0x0000_054F,
         }
     }
