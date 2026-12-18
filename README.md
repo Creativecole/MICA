@@ -200,7 +200,7 @@ See the [architecture](docs/ARCHITECTURE.md) and [profiling plan](docs/ROOFLINE_
 
 ## Acknowledgments
 
-The idea for MICA grew out of exploring [rumisle/thin](https://github.com/rumisle/thin) and its instruction-level approach to GPU programming.
+Inspired by [rumisle/thin](https://github.com/rumisle/thin).
 
 ## License
 
