@@ -1,0 +1,380 @@
+//! Deterministic compilation pipeline:
+//!
+//! 1. Build immutable CFG [`Snapshot`] and validate labels/branches.
+//! 2. Lower explicit [`mica_ir::WaitTarget`] directives into minimal exact `s_waitcnt` counts.
+//! 3. Allocate aligned physical registers (`v`, `s`, `a`) with peak pressure reporting.
+//! 4. Insert minimal `s_nop` hardware wait-state padding (never reordering instructions).
+//! 5. Run static safety checks (`TargetUnsupported`, `LdsRace`, `AddrOverflow32`, `TruncatingCvt`)
+//!    and validate hardware occupancy / resource budgets.
+//! 6. Render AMDHSA `.s` assembly + `.amdhsa_kernel` descriptor + `.amdgpu_metadata` YAML.
+//! 7. Verify rendered assembly with the independent assembly wait verifier (`verify_asm_waits`).
+
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use mica_audit::{audit_asm, InstructionMix};
+use mica_ir::{Diag, DiagKind, Program, Severity, Snapshot};
+use mica_isa::{Residency, Target};
+use mica_passes::{
+    allocate_registers, audit_hazards, audit_program, insert_hazards, lower_waits,
+    verify_asm_waits, AllocationReport, StaticAuditOptions,
+};
+use serde::{Deserialize, Serialize};
+
+/// Configuration flags for [`compile_program`].
+#[derive(Clone, Copy, Debug)]
+pub struct CompileOptions {
+    /// Automatically insert minimal `s_nop` wait-state padding for CDNA hazards.
+    pub insert_hazards: bool,
+    /// Run the independent assembly wait verifier over the rendered `.s` output.
+    pub verify_waits: bool,
+    /// Static warning/error audit options.
+    pub audit: StaticAuditOptions,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self {
+            insert_hazards: true,
+            verify_waits: true,
+            audit: StaticAuditOptions::default(),
+        }
+    }
+}
+
+/// Machine-readable resource and scheduling manifest emitted alongside every compiled kernel.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct KernelManifest {
+    /// Kernel symbol name.
+    pub symbol: String,
+    /// Target architecture.
+    pub target: Target,
+    /// Workgroup size (work-items per workgroup).
+    pub wgsize: u32,
+    /// Static LDS size in bytes.
+    pub lds_bytes: u32,
+    /// Total kernarg byte size.
+    pub kernarg_bytes: u32,
+    /// Allocated architected VGPRs.
+    pub vgprs: u32,
+    /// Allocated architected AGPRs.
+    pub agprs: u32,
+    /// Allocated SGPRs.
+    pub sgprs: u32,
+    /// Hardware-initialized user SGPR count.
+    pub user_sgpr_count: u32,
+    /// Enabled workgroup ID SGPR delivery flags `[x, y, z]`.
+    pub workgroup_ids: [bool; 3],
+    /// Computed occupancy / workgroup residency report.
+    pub residency: Residency,
+    /// Register allocation and peak live pressure report.
+    pub allocation: AllocationReport,
+    /// Number of hazard `s_nop` instructions inserted.
+    pub hazards_inserted: usize,
+    /// Instruction mix breakdown.
+    pub mix: InstructionMix,
+    /// Per-pass compilation timings in milliseconds.
+    pub pass_times_ms: BTreeMap<String, f64>,
+}
+
+/// Complete output of compiling one kernel program.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CompileArtifact {
+    /// Complete AMDHSA `.s` assembly listing.
+    pub asm: String,
+    /// Final physical IR program (for native ELF code-object emission).
+    pub physical_program: Program,
+    /// Resource, residency, and pass-timing manifest.
+    pub manifest: KernelManifest,
+    /// Non-fatal diagnostics (warnings/info). Fatal errors fail compilation immediately.
+    pub diagnostics: Vec<Diag>,
+    /// Concise human-readable compilation summary.
+    pub summary: String,
+}
+
+/// Compiles `program` through the deterministic CDNA pipeline.
+///
+/// Any fatal error (undefined label, register budget overflow, unsupported target op,
+/// cross-wavefront LDS race, unresolved hazard, or uncovered wait count) fails explicitly
+/// with structured [`Diag`] records.
+pub fn compile_program(
+    program: &Program,
+    opts: CompileOptions,
+) -> Result<CompileArtifact, Vec<Diag>> {
+    let mut pass_times = BTreeMap::new();
+
+    // 1. Validate initial CFG.
+    let t0 = Instant::now();
+    let snap0 = Snapshot::build(program.clone()).map_err(|e| {
+        vec![Diag {
+            severity: Severity::Error,
+            kind: DiagKind::DataflowError,
+            instr_index: None,
+            byte_offset: None,
+            line: None,
+            instr_text: String::new(),
+            message: e.message,
+        }]
+    })?;
+    pass_times.insert("cfg_build".to_owned(), ms(t0));
+
+    // 2. Lower high-level wait directives to minimal exact `s_waitcnt`.
+    let t1 = Instant::now();
+    let waited_prog = lower_waits(&snap0);
+    pass_times.insert("waitcnt_lower".to_owned(), ms(t1));
+
+    // 3. Allocate aligned physical registers.
+    let t2 = Instant::now();
+    let snap1 = Snapshot::build(waited_prog).map_err(|e| {
+        vec![Diag {
+            severity: Severity::Error,
+            kind: DiagKind::DataflowError,
+            instr_index: None,
+            byte_offset: None,
+            line: None,
+            instr_text: String::new(),
+            message: e.message,
+        }]
+    })?;
+    let (placed_prog, alloc_rep) = allocate_registers(&snap1).map_err(|d| vec![d])?;
+    pass_times.insert("regalloc".to_owned(), ms(t2));
+
+    // 4. Insert minimal CDNA hardware hazard padding (never reordering instructions).
+    let t3 = Instant::now();
+    let snap2 = Snapshot::build(placed_prog).map_err(|e| {
+        vec![Diag {
+            severity: Severity::Error,
+            kind: DiagKind::DataflowError,
+            instr_index: None,
+            byte_offset: None,
+            line: None,
+            instr_text: String::new(),
+            message: e.message,
+        }]
+    })?;
+    let (final_prog, hazards_inserted) = if opts.insert_hazards {
+        insert_hazards(&snap2)
+    } else {
+        (snap2.program.clone(), 0)
+    };
+    pass_times.insert("hazards".to_owned(), ms(t3));
+
+    // 5. Static safety verification + occupancy budget check.
+    let t4 = Instant::now();
+    let snap_final = Snapshot::build(final_prog.clone()).map_err(|e| {
+        vec![Diag {
+            severity: Severity::Error,
+            kind: DiagKind::DataflowError,
+            instr_index: None,
+            byte_offset: None,
+            line: None,
+            instr_text: String::new(),
+            message: e.message,
+        }]
+    })?;
+
+    let mut diags = audit_program(&snap_final, opts.audit);
+    if opts.insert_hazards {
+        diags.extend(audit_hazards(&snap_final));
+    }
+
+    let vgprs = alloc_rep.vgpr.allocated_dwords.max(1);
+    let agprs = alloc_rep.agpr.allocated_dwords;
+    let sgprs = alloc_rep
+        .sgpr
+        .allocated_dwords
+        .max(final_prog.user_sgpr_count + 4);
+
+    let residency = final_prog
+        .target
+        .residency(vgprs, agprs, final_prog.lds_bytes, final_prog.wgsize)
+        .map_err(|msg| {
+            vec![Diag {
+                severity: Severity::Error,
+                kind: DiagKind::ResourceBudget,
+                instr_index: None,
+                byte_offset: None,
+                line: None,
+                instr_text: final_prog.name.clone(),
+                message: msg,
+            }]
+        })?;
+    pass_times.insert("static_checks".to_owned(), ms(t4));
+
+    // 6. Render AMDHSA `.s` assembly.
+    let t5 = Instant::now();
+    let asm = render_amdhsa_asm(&final_prog, vgprs, agprs, sgprs);
+    pass_times.insert("render_asm".to_owned(), ms(t5));
+
+    // 7. Independent assembly wait verifier gate (reads rendered `.s` without sharing pass state).
+    let t6 = Instant::now();
+    if opts.verify_waits {
+        diags.extend(verify_asm_waits(&asm, final_prog.target));
+    }
+    let audit_rep = audit_asm(&asm, final_prog.target, &final_prog.name);
+    pass_times.insert("verify_waits".to_owned(), ms(t6));
+
+    // Fail compilation if any fatal Error diagnostic was produced.
+    let errors: Vec<Diag> = diags
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .cloned()
+        .collect();
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    let summary = format!(
+        "{} ({}): {} instrs (mfma={}, vmem={}, dma={}, ds={}, wait={}, nop={}) | \
+         vgpr={vgprs} agpr={agprs} sgpr={sgprs} lds={}B | {} WG/CU ({:.1}% occ, limiter={})",
+        final_prog.name,
+        final_prog.target.name(),
+        audit_rep.mix.total,
+        audit_rep.mix.mfma,
+        audit_rep.mix.vmem_load + audit_rep.mix.vmem_store,
+        audit_rep.mix.vmem_lds_dma,
+        audit_rep.mix.ds_read + audit_rep.mix.ds_write,
+        audit_rep.mix.waitcnt,
+        audit_rep.mix.nop,
+        final_prog.lds_bytes,
+        residency.wgs_per_cu,
+        residency.occupancy_pct,
+        residency.limiter,
+    );
+
+    let manifest = KernelManifest {
+        symbol: final_prog.name.clone(),
+        target: final_prog.target,
+        wgsize: final_prog.wgsize,
+        lds_bytes: final_prog.lds_bytes,
+        kernarg_bytes: final_prog.kernarg_size(),
+        vgprs,
+        agprs,
+        sgprs,
+        user_sgpr_count: final_prog.user_sgpr_count,
+        workgroup_ids: final_prog.workgroup_ids,
+        residency,
+        allocation: alloc_rep,
+        hazards_inserted,
+        mix: audit_rep.mix,
+        pass_times_ms: pass_times,
+    };
+
+    Ok(CompileArtifact {
+        asm,
+        physical_program: final_prog,
+        manifest,
+        diagnostics: diags,
+        summary,
+    })
+}
+
+fn render_amdhsa_asm(prog: &Program, vgprs: u32, agprs: u32, sgprs: u32) -> String {
+    let mut s = String::new();
+    let name = &prog.name;
+    let target = prog.target;
+    let accum_offset = if agprs > 0 {
+        vgprs.div_ceil(4) * 4
+    } else {
+        // When no AGPRs are used, AMDHSA requires accum_offset >= vgprs rounded up to 4.
+        vgprs.div_ceil(4) * 4
+    };
+    let next_free_vgpr = if agprs > 0 {
+        accum_offset + agprs
+    } else {
+        vgprs
+    };
+
+    s.push_str(&format!("\t.amdgcn_target \"{}\"\n", target.triple()));
+    s.push_str("\t.amdhsa_code_object_version 5\n");
+    s.push_str("\t.text\n");
+    s.push_str(&format!("\t.globl {name}\n"));
+    s.push_str("\t.p2align 8\n");
+    s.push_str(&format!("\t.type {name},@function\n"));
+    s.push_str(&format!("{name}:\n"));
+
+    for ins in &prog.instrs {
+        s.push_str(&ins.render(&prog.values));
+        s.push('\n');
+    }
+
+    s.push_str(&format!(".Lfunc_end_{name}:\n"));
+    s.push_str(&format!("\t.size {name}, .Lfunc_end_{name}-{name}\n\n"));
+
+    // AMDHSA kernel descriptor block (.rodata).
+    s.push_str("\t.rodata\n");
+    s.push_str("\t.p2align 6\n");
+    s.push_str(&format!("\t.amdhsa_kernel {name}\n"));
+    s.push_str(&format!(
+        "\t\t.amdhsa_group_segment_fixed_size {}\n",
+        prog.lds_bytes
+    ));
+    s.push_str("\t\t.amdhsa_private_segment_fixed_size 0\n");
+    s.push_str(&format!(
+        "\t\t.amdhsa_kernarg_size {}\n",
+        prog.kernarg_size()
+    ));
+    s.push_str(&format!(
+        "\t\t.amdhsa_user_sgpr_count {}\n",
+        prog.user_sgpr_count
+    ));
+    s.push_str("\t\t.amdhsa_user_sgpr_kernarg_segment_ptr 1\n");
+    s.push_str(&format!(
+        "\t\t.amdhsa_system_sgpr_workgroup_id_x {}\n",
+        u8::from(prog.workgroup_ids[0])
+    ));
+    s.push_str(&format!(
+        "\t\t.amdhsa_system_sgpr_workgroup_id_y {}\n",
+        u8::from(prog.workgroup_ids[1])
+    ));
+    s.push_str(&format!(
+        "\t\t.amdhsa_system_sgpr_workgroup_id_z {}\n",
+        u8::from(prog.workgroup_ids[2])
+    ));
+    s.push_str("\t\t.amdhsa_system_vgpr_workitem_id 0\n");
+    s.push_str(&format!("\t\t.amdhsa_accum_offset {accum_offset}\n"));
+    s.push_str(&format!("\t\t.amdhsa_next_free_vgpr {next_free_vgpr}\n"));
+    s.push_str(&format!("\t\t.amdhsa_next_free_sgpr {sgprs}\n"));
+    s.push_str("\t\t.amdhsa_ieee_mode 1\n");
+    s.push_str("\t\t.amdhsa_dx10_clamp 1\n");
+    s.push_str("\t.end_amdhsa_kernel\n\n");
+
+    // AMDHSA Code Object v5 YAML metadata block.
+    s.push_str("\t.amdgpu_metadata\n");
+    s.push_str("---\n");
+    s.push_str("amdhsa.version:\n  - 1\n  - 2\n");
+    s.push_str("amdhsa.kernels:\n");
+    s.push_str(&format!("  - .name: {name}\n"));
+    s.push_str(&format!("    .symbol: {name}.kd\n"));
+    s.push_str(&format!(
+        "    .kernarg_segment_size: {}\n",
+        prog.kernarg_size()
+    ));
+    s.push_str("    .kernarg_segment_align: 8\n");
+    s.push_str(&format!(
+        "    .group_segment_fixed_size: {}\n",
+        prog.lds_bytes
+    ));
+    s.push_str("    .private_segment_fixed_size: 0\n");
+    s.push_str("    .wavefront_size: 64\n");
+    s.push_str(&format!("    .sgpr_count: {sgprs}\n"));
+    s.push_str(&format!("    .vgpr_count: {next_free_vgpr}\n"));
+    s.push_str(&format!("    .agpr_count: {agprs}\n"));
+    s.push_str(&format!("    .max_flat_workgroup_size: {}\n", prog.wgsize));
+    if !prog.args.is_empty() {
+        s.push_str("    .args:\n");
+        for arg in &prog.args {
+            s.push_str(&format!("      - .name: {}\n", arg.name));
+            s.push_str(&format!("        .value_kind: {}\n", arg.kind));
+            s.push_str(&format!("        .size: {}\n", arg.size));
+            s.push_str(&format!("        .offset: {}\n", arg.offset));
+        }
+    }
+    s.push_str("...\n");
+    s.push_str("\t.end_amdgpu_metadata\n");
+    s
+}
+
+fn ms(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.0
+}

@@ -3,7 +3,7 @@ requires = ["maturin>=1.7,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "cdna-kit"
+name = "mica"
 version = "0.1.0"
 description = "Instruction-level DSL, deterministic compiler, layout algebra, and ELF64 binary auditor for AMD CDNA 3/4 GPUs"
 readme = "README.md"
@@ -19,9 +19,9 @@ dev = [
 ]
 
 [tool.maturin]
-manifest-path = "crates/cdna-py/Cargo.toml"
+manifest-path = "crates/mica-py/Cargo.toml"
 python-source = "python"
-module-name = "cdna_kit._native"
+module-name = "mica._native"
 features = ["pyo3/extension-module"]
 
 [tool.pytest.ini_options]

@@ -1,14 +1,14 @@
-cdna-kit
+mica
 ========
 
-Copyright 2026 cdna-kit contributors
+Copyright 2026 mica contributors
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 AMD Machine-Readable GPU ISA XML Tables
 ---------------------------------------
 
-The generated ISA decode tables in `crates/cdna-isa/data/gfx942/isa_table.json`
-and `crates/cdna-isa/data/gfx950/isa_table.json` are derived from
+The generated ISA decode tables in `crates/mica-isa/data/gfx942/isa_table.json`
+and `crates/mica-isa/data/gfx950/isa_table.json` are derived from
 `amdgpu_isa_cdna3.xml` and `amdgpu_isa_cdna4.xml` in AMD's official GPUOpen
 Machine-Readable GPU ISA Specification (`AMD_GPU_MR_ISA_XML_2025_09_05.zip`),
 distributed under the MIT License:

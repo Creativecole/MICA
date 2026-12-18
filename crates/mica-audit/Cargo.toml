@@ -1,0 +1,16 @@
+[package]
+name = "mica-audit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust AMDGPU ELF64 code-object reader, MessagePack metadata parser, and static kernel auditor"
+
+[dependencies]
+mica-isa.workspace = true
+mica-ir.workspace = true
+mica-passes.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,24 @@
+[package]
+name = "mica-py"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Minimal conversion-only PyO3 Python extension for mica"
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+mica-isa.workspace = true
+mica-ir.workspace = true
+mica-passes.workspace = true
+mica-codegen.workspace = true
+mica-audit.workspace = true
+pyo3 = { workspace = true, features = ["generate-import-lib"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

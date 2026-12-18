@@ -1,4 +1,4 @@
-"""Mechanical boundary verifier for `crates/cdna-py`.
+"""Mechanical boundary verifier for `crates/mica-py`.
 
 Enforces that the Python extension crate contains strictly type conversion, error mapping,
 and module registration—never domain compiler, verifier, or auditor logic:
@@ -24,7 +24,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-CRATE = ROOT / "crates" / "cdna-py"
+CRATE = ROOT / "crates" / "mica-py"
 ALLOWED_DEPS = re.compile(r"^(pyo3|serde|serde_json|cdna-[a-z0-9-]+)$")
 COMPONENTS = frozenset({"isa", "compiler", "verifier", "audit"})
 FILE_LINE_LIMIT = 400
@@ -64,7 +64,7 @@ def function_lengths(text: str) -> list[tuple[str, int]]:
 
 
 def check_dependencies() -> list[str]:
-    """Checks `cdna-py` Cargo dependencies via `cargo metadata` (falls back to Cargo.toml parse)."""
+    """Checks `mica-py` Cargo dependencies via `cargo metadata` (falls back to Cargo.toml parse)."""
     errors: list[str] = []
     try:
         out = subprocess.run(
@@ -74,12 +74,12 @@ def check_dependencies() -> list[str]:
             capture_output=True,
             text=True,
         )
-        pkg = next(p for p in json.loads(out.stdout)["packages"] if p["name"] == "cdna-py")
+        pkg = next(p for p in json.loads(out.stdout)["packages"] if p["name"] == "mica-py")
         for dep in pkg["dependencies"]:
             if dep["kind"] is None and not ALLOWED_DEPS.match(dep["name"]):
-                errors.append(f"cdna-py forbidden dependency: {dep['name']}")
+                errors.append(f"mica-py forbidden dependency: {dep['name']}")
     except (FileNotFoundError, subprocess.CalledProcessError):
-        # Fallback: parse [dependencies] in crates/cdna-py/Cargo.toml directly.
+        # Fallback: parse [dependencies] in crates/mica-py/Cargo.toml directly.
         in_deps = False
         for line in (CRATE / "Cargo.toml").read_text(encoding="utf-8").splitlines():
             s = line.strip()
@@ -89,12 +89,12 @@ def check_dependencies() -> list[str]:
             if in_deps and "=" in s and not s.startswith("#"):
                 name = s.split("=", 1)[0].strip().split(".", 1)[0]
                 if not ALLOWED_DEPS.match(name):
-                    errors.append(f"cdna-py forbidden dependency: {name}")
+                    errors.append(f"mica-py forbidden dependency: {name}")
     return errors
 
 
 def check_sources() -> list[str]:
-    """Checks module layout, size limits, loops, and domain branching in `crates/cdna-py/src`."""
+    """Checks module layout, size limits, loops, and domain branching in `crates/mica-py/src`."""
     errors: list[str] = []
     src_dir = CRATE / "src"
     paths = sorted(src_dir.rglob("*.rs"))
@@ -136,11 +136,11 @@ def check_sources() -> list[str]:
 def main() -> int:
     errors = check_dependencies() + check_sources()
     if errors:
-        print("cdna-py boundary check FAILED:", file=sys.stderr)
+        print("mica-py boundary check FAILED:", file=sys.stderr)
         for err in errors:
             print(f"  - {err}", file=sys.stderr)
         return 1
-    print("cdna-py boundary check PASSED (zero domain logic in binding layer).")
+    print("mica-py boundary check PASSED (zero domain logic in binding layer).")
     return 0
 
 

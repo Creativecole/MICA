@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = ROOT / "crates" / "cdna-isa" / "data"
+DATA_DIR = ROOT / "crates" / "mica-isa" / "data"
 
 # Canonical base encoding family mapping from XML EncodingName.
 BASE_ENCODING: dict[str, str] = {
@@ -143,7 +143,7 @@ def extract_target(xml_bytes: bytes, target_name: str) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Generate cdna-isa JSON tables from AMD ISA XML zip")
+    parser = argparse.ArgumentParser(description="Generate mica-isa JSON tables from AMD ISA XML zip")
     parser.add_argument("zip_path", type=Path, help="Path to AMD_GPU_MR_ISA_XML_*.zip")
     args = parser.parse_args(argv)
 

@@ -10,7 +10,7 @@ Contrasts directly with compute-bound Prefill GEMM (`gemm_v3_swizzle_db`):
 
 from __future__ import annotations
 
-from cdna_kit.dsl import Args, Builder, KernelDef
+from mica.dsl import Args, Builder, KernelDef
 
 
 def build_decode_gemv(

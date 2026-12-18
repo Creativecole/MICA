@@ -11,8 +11,8 @@ Combines three key techniques that push CDNA 3 MFMA kernels toward the hardware 
 
 from __future__ import annotations
 
-from cdna_kit.dsl import Args, Builder, KernelDef
-from cdna_kit.layout import BankConflictReport, Layout, Swizzle, SwizzledLayout, analyze_lds_banks
+from mica.dsl import Args, Builder, KernelDef
+from mica.layout import BankConflictReport, Layout, Swizzle, SwizzledLayout, analyze_lds_banks
 
 
 def verify_gemm_lds_swizzle(tile_m: int = 128, tile_k: int = 64, banks: int = 32) -> BankConflictReport:

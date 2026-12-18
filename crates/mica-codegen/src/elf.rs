@@ -1,0 +1,459 @@
+//! Native AMDGPU ELF64 code-object (`.co`) emitter and external LLVM/LLD driver.
+//!
+//! Emits a self-contained `ET_DYN` `EM_AMDGPU` ELF64 file containing:
+//! - `.text`: 256-byte aligned CDNA machine code with resolved PC-relative branches
+//! - `.rodata`: 64-byte AMDHSA Kernel Descriptor (`<symbol>.kd`)
+//! - `.note`: `NT_AMDGPU_METADATA` (type 32) encoded in canonical MessagePack v1.2
+//! - `.symtab`, `.strtab`, `.shstrtab`
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::process::Command;
+
+use mica_audit::{encode_msgpack, MpValue};
+use mica_isa::{
+    asm::{parse_asm, AsmItem, ParsedInstruction, ParsedOperand},
+    encode_instruction,
+};
+
+use crate::pipeline::CompileArtifact;
+
+const EM_AMDGPU: u16 = 224;
+const ET_DYN: u16 = 3;
+const SHT_PROGBITS: u32 = 1;
+const SHT_SYMTAB: u32 = 2;
+const SHT_STRTAB: u32 = 3;
+const SHT_NOTE: u32 = 7;
+const SHF_ALLOC: u64 = 2;
+const SHF_EXECINSTR: u64 = 4;
+const NT_AMDGPU_METADATA: u32 = 32;
+
+/// Encodes a compiled kernel directly into an AMDGPU ELF64 `.co` byte vector using the
+/// native reversible CDNA codec (zero external assembler dependencies).
+pub fn emit_code_object(artifact: &CompileArtifact) -> Result<Vec<u8>, String> {
+    let code = assemble_text_body(&artifact.asm)?;
+    let m = &artifact.manifest;
+
+    // Virtual address layout: .text at 0x1000 (256-byte aligned), .rodata at next 64B boundary.
+    let text_vaddr: u64 = 0x1000;
+    let text_padded_len = align_up(code.len().max(4), 64);
+    let rodata_vaddr: u64 = text_vaddr + text_padded_len as u64;
+    let entry_offset: i64 = (text_vaddr as i64) - (rodata_vaddr as i64);
+
+    let kd = build_kernel_descriptor(
+        m.lds_bytes,
+        entry_offset,
+        m.vgprs,
+        m.agprs,
+        m.sgprs,
+        m.user_sgpr_count,
+        m.workgroup_ids,
+    );
+    let note_bytes = build_amdgpu_metadata_note(artifact);
+
+    // String tables
+    let mut shstrtab = vec![0u8];
+    let sh_text_name = push_cstr(&mut shstrtab, ".text");
+    let sh_rodata_name = push_cstr(&mut shstrtab, ".rodata");
+    let sh_note_name = push_cstr(&mut shstrtab, ".note");
+    let sh_symtab_name = push_cstr(&mut shstrtab, ".symtab");
+    let sh_strtab_name = push_cstr(&mut shstrtab, ".strtab");
+    let sh_shstrtab_name = push_cstr(&mut shstrtab, ".shstrtab");
+
+    let mut strtab = vec![0u8];
+    let sym_func_name = push_cstr(&mut strtab, &m.symbol);
+    let sym_kd_name = push_cstr(&mut strtab, &format!("{}.kd", m.symbol));
+
+    // Symbol table: [null, <symbol> (STT_FUNC in .text=1), <symbol>.kd (STT_OBJECT in .rodata=2)]
+    let mut symtab = Vec::with_capacity(24 * 3);
+    symtab.extend_from_slice(&[0u8; 24]); // STN_UNDEF
+    push_elf64_sym(
+        &mut symtab,
+        sym_func_name,
+        (1 << 4) | 2,
+        1,
+        text_vaddr,
+        code.len() as u64,
+    );
+    push_elf64_sym(&mut symtab, sym_kd_name, (1 << 4) | 1, 2, rodata_vaddr, 64);
+
+    // File layout: ELF64 header (64B) -> .text (at 0x100) -> .rodata -> .note -> .symtab -> .strtab -> .shstrtab -> SHT
+    let mut out = vec![0u8; 0x100];
+    let text_off = out.len() as u64;
+    out.extend_from_slice(&code);
+    pad_to(&mut out, 64);
+
+    let rodata_off = out.len() as u64;
+    out.extend_from_slice(&kd);
+    pad_to(&mut out, 8);
+
+    let note_off = out.len() as u64;
+    out.extend_from_slice(&note_bytes);
+    pad_to(&mut out, 8);
+
+    let symtab_off = out.len() as u64;
+    out.extend_from_slice(&symtab);
+    pad_to(&mut out, 8);
+
+    let strtab_off = out.len() as u64;
+    out.extend_from_slice(&strtab);
+    pad_to(&mut out, 8);
+
+    let shstrtab_off = out.len() as u64;
+    out.extend_from_slice(&shstrtab);
+    pad_to(&mut out, 8);
+
+    let shoff = out.len() as u64;
+    // 7 section headers: null, .text, .rodata, .note, .symtab, .strtab, .shstrtab
+    out.extend_from_slice(&[0u8; 64]); // 0: SHT_NULL
+    push_shdr(
+        &mut out,
+        sh_text_name,
+        SHT_PROGBITS,
+        SHF_ALLOC | SHF_EXECINSTR,
+        text_vaddr,
+        text_off,
+        code.len() as u64,
+        0,
+        0,
+        256,
+        0,
+    );
+    push_shdr(
+        &mut out,
+        sh_rodata_name,
+        SHT_PROGBITS,
+        SHF_ALLOC,
+        rodata_vaddr,
+        rodata_off,
+        64,
+        0,
+        0,
+        64,
+        0,
+    );
+    push_shdr(
+        &mut out,
+        sh_note_name,
+        SHT_NOTE,
+        SHF_ALLOC,
+        0,
+        note_off,
+        note_bytes.len() as u64,
+        0,
+        0,
+        4,
+        0,
+    );
+    push_shdr(
+        &mut out,
+        sh_symtab_name,
+        SHT_SYMTAB,
+        0,
+        0,
+        symtab_off,
+        symtab.len() as u64,
+        5,
+        1,
+        8,
+        24,
+    );
+    push_shdr(
+        &mut out,
+        sh_strtab_name,
+        SHT_STRTAB,
+        0,
+        0,
+        strtab_off,
+        strtab.len() as u64,
+        0,
+        0,
+        1,
+        0,
+    );
+    push_shdr(
+        &mut out,
+        sh_shstrtab_name,
+        SHT_STRTAB,
+        0,
+        0,
+        shstrtab_off,
+        shstrtab.len() as u64,
+        0,
+        0,
+        1,
+        0,
+    );
+
+    // Patch ELF64 header at offset 0.
+    let mut ehdr = [0u8; 64];
+    ehdr[0..4].copy_from_slice(b"\x7fELF");
+    ehdr[4] = 2; // ELFCLASS64
+    ehdr[5] = 1; // ELFDATA2LSB
+    ehdr[6] = 1; // EV_CURRENT
+    ehdr[7] = 64; // ELFOSABI_AMDGPU_HSA
+    ehdr[8] = 2; // ELFABIVERSION_AMDGPU_HSA_V5
+    ehdr[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+    ehdr[18..20].copy_from_slice(&EM_AMDGPU.to_le_bytes());
+    ehdr[20..24].copy_from_slice(&1u32.to_le_bytes());
+    ehdr[40..48].copy_from_slice(&shoff.to_le_bytes());
+    ehdr[48..52].copy_from_slice(&m.target.elf_flags().to_le_bytes());
+    ehdr[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    ehdr[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+    ehdr[60..62].copy_from_slice(&7u16.to_le_bytes()); // e_shnum
+    ehdr[62..64].copy_from_slice(&6u16.to_le_bytes()); // e_shstrndx
+    out[0..64].copy_from_slice(&ehdr);
+
+    Ok(out)
+}
+
+/// Assembles `.s` via an external ROCm/LLVM toolchain (`clang` or `llvm-mc` + `ld.lld`)
+/// when targeting full ISA coverage on a ROCm host.
+pub fn assemble_external(
+    asm_path: &Path,
+    out_co_path: &Path,
+    target: mica_isa::Target,
+) -> Result<(), String> {
+    let obj_path = out_co_path.with_extension("o");
+    let clang_try = Command::new("clang")
+        .args([
+            "-x",
+            "assembler",
+            "-target",
+            "amdgcn-amd-amdhsa",
+            &format!("-mcpu={}", target.name()),
+            "-c",
+        ])
+        .arg(asm_path)
+        .arg("-o")
+        .arg(&obj_path)
+        .output();
+
+    let assembled = match clang_try {
+        Ok(o) if o.status.success() => Ok(()),
+        _ => {
+            let mc = Command::new("llvm-mc")
+                .args([
+                    "-triple=amdgcn-amd-amdhsa",
+                    &format!("-mcpu={}", target.name()),
+                    "-filetype=obj",
+                ])
+                .arg(asm_path)
+                .arg("-o")
+                .arg(&obj_path)
+                .output()
+                .map_err(|e| format!("failed to invoke llvm-mc/clang for AMDGPU: {e}"))?;
+            if mc.status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "llvm-mc failed: {}",
+                    String::from_utf8_lossy(&mc.stderr)
+                ))
+            }
+        }
+    };
+    assembled?;
+
+    let link = Command::new("ld.lld")
+        .arg("-shared")
+        .arg(&obj_path)
+        .arg("-o")
+        .arg(out_co_path)
+        .output()
+        .map_err(|e| format!("failed to invoke ld.lld: {e}"))?;
+    let _ = std::fs::remove_file(&obj_path);
+    if !link.status.success() {
+        return Err(format!(
+            "ld.lld failed: {}",
+            String::from_utf8_lossy(&link.stderr)
+        ));
+    }
+    Ok(())
+}
+
+fn assemble_text_body(asm: &str) -> Result<Vec<u8>, String> {
+    let items = parse_asm(asm).map_err(|e| e.to_string())?;
+    let mut instrs: Vec<ParsedInstruction> = Vec::new();
+    let mut label_to_idx: HashMap<String, usize> = HashMap::new();
+    for item in items {
+        match item {
+            AsmItem::Label { name, .. } => {
+                label_to_idx.insert(name, instrs.len());
+            }
+            AsmItem::Instruction(ins) => instrs.push(ins),
+            AsmItem::Directive { .. } => {}
+        }
+    }
+
+    // Pass 1: measure instruction byte offsets.
+    let mut offsets = Vec::with_capacity(instrs.len() + 1);
+    let mut cur = 0usize;
+    for ins in &instrs {
+        offsets.push(cur);
+        let probe = encode_instruction(ins, Some(0)).map_err(|e| e.to_string())?;
+        cur += probe.len();
+    }
+    offsets.push(cur);
+
+    // Pass 2: encode with exact PC-relative branch offsets.
+    let mut out = Vec::with_capacity(cur);
+    for (i, ins) in instrs.iter().enumerate() {
+        let rel = if ins.mnemonic.starts_with("s_branch") || ins.mnemonic.starts_with("s_cbranch_")
+        {
+            if let Some(ParsedOperand::Symbol(lbl)) = ins.operands.first() {
+                let &target_idx = label_to_idx
+                    .get(lbl)
+                    .ok_or_else(|| format!("undefined branch label '{lbl}'"))?;
+                let delta_bytes = (offsets[target_idx] as isize) - ((offsets[i] + 4) as isize);
+                Some((delta_bytes / 4) as i16)
+            } else {
+                Some(0)
+            }
+        } else {
+            None
+        };
+        let enc = encode_instruction(ins, rel).map_err(|e| e.to_string())?;
+        out.extend_from_slice(&enc);
+    }
+    Ok(out)
+}
+
+fn build_kernel_descriptor(
+    lds_bytes: u32,
+    entry_offset: i64,
+    vgprs: u32,
+    agprs: u32,
+    sgprs: u32,
+    user_sgprs: u32,
+    wgids: [bool; 3],
+) -> [u8; 64] {
+    let mut kd = [0u8; 64];
+    kd[0..4].copy_from_slice(&lds_bytes.to_le_bytes());
+    kd[16..24].copy_from_slice(&entry_offset.to_le_bytes());
+
+    let accum_offset = vgprs.max(1).div_ceil(4) * 4;
+    let total_unified = if agprs > 0 {
+        (accum_offset + agprs).div_ceil(8) * 8
+    } else {
+        vgprs.max(1).div_ceil(8) * 8
+    };
+    let vgpr_gran = (total_unified / 8).saturating_sub(1) & 0x3F;
+    let accum_gran = (accum_offset / 4).saturating_sub(1) & 0x3F;
+    let sgpr_gran = (sgprs.max(8).div_ceil(8)).saturating_sub(1) & 0x0F;
+
+    let rsrc3: u32 = accum_gran;
+    let rsrc1: u32 = vgpr_gran | (sgpr_gran << 6) | (0x3 << 16) | (1 << 21) | (1 << 23);
+    let rsrc2: u32 = ((user_sgprs & 0x1F) << 1)
+        | (u32::from(wgids[0]) << 7)
+        | (u32::from(wgids[1]) << 8)
+        | (u32::from(wgids[2]) << 9);
+    let props: u16 = 1 << 3; // ENABLE_SGPR_KERNARG_SEGMENT_PTR
+
+    kd[44..48].copy_from_slice(&rsrc3.to_le_bytes());
+    kd[48..52].copy_from_slice(&rsrc1.to_le_bytes());
+    kd[52..56].copy_from_slice(&rsrc2.to_le_bytes());
+    kd[56..58].copy_from_slice(&props.to_le_bytes());
+    kd
+}
+
+fn build_amdgpu_metadata_note(artifact: &CompileArtifact) -> Vec<u8> {
+    let m = &artifact.manifest;
+    let mut kmap = BTreeMap::new();
+    kmap.insert(".name".to_owned(), MpValue::Str(m.symbol.clone()));
+    kmap.insert(
+        ".symbol".to_owned(),
+        MpValue::Str(format!("{}.kd", m.symbol)),
+    );
+    kmap.insert(
+        ".kernarg_segment_size".to_owned(),
+        MpValue::UInt(u64::from(m.kernarg_bytes)),
+    );
+    kmap.insert(".kernarg_segment_align".to_owned(), MpValue::UInt(8));
+    kmap.insert(
+        ".group_segment_fixed_size".to_owned(),
+        MpValue::UInt(u64::from(m.lds_bytes)),
+    );
+    kmap.insert(".private_segment_fixed_size".to_owned(), MpValue::UInt(0));
+    kmap.insert(".wavefront_size".to_owned(), MpValue::UInt(64));
+    kmap.insert(".sgpr_count".to_owned(), MpValue::UInt(u64::from(m.sgprs)));
+    kmap.insert(".vgpr_count".to_owned(), MpValue::UInt(u64::from(m.vgprs)));
+    kmap.insert(".agpr_count".to_owned(), MpValue::UInt(u64::from(m.agprs)));
+    kmap.insert(
+        ".max_flat_workgroup_size".to_owned(),
+        MpValue::UInt(u64::from(m.wgsize)),
+    );
+
+    let mut root = BTreeMap::new();
+    root.insert(
+        "amdhsa.version".to_owned(),
+        MpValue::Array(vec![MpValue::UInt(1), MpValue::UInt(2)]),
+    );
+    root.insert(
+        "amdhsa.kernels".to_owned(),
+        MpValue::Array(vec![MpValue::Map(kmap)]),
+    );
+
+    let payload = encode_msgpack(&MpValue::Map(root));
+    let name = b"AMDGPU\0";
+    let mut note = Vec::new();
+    note.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    note.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    note.extend_from_slice(&NT_AMDGPU_METADATA.to_le_bytes());
+    note.extend_from_slice(name);
+    pad_to(&mut note, 4);
+    note.extend_from_slice(&payload);
+    pad_to(&mut note, 4);
+    note
+}
+
+fn push_cstr(tab: &mut Vec<u8>, s: &str) -> u32 {
+    let off = tab.len() as u32;
+    tab.extend_from_slice(s.as_bytes());
+    tab.push(0);
+    off
+}
+
+fn push_elf64_sym(out: &mut Vec<u8>, name: u32, info: u8, shndx: u16, value: u64, size: u64) {
+    out.extend_from_slice(&name.to_le_bytes());
+    out.push(info);
+    out.push(0);
+    out.extend_from_slice(&shndx.to_le_bytes());
+    out.extend_from_slice(&value.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_shdr(
+    out: &mut Vec<u8>,
+    name: u32,
+    kind: u32,
+    flags: u64,
+    addr: u64,
+    offset: u64,
+    size: u64,
+    link: u32,
+    info: u32,
+    align: u64,
+    entsize: u64,
+) {
+    out.extend_from_slice(&name.to_le_bytes());
+    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&addr.to_le_bytes());
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&link.to_le_bytes());
+    out.extend_from_slice(&info.to_le_bytes());
+    out.extend_from_slice(&align.to_le_bytes());
+    out.extend_from_slice(&entsize.to_le_bytes());
+}
+
+const fn align_up(v: usize, align: usize) -> usize {
+    (v + align - 1) & !(align - 1)
+}
+
+fn pad_to(buf: &mut Vec<u8>, align: usize) {
+    let target = align_up(buf.len(), align);
+    buf.resize(target, 0);
+}

@@ -25,7 +25,7 @@ rocprofv3 --pmc SQ_WAVES GRBM_GUI_ACTIVE SQ_VALU_MFMA_BUSY_CYCLES SQ_LDS_BANK_CO
   --output-format csv -- python -m inference_bench.bench_mi300x --target gfx942
 ```
 
-Feed the resulting CSV directly into `cdna_kit.parse_rocprofv3_csv(...)` to compute:
+Feed the resulting CSV directly into `mica.parse_rocprofv3_csv(...)` to compute:
 
 - **Chip-wide XDL pipe duty**: `SQ_VALU_MFMA_BUSY_CYCLES / (152 * GRBM_GUI_ACTIVE)`
 - **LDS bank conflicts**: `SQ_LDS_BANK_CONFLICT` (target: `0`, proven statically via `verify_gemm_lds_swizzle`)

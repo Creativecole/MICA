@@ -1,0 +1,14 @@
+[package]
+name = "mica-isa"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "AMD CDNA 3 (gfx942) and CDNA 4 (gfx950) target specs, instruction tables, assembly parser, and binary codec"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -1,10 +1,10 @@
-"""End-to-end compilation, ELF64 round-trip, and occupancy tests for `cdna-kit`."""
+"""End-to-end compilation, ELF64 round-trip, and occupancy tests for `mica`."""
 
 from __future__ import annotations
 
 import pytest
 
-from cdna_kit import CompileError, Args, Builder, KernelDef, audit_code_object, compile
+from mica import CompileError, Args, Builder, KernelDef, audit_code_object, compile
 from inference_bench.torch_op import LinearDispatcher
 from kernels.decode_gemv import build_decode_gemv
 from kernels.gemm_v1_naive import build_gemm_v1_naive

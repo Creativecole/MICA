@@ -19,36 +19,36 @@ dependencies = [
 ]
 
 [[package]]
-name = "cdna-audit"
+name = "mica-audit"
 version = "0.1.0"
 dependencies = [
- "cdna-ir",
- "cdna-isa",
- "cdna-passes",
+ "mica-ir",
+ "mica-isa",
+ "mica-passes",
  "serde",
 ]
 
 [[package]]
-name = "cdna-codegen"
+name = "mica-codegen"
 version = "0.1.0"
 dependencies = [
- "cdna-audit",
- "cdna-ir",
- "cdna-isa",
- "cdna-passes",
+ "mica-audit",
+ "mica-ir",
+ "mica-isa",
+ "mica-passes",
  "serde",
 ]
 
 [[package]]
-name = "cdna-ir"
+name = "mica-ir"
 version = "0.1.0"
 dependencies = [
- "cdna-isa",
+ "mica-isa",
  "serde",
 ]
 
 [[package]]
-name = "cdna-isa"
+name = "mica-isa"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -56,23 +56,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "cdna-passes"
+name = "mica-passes"
 version = "0.1.0"
 dependencies = [
- "cdna-ir",
- "cdna-isa",
+ "mica-ir",
+ "mica-isa",
  "serde",
 ]
 
 [[package]]
-name = "cdna-py"
+name = "mica-py"
 version = "0.1.0"
 dependencies = [
- "cdna-audit",
- "cdna-codegen",
- "cdna-ir",
- "cdna-isa",
- "cdna-passes",
+ "mica-audit",
+ "mica-codegen",
+ "mica-ir",
+ "mica-isa",
+ "mica-passes",
  "pyo3",
  "serde",
  "serde_json",

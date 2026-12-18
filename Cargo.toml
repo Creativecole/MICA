@@ -1,12 +1,12 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/cdna-isa",
-    "crates/cdna-ir",
-    "crates/cdna-passes",
-    "crates/cdna-codegen",
-    "crates/cdna-audit",
-    "crates/cdna-py",
+    "crates/mica-isa",
+    "crates/mica-ir",
+    "crates/mica-passes",
+    "crates/mica-codegen",
+    "crates/mica-audit",
+    "crates/mica-py",
 ]
 
 [workspace.package]
@@ -16,11 +16,11 @@ rust-version = "1.86"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-cdna-isa = { path = "crates/cdna-isa", version = "0.1.0" }
-cdna-ir = { path = "crates/cdna-ir", version = "0.1.0" }
-cdna-passes = { path = "crates/cdna-passes", version = "0.1.0" }
-cdna-codegen = { path = "crates/cdna-codegen", version = "0.1.0" }
-cdna-audit = { path = "crates/cdna-audit", version = "0.1.0" }
+mica-isa = { path = "crates/mica-isa", version = "0.1.0" }
+mica-ir = { path = "crates/mica-ir", version = "0.1.0" }
+mica-passes = { path = "crates/mica-passes", version = "0.1.0" }
+mica-codegen = { path = "crates/mica-codegen", version = "0.1.0" }
+mica-audit = { path = "crates/mica-audit", version = "0.1.0" }
 pyo3 = { version = "0.24", features = ["abi3-py312"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

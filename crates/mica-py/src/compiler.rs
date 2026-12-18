@@ -1,0 +1,43 @@
+//! Python bindings for `mica-codegen` deterministic compilation and ELF64 `.co` emission.
+
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::PyBytes;
+
+use crate::{to_json, to_py_err};
+
+#[pyfunction]
+fn compile_program_json(
+    program_json: &str,
+    insert_hazards: bool,
+    verify_waits: bool,
+) -> PyResult<String> {
+    let prog: mica_ir::Program = serde_json::from_str(program_json).map_err(to_py_err)?;
+    let opts = mica_codegen::CompileOptions {
+        insert_hazards,
+        verify_waits,
+        ..mica_codegen::CompileOptions::default()
+    };
+    let artifact = mica_codegen::compile_program(&prog, opts).map_err(|diags| {
+        let payload = serde_json::to_string(&diags).unwrap_or_else(|_| format!("{diags:?}"));
+        PyValueError::new_err(payload)
+    })?;
+    to_json(&artifact)
+}
+
+#[pyfunction]
+fn emit_code_object_bytes<'py>(
+    py: Python<'py>,
+    artifact_json: &str,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let artifact: mica_codegen::CompileArtifact =
+        serde_json::from_str(artifact_json).map_err(to_py_err)?;
+    let bytes = mica_codegen::emit_code_object(&artifact).map_err(to_py_err)?;
+    Ok(PyBytes::new(py, &bytes))
+}
+
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(compile_program_json, m)?)?;
+    m.add_function(wrap_pyfunction!(emit_code_object_bytes, m)?)?;
+    Ok(())
+}

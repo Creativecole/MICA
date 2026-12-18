@@ -9,7 +9,7 @@ Demonstrates:
 
 from __future__ import annotations
 
-from cdna_kit.dsl import Args, Builder, KernelDef
+from mica.dsl import Args, Builder, KernelDef
 
 
 def build_gemm_v2_lds_mfma(

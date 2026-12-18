@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from cdna_kit.dsl import Args, Builder, KernelDef
+from mica.dsl import Args, Builder, KernelDef
 
 
 def build_vadd(*, target: str = "gfx942", wgsize: int = 256) -> KernelDef:

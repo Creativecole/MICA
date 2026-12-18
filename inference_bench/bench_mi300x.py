@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import argparse
 
-from cdna_kit import audit_code_object, compile, format_audit_markdown
+from mica import audit_code_object, compile, format_audit_markdown
 from inference_bench.torch_op import LinearDispatcher
 from kernels.decode_gemv import build_decode_gemv
 from kernels.gemm_v1_naive import build_gemm_v1_naive
@@ -20,12 +20,12 @@ from kernels.vadd import build_vadd
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="cdna-kit MI300X compile, audit, and Roofline benchmark")
+    parser = argparse.ArgumentParser(description="mica MI300X compile, audit, and Roofline benchmark")
     parser.add_argument("--target", default="gfx942", choices=("gfx942", "gfx950"))
     parser.add_argument("--dry-run", action="store_true", help="Compile, emit .co, and audit offline without GPU")
     args = parser.parse_args(argv)
 
-    print(f"=== cdna-kit Kernel Suite ({args.target}) ===")
+    print(f"=== mica Kernel Suite ({args.target}) ===")
     bank_proof = verify_gemm_lds_swizzle(banks=64 if args.target == "gfx950" else 32)
     print(f"LDS Swizzle Proof: {bank_proof.summary()}\n")
 

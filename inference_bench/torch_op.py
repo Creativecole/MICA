@@ -1,4 +1,4 @@
-"""Batch-aware PyTorch linear/GEMM operator dispatcher bridging `cdna-kit` kernels into
+"""Batch-aware PyTorch linear/GEMM operator dispatcher bridging `mica` kernels into
 LLM inference engines (Prefill compute-bound GEMM vs Decode memory-bound GEMV).
 """
 
@@ -7,7 +7,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from cdna_kit.compiler import CompiledKernel, compile
+from mica.compiler import CompiledKernel, compile
 from kernels.decode_gemv import build_decode_gemv
 from kernels.gemm_v3_swizzle_db import build_gemm_v3_swizzle_db
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from cdna_kit import (
+from mica import (
     Layout,
     Swizzle,
     SwizzledLayout,
@@ -13,7 +13,7 @@ from cdna_kit import (
     format_audit_markdown,
     parse_rocprofv3_csv,
 )
-from cdna_kit.roofline import MI300X_CEILING
+from mica.roofline import MI300X_CEILING
 from kernels.gemm_v2_lds_mfma import build_gemm_v2_lds_mfma
 
 
@@ -77,7 +77,7 @@ gemm_v3_swizzle_db,3648,15433140,2158000000,0,801000,199000,23600,100000
 
 def test_flydsl_inline_asm_scanner_flags_m0_hazard_and_passes_fixed_version(tmp_path) -> None:
     import json
-    from cdna_kit import audit_path, scan_flydsl_source
+    from mica import audit_path, scan_flydsl_source
 
     buggy_py = '''
 def emit_dma(rsrc, lds_ptr, global_offset, bits):
@@ -133,7 +133,7 @@ def emit_dma(rsrc, lds_ptr, global_offset, pol):
 
 def test_xml_table_decoder_decodes_cdna4_instructions_directly() -> None:
     import struct
-    from cdna_kit import _native
+    from mica import _native
 
     # Real CDNA 4 words: v_mfma_f32_32x32x64_f8f6f4 + ds_read_b128
     blob = struct.pack("<IIII", 0xD3AE_0034, 0x0202_0914, 0xD9FE_0200, 0x2400_00DA)

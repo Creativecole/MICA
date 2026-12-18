@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import re
 
-from cdna_kit import audit_asm, compile
+from mica import audit_asm, compile
 from kernels.gemm_v2_lds_mfma import build_gemm_v2_lds_mfma
 from kernels.vadd import build_vadd
 

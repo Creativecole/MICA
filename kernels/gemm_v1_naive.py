@@ -7,7 +7,7 @@ memory-bandwidth-bound and illustrates why 64-bit address arithmetic (`s_mul_hi_
 
 from __future__ import annotations
 
-from cdna_kit.dsl import Args, Builder, KernelDef
+from mica.dsl import Args, Builder, KernelDef
 
 
 def build_gemm_v1_naive(
