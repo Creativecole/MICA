@@ -83,7 +83,7 @@ def test_compiler_refuses_cross_wavefront_lds_race_without_barrier() -> None:
         voff = b.v("voff")
         b.emit("v_lshlrev_b32", dsts=[voff], srcs=[4, b.tid_x])
         b.set_m0(0)
-        b.buffer_load_lds(voff, rsrc, reg, dwords=4)
+        b.buffer_load_lds(voff, rsrc, reg, dwords=1)
         b.wait_lds(reg)
         # BUG: Missing b.barrier() between wave DMA write and another wave's LDS read!
         out = b.v("out", dwords=4, align=4)
@@ -105,3 +105,10 @@ def test_inference_dispatcher_switches_decode_vs_prefill_and_batch_invariant() -
 
     det = LinearDispatcher(target="gfx942", decode_threshold=16, batch_invariant=True)
     assert det.select(1, 4096, 4096).kernel.name == det.select(4096, 4096, 4096).kernel.name
+
+
+def test_swizzle_model_uses_workgroup_and_tile_bounds():
+    report = verify_gemm_lds_swizzle(wgsize=192)
+    assert len(report.phase_details) == 192 // report.phase_lanes
+    with pytest.raises(ValueError, match="exceed"):
+        verify_gemm_lds_swizzle(tile_n=16)

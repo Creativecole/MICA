@@ -7,6 +7,7 @@ members = [
     "crates/mica-codegen",
     "crates/mica-audit",
     "crates/mica-py",
+    "tools/binding-check",
 ]
 
 [workspace.package]

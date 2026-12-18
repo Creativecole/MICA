@@ -1,91 +1,112 @@
-"""Memory-bound LLM Decode GEMV (`y = x @ W^T` for small batch `M in {1, 4, 16}`).
-
-Contrasts directly with compute-bound Prefill GEMM (`gemm_v3_swizzle_db`):
-- Uses wide coalesced `buffer_load_dwordx4` (16B/lane = 1024B/wave) non-temporal streaming loads
-  to saturate MI300X HBM3 bandwidth (~3.85 TB/s measured ceiling).
-- Keeps VGPR footprint minimal to maximize wave occupancy (hiding HBM3 latency across waves).
-- Uses deterministic fixed-order reduction (no non-deterministic cross-WG `atomicAdd`) to support
-  batch-invariant LLM inference.
-"""
+"""Contiguous FP32 decode projection Y[M,N] = X[M,K] @ W[N,K].T."""
 
 from __future__ import annotations
 
-from mica.dsl import Args, Builder, KernelDef
+from mica.dsl import Args, Builder, KernelDef, cdiv
 
 
-def build_decode_gemv(
-    *,
-    target: str = "gfx942",
-    wgsize: int = 256,
-    unroll: int = 4,
-) -> KernelDef:
-    """Builds a high-occupancy HBM-streaming GEMV kernel for LLM decode."""
-    args = Args(x="ptr", w="ptr", y="ptr", k_chunks="u32", row_bytes="u32")
+def _check_schedule(wgsize: int, unroll: int) -> None:
+    if not 64 <= wgsize <= 1024 or wgsize % 64:
+        raise ValueError("wgsize must contain 1 to 16 complete wave64s")
+    if not 1 <= unroll <= 8:
+        raise ValueError("unroll must be in [1, 8]")
+
+
+def decode_grid(m: int, n: int, k: int, *, wgsize: int = 256, unroll: int = 4) -> tuple[int, int, int]:
+    """Validate grid and 32-bit row offsets, including inactive lanes in the last iteration."""
+    _check_schedule(wgsize, unroll)
+    step = wgsize * unroll
+    if not 1 <= m <= 65535 or not 0 < n < 1 << 30 or not 0 < k < 1 << 30:
+        raise ValueError("require positive dimensions, M <= 65535 and rows smaller than 4 GiB")
+    if cdiv(k, step) * step > 1 << 30 or n * wgsize >= 1 << 32:
+        raise ValueError("padded row offsets or grid X thread count exceed 32 bits")
+    return n, m, 1
+
+
+def build_decode_gemv(*, target: str = "gfx942", wgsize: int = 256, unroll: int = 4) -> KernelDef:
+    """One workgroup per output. Pass n=N and row_bytes=4*K with decode_grid."""
+    _check_schedule(wgsize, unroll)
+    args = Args(x="ptr", w="ptr", y="ptr", n="u32", row_bytes="u32")
 
     def body(b: Builder) -> None:
-        x_ptr = b.load_arg("x")
-        w_ptr = b.load_arg("w")
-        y_ptr = b.load_arg("y")
-        k_chunks = b.load_arg("k_chunks")
-        row_bytes = b.load_arg("row_bytes")
-        b.wait(x_ptr, w_ptr, y_ptr, k_chunks, row_bytes)
+        x, w, y, n, stride = (b.load_arg(name) for name in ("x", "w", "y", "n", "row_bytes"))
+        b.wait(x, w, y, n, stride)
+        assert b.wgid_x is not None and b.wgid_y is not None
 
-        # 64-bit safe row base offset into weight matrix W (>4 GiB safe for large models).
-        assert b.wgid_x is not None
-        r_lo = b.s("row_lo")
-        r_hi = b.s("row_hi")
-        b.emit("s_mul_i32", dsts=[r_lo], srcs=[b.wgid_x, row_bytes])
-        b.emit("s_mul_hi_u32", dsts=[r_hi], srcs=[b.wgid_x, row_bytes])
-        w_row = b.s("w_row", dwords=2, align=2)
-        b.emit("s_add_u32", dsts=[w_row.slice(0, 1)], srcs=[w_ptr.slice(0, 1), r_lo])
-        b.emit("s_addc_u32", dsts=[w_row.slice(1, 1)], srcs=[w_ptr.slice(1, 1), r_hi])
+        def row_base(name, ptr, index, pitch):
+            lo, hi = b.s(name + "_lo"), b.s(name + "_hi")
+            base = b.s(name + "_base", dwords=2, align=2)
+            b.emit("s_mul_i32", dsts=[lo], srcs=[index, pitch])
+            b.emit("s_mul_hi_u32", dsts=[hi], srcs=[index, pitch])
+            b.emit("s_add_u32", dsts=[base.slice(0, 1)], srcs=[ptr.slice(0, 1), lo])
+            b.emit("s_addc_u32", dsts=[base.slice(1, 1)], srcs=[ptr.slice(1, 1), hi])
+            return base
 
-        lim = b.s("lim")
-        b.emit("s_mov_b32", dsts=[lim], srcs=[0x7FFF_FFFF])
-        rx = b.make_buffer_rsrc("rsrc_x", x_ptr, lim)
-        rw = b.make_buffer_rsrc("rsrc_w", w_row, lim)
-        ry = b.make_buffer_rsrc("rsrc_y", y_ptr, lim)
+        rx = b.make_buffer_rsrc("rx", row_base("x_row", x, b.wgid_y, stride), stride)
+        rw = b.make_buffer_rsrc("rw", row_base("w_row", w, b.wgid_x, stride), stride)
+        pitch = b.s("pitch")
+        b.emit("s_lshl_b32", dsts=[pitch], srcs=[n, 2])
+        out = row_base("y_row", y, b.wgid_y, pitch)
+        col = b.s("col")
+        b.emit("s_lshl_b32", dsts=[col], srcs=[b.wgid_x, 2])
+        lo, hi = out.slice(0, 1), out.slice(1, 1)
+        b.emit("s_add_u32", dsts=[lo], srcs=[lo, col])
+        b.emit("s_addc_u32", dsts=[hi], srcs=[hi, 0])
+        # With a four-byte window only tid 0 can store to this scalar.
+        ry = b.make_buffer_rsrc("ry", out, 4)
 
-        voff = b.v("voff")
-        b.emit("v_lshlrev_b32", dsts=[voff], srcs=[4, b.tid_x], comment="16B/lane")
-        acc = b.v("acc")
+        slot, addr, acc = b.v("slot"), b.v("addr"), b.v("acc")
+        b.emit("v_lshlrev_b32", dsts=[slot], srcs=[2, b.tid_x])
+        b.emit("v_mov_b32", dsts=[addr], srcs=[slot])
         b.emit("v_mov_b32", dsts=[acc], srcs=[0])
-
-        k_soff = b.s("k_soff")
-        b.emit("s_mov_b32", dsts=[k_soff], srcs=[0])
-        k_loop = b.label(".L_stream_k")
-
-        # Software-pipelined wide streaming loads: issue all unrolled loads before waiting on oldest.
-        wx_pairs = []
-        for u in range(unroll):
-            vx = b.v(f"vx_{u}", dwords=4, align=4)
-            vw = b.v(f"vw_{u}", dwords=4, align=4)
-            b.buffer_load(vx, voff, rx, k_soff, dwords=4, offset=u * 1024)
-            b.buffer_load(vw, voff, rw, k_soff, dwords=4, offset=u * 1024, nt=True)
-            wx_pairs.append((vx, vw))
-
-        for u, (vx, vw) in enumerate(wx_pairs):
+        left = b.s("left")
+        b.emit("s_sub_u32", dsts=[left], srcs=[stride, 1])
+        loop = b.label(".L_stream_k")
+        # Adjacent lanes read adjacent FP32s. Single-dword loads let the row
+        # descriptor zero-fill the final partial wave without touching the next row.
+        pairs = []
+        for i in range(unroll):
+            vx, vw = b.v(f"x{i}"), b.v(f"w{i}")
+            b.buffer_load(vx, addr, rx)
+            b.buffer_load(vw, addr, rw, nt=True)
+            b.emit("v_add_u32", dsts=[addr], srcs=[wgsize * 4, addr])
+            pairs.append((vx, vw))
+        for i, (vx, vw) in enumerate(pairs):
             b.wait(vx, vw)
-            for lane_w in range(4):
-                prod = b.v(f"p_{u}_{lane_w}")
-                b.emit("v_mul_f32", dsts=[prod], srcs=[vx.slice(lane_w, 1), vw.slice(lane_w, 1)])
-                b.emit("v_add_f32", dsts=[acc], srcs=[acc, prod])
+            prod = b.v(f"prod{i}")
+            b.emit("v_mul_f32", dsts=[prod], srcs=[vx, vw])
+            b.emit("v_add_f32", dsts=[acc], srcs=[acc, prod])
+        b.emit("s_sub_u32", dsts=[left], srcs=[left, wgsize * unroll * 4])
+        b.emit("s_cbranch_scc0", srcs=[loop])
 
-        b.emit("s_add_u32", dsts=[k_soff], srcs=[k_soff, unroll * 1024])
-        b.emit("s_sub_u32", dsts=[k_chunks], srcs=[k_chunks, 1])
-        b.emit("s_cbranch_scc1", srcs=[k_loop])
+        # Gather from lane XOR distance. DS addresses select a lane by bits 7:2.
+        for distance in (32, 16, 8, 4, 2, 1):
+            peer, value = b.v(f"peer{distance}"), b.v(f"value{distance}")
+            b.emit("v_xor_b32", dsts=[peer], srcs=[distance * 4, slot])
+            b.emit("ds_bpermute_b32", dsts=[value], srcs=[peer, acc])
+            b.wait(value)
+            b.emit("v_add_f32", dsts=[acc], srcs=[acc, value])
 
-        out_off = b.v("out_off")
-        b.emit("v_lshlrev_b32", dsts=[out_off], srcs=[2, b.tid_x])
-        b.buffer_store(acc, out_off, ry, nt=True, comment="deterministic partial store")
+        if wgsize > 64:
+            # Each wave writes disjoint slots. Broadcast its first lane to
+            # the workgroup and combine wave sums in increasing wave order.
+            shared = b.alloc_lds("wave_sums", wgsize * 4)
+            b.ds_write(slot, acc, shared, bytes_width=4)
+            b.wait_queue("lgkmcnt", 0)
+            b.barrier()
+            zero = b.v("zero")
+            b.emit("v_mov_b32", dsts=[zero], srcs=[0])
+            for wave in range(wgsize // 64):
+                partial = b.v(f"wave{wave}")
+                b.ds_read(partial, zero, shared, bytes_width=4, offset=wave * 256)
+                b.wait(partial)
+                if wave == 0:
+                    acc = partial
+                else:
+                    b.emit("v_add_f32", dsts=[acc], srcs=[acc, partial])
+        b.buffer_store(acc, slot, ry)
         b.wait_queue("vmcnt", 0)
         b.endpgm()
 
-    return KernelDef(
-        "decode_gemv_stream",
-        args,
-        body,
-        wgsize=wgsize,
-        target=target,
-        workgroup_ids=(True, False, False),
-    )
+    return KernelDef("decode_gemv_stream", args, body, wgsize=wgsize, target=target,
+                     workgroup_ids=(True, True, False))

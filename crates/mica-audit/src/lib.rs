@@ -5,6 +5,7 @@
 //! `s_waitcnt` RAW/WAW bugs, CDNA manual wait-state hazards, and 32-bit address overflow risks.
 
 pub mod audit;
+mod bundle;
 pub mod elf;
 pub mod msgpack;
 

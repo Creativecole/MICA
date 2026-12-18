@@ -285,11 +285,11 @@ def audit_path(
 
     if p.is_file():
         suffix = p.suffix.lower()
-        if scan_flydsl or suffix in {".json", ".py"}:
+        if suffix in {".json", ".py"}:
             return scan_flydsl_file(p, target=target)
         raw = p.read_bytes()
         is_elf = raw.startswith(b"\x7fELF") or raw.startswith(b"__CLANG_OFFLOAD_BUNDLE__")
-        if is_elf:
+        if is_elf or suffix == ".co":
             reps = audit_code_object(raw, target_hint=target)
             for r in reps:
                 r["source_file"] = p.name
@@ -329,8 +329,8 @@ def format_audit_markdown(
 ) -> str:
     """Formats one or more Rust audit reports into a clean Markdown engineering table."""
     lines = [
-        "| Kernel | Target | VGPR/AGPR/SGPR | LDS (B) | WG/CU (Occ%) | Instrs (MFMA/VMEM/DMA/DS/Spill) | Findings |",
-        "|---|---|---|---|---|---|---|",
+        "| Kernel | Target | VGPR/AGPR/SGPR | LDS (B) | WG/CU (Occ%) | Instrs (MFMA/VMEM/DMA/DS/Spill) | Findings | Status |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for r in reports:
         desc = r.get("descriptor") or {}
@@ -353,8 +353,13 @@ def format_audit_markdown(
             f"/{mix.get('scratch', 0)})"
         )
         findings = r.get("findings") or []
+        status = "PASS"
+        if not r.get("decoded_ok") or not mix.get("total"):
+            status = "INCOMPLETE"
+        elif any(f.get("severity") == "Error" for f in findings):
+            status = "FAIL"
         lines.append(
-            f"| `{r['kernel']}` | `{r['target']}` | {regs} | {lds} | {occ} | {mix_str} | {len(findings)} |"
+            f"| `{r['kernel']}` | `{r['target']}` | {regs} | {lds} | {occ} | {mix_str} | {len(findings)} | {status} |"
         )
 
     for r in reports:
@@ -407,7 +412,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--fail-on-error",
         action="store_true",
-        help="Exit with code 1 if any Error-severity finding is reported",
+        help="Exit with code 1 on Error findings, or 2 on incomplete decoding",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail on errors, incomplete decoding, or no instructions",
     )
     args = parser.parse_args(argv)
 
@@ -415,14 +425,24 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: path not found: {args.path}", file=sys.stderr)
         return 2
 
-    reports = audit_path(args.path, target=args.target, scan_flydsl=args.scan_flydsl)
+    try:
+        reports = audit_path(args.path, target=args.target, scan_flydsl=args.scan_flydsl)
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     if args.json:
         print(json.dumps(reports, indent=2))
     else:
         cap = None if args.all_findings else 20
         print(format_audit_markdown(reports, max_findings_per_kernel=cap))
 
-    if args.fail_on_error:
+    if args.fail_on_error or args.strict:
+        if any(not r.get("decoded_ok", False) for r in reports):
+            print("error: incomplete decode", file=sys.stderr)
+            return 2
+        if args.strict and (not reports or any(not r["mix"]["total"] for r in reports)):
+            print("error: no instructions to audit", file=sys.stderr)
+            return 2
         has_err = any(
             f.get("severity") == "Error"
             for r in reports

@@ -34,13 +34,13 @@ pub fn emit_code_object(artifact: &CompileArtifact) -> Result<Vec<u8>, String> {
     let code = assemble_text_body(&artifact.asm)?;
     let m = &artifact.manifest;
 
-    // Virtual address layout: .text at 0x1000 (256-byte aligned), .rodata at next 64B boundary.
-    let text_vaddr: u64 = 0x1000;
+    // Virtual address layout: .text at 0x100 (256-byte aligned), .rodata at next 64B boundary.
+    let text_vaddr: u64 = 0x100;
     let text_padded_len = align_up(code.len().max(4), 64);
     let rodata_vaddr: u64 = text_vaddr + text_padded_len as u64;
     let entry_offset: i64 = (text_vaddr as i64) - (rodata_vaddr as i64);
 
-    let kd = build_kernel_descriptor(
+    let mut kd = build_kernel_descriptor(
         m.lds_bytes,
         entry_offset,
         m.vgprs,
@@ -49,6 +49,7 @@ pub fn emit_code_object(artifact: &CompileArtifact) -> Result<Vec<u8>, String> {
         m.user_sgpr_count,
         m.workgroup_ids,
     );
+    kd[8..12].copy_from_slice(&m.kernarg_bytes.to_le_bytes());
     let note_bytes = build_amdgpu_metadata_note(artifact);
 
     // String tables
@@ -90,6 +91,22 @@ pub fn emit_code_object(artifact: &CompileArtifact) -> Result<Vec<u8>, String> {
     let note_off = out.len() as u64;
     out.extend_from_slice(&note_bytes);
     pad_to(&mut out, 8);
+
+    // Map headers, code, descriptor and metadata at identical file/virtual offsets.
+    // PT_NOTE also exposes the AMDHSA metadata to segment-based readers.
+    let mapped_size = out.len() as u64;
+    let mut phdrs = Vec::new();
+    for (kind, flags, offset, size, align) in [
+        (1u32, 5u32, 0u64, mapped_size, 4096u64), // PT_LOAD, PF_R | PF_X
+        (4, 4, note_off, note_bytes.len() as u64, 4), // PT_NOTE, PF_R
+    ] {
+        phdrs.extend_from_slice(&kind.to_le_bytes());
+        phdrs.extend_from_slice(&flags.to_le_bytes());
+        for field in [offset, offset, offset, size, size, align] {
+            phdrs.extend_from_slice(&field.to_le_bytes());
+        }
+    }
+    out[64..64 + phdrs.len()].copy_from_slice(&phdrs);
 
     let symtab_off = out.len() as u64;
     out.extend_from_slice(&symtab);
@@ -137,7 +154,7 @@ pub fn emit_code_object(artifact: &CompileArtifact) -> Result<Vec<u8>, String> {
         sh_note_name,
         SHT_NOTE,
         SHF_ALLOC,
-        0,
+        note_off,
         note_off,
         note_bytes.len() as u64,
         0,
@@ -192,10 +209,13 @@ pub fn emit_code_object(artifact: &CompileArtifact) -> Result<Vec<u8>, String> {
     ehdr[5] = 1; // ELFDATA2LSB
     ehdr[6] = 1; // EV_CURRENT
     ehdr[7] = 64; // ELFOSABI_AMDGPU_HSA
-    ehdr[8] = 2; // ELFABIVERSION_AMDGPU_HSA_V5
+    ehdr[8] = 3; // ELFABIVERSION_AMDGPU_HSA_V5
     ehdr[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
     ehdr[18..20].copy_from_slice(&EM_AMDGPU.to_le_bytes());
     ehdr[20..24].copy_from_slice(&1u32.to_le_bytes());
+    ehdr[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    ehdr[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    ehdr[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
     ehdr[40..48].copy_from_slice(&shoff.to_le_bytes());
     ehdr[48..52].copy_from_slice(&m.target.elf_flags().to_le_bytes());
     ehdr[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
@@ -214,7 +234,21 @@ pub fn assemble_external(
     out_co_path: &Path,
     target: mica_isa::Target,
 ) -> Result<(), String> {
-    let obj_path = out_co_path.with_extension("o");
+    // Reserve a scratch file without overwriting a caller's existing object.
+    let obj_path = out_co_path.with_extension("mica.tmp.o");
+    std::fs::File::create_new(&obj_path)
+        .map_err(|e| format!("cannot reserve temporary object: {e}"))?;
+    let result = assemble_and_link(asm_path, out_co_path, target, &obj_path);
+    let _ = std::fs::remove_file(obj_path);
+    result
+}
+
+fn assemble_and_link(
+    asm_path: &Path,
+    out_co_path: &Path,
+    target: mica_isa::Target,
+    obj_path: &Path,
+) -> Result<(), String> {
     let clang_try = Command::new("clang")
         .args([
             "-x",
@@ -226,7 +260,7 @@ pub fn assemble_external(
         ])
         .arg(asm_path)
         .arg("-o")
-        .arg(&obj_path)
+        .arg(obj_path)
         .output();
 
     let assembled = match clang_try {
@@ -240,7 +274,7 @@ pub fn assemble_external(
                 ])
                 .arg(asm_path)
                 .arg("-o")
-                .arg(&obj_path)
+                .arg(obj_path)
                 .output()
                 .map_err(|e| format!("failed to invoke llvm-mc/clang for AMDGPU: {e}"))?;
             if mc.status.success() {
@@ -255,14 +289,17 @@ pub fn assemble_external(
     };
     assembled?;
 
-    let link = Command::new("ld.lld")
-        .arg("-shared")
-        .arg(&obj_path)
-        .arg("-o")
-        .arg(out_co_path)
-        .output()
-        .map_err(|e| format!("failed to invoke ld.lld: {e}"))?;
-    let _ = std::fs::remove_file(&obj_path);
+    let link = Command::new(if cfg!(windows) {
+        "ld.lld.exe"
+    } else {
+        "ld.lld"
+    })
+    .arg("-shared")
+    .arg(obj_path)
+    .arg("-o")
+    .arg(out_co_path)
+    .output()
+    .map_err(|e| format!("failed to invoke ld.lld: {e}"))?;
     if !link.status.success() {
         return Err(format!(
             "ld.lld failed: {}",
@@ -272,7 +309,7 @@ pub fn assemble_external(
     Ok(())
 }
 
-fn assemble_text_body(asm: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn assemble_text_body(asm: &str) -> Result<Vec<u8>, String> {
     let items = parse_asm(asm).map_err(|e| e.to_string())?;
     let mut instrs: Vec<ParsedInstruction> = Vec::new();
     let mut label_to_idx: HashMap<String, usize> = HashMap::new();
@@ -291,7 +328,8 @@ fn assemble_text_body(asm: &str) -> Result<Vec<u8>, String> {
     let mut cur = 0usize;
     for ins in &instrs {
         offsets.push(cur);
-        let probe = encode_instruction(ins, Some(0)).map_err(|e| e.to_string())?;
+        let probe = encode_instruction(ins, Some(0))
+            .map_err(|e| format!("at +{cur:#x} ({}): {e}", ins.mnemonic))?;
         cur += probe.len();
     }
     offsets.push(cur);
@@ -306,9 +344,14 @@ fn assemble_text_body(asm: &str) -> Result<Vec<u8>, String> {
                     .get(lbl)
                     .ok_or_else(|| format!("undefined branch label '{lbl}'"))?;
                 let delta_bytes = (offsets[target_idx] as isize) - ((offsets[i] + 4) as isize);
-                Some((delta_bytes / 4) as i16)
+                Some(
+                    i16::try_from(delta_bytes / 4)
+                        .map_err(|_| format!("branch to '{lbl}' out of range"))?,
+                )
+            } else if let Some(ParsedOperand::Int(n)) = ins.operands.first() {
+                Some(i16::try_from(*n).map_err(|_| "branch displacement out of range")?)
             } else {
-                Some(0)
+                return Err("missing or invalid branch target".into());
             }
         } else {
             None
@@ -340,10 +383,11 @@ fn build_kernel_descriptor(
     };
     let vgpr_gran = (total_unified / 8).saturating_sub(1) & 0x3F;
     let accum_gran = (accum_offset / 4).saturating_sub(1) & 0x3F;
-    let sgpr_gran = (sgprs.max(8).div_ceil(8)).saturating_sub(1) & 0x0F;
+    // Match LLVM default reservations for VCC, flat scratch and XNACK.
+    let sgpr_gran = ((sgprs + 6).div_ceil(8)).saturating_sub(1) & 0x0F;
 
     let rsrc3: u32 = accum_gran;
-    let rsrc1: u32 = vgpr_gran | (sgpr_gran << 6) | (0x3 << 16) | (1 << 21) | (1 << 23);
+    let rsrc1: u32 = vgpr_gran | (sgpr_gran << 6) | (0xC << 16) | (1 << 21) | (1 << 23);
     let rsrc2: u32 = ((user_sgprs & 0x1F) << 1)
         | (u32::from(wgids[0]) << 7)
         | (u32::from(wgids[1]) << 8)
@@ -377,14 +421,44 @@ fn build_amdgpu_metadata_note(artifact: &CompileArtifact) -> Vec<u8> {
     kmap.insert(".private_segment_fixed_size".to_owned(), MpValue::UInt(0));
     kmap.insert(".wavefront_size".to_owned(), MpValue::UInt(64));
     kmap.insert(".sgpr_count".to_owned(), MpValue::UInt(u64::from(m.sgprs)));
-    kmap.insert(".vgpr_count".to_owned(), MpValue::UInt(u64::from(m.vgprs)));
+    let unified = if m.agprs == 0 {
+        m.vgprs
+    } else {
+        m.vgprs.next_multiple_of(4) + m.agprs
+    };
+    kmap.insert(".vgpr_count".to_owned(), MpValue::UInt(u64::from(unified)));
     kmap.insert(".agpr_count".to_owned(), MpValue::UInt(u64::from(m.agprs)));
     kmap.insert(
         ".max_flat_workgroup_size".to_owned(),
         MpValue::UInt(u64::from(m.wgsize)),
     );
 
+    let args = artifact
+        .physical_program
+        .args
+        .iter()
+        .map(|arg| {
+            let mut fields = BTreeMap::from([
+                (
+                    ".name".to_owned(),
+                    MpValue::Str(format!("arg_{}", arg.name)),
+                ),
+                (".value_kind".to_owned(), MpValue::Str(arg.kind.clone())),
+                (".size".to_owned(), MpValue::UInt(u64::from(arg.size))),
+                (".offset".to_owned(), MpValue::UInt(u64::from(arg.offset))),
+            ]);
+            if arg.kind == "global_buffer" {
+                fields.insert(".address_space".to_owned(), MpValue::Str("global".into()));
+            }
+            MpValue::Map(fields)
+        })
+        .collect();
+    kmap.insert(".args".into(), MpValue::Array(args));
     let mut root = BTreeMap::new();
+    root.insert(
+        "amdhsa.target".into(),
+        MpValue::Str(m.target.triple().into()),
+    );
     root.insert(
         "amdhsa.version".to_owned(),
         MpValue::Array(vec![MpValue::UInt(1), MpValue::UInt(2)]),

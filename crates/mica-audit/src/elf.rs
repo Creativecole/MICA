@@ -90,54 +90,11 @@ pub struct CodeObject {
     pub metadata: Option<MpValue>,
 }
 
-/// Unpacks a `__CLANG_OFFLOAD_BUNDLE__` archive to select the ELF entry matching `target`,
-/// or returns `bytes` unchanged if the input is already a raw ELF image.
-pub fn unbundle_offload(bytes: &[u8], target: Target) -> Result<Vec<u8>, ElfError> {
-    const MAGIC: &[u8] = b"__CLANG_OFFLOAD_BUNDLE__";
-    if bytes.starts_with(b"CCOB") {
-        return Err(ElfError(
-            "compressed clang offload bundle (CCOB): unbundle with clang-offload-bundler first"
-                .into(),
-        ));
-    }
-    if !bytes.starts_with(MAGIC) {
-        return Ok(bytes.to_vec());
-    }
-    let read_u64 = |at: usize| -> Result<u64, ElfError> {
-        bytes
-            .get(at..at + 8)
-            .map(|s| u64::from_le_bytes(s.try_into().expect("8")))
-            .ok_or_else(|| ElfError("truncated clang offload bundle".into()))
-    };
-    let count = read_u64(MAGIC.len())? as usize;
-    let mut at = MAGIC.len() + 8;
-    let mut found_ids = Vec::new();
-    for _ in 0..count {
-        let offset = read_u64(at)? as usize;
-        let size = read_u64(at + 8)? as usize;
-        let id_len = read_u64(at + 16)? as usize;
-        let id_bytes = bytes
-            .get(at + 24..at + 24 + id_len)
-            .ok_or_else(|| ElfError("truncated offload bundle id".into()))?;
-        let id = String::from_utf8_lossy(id_bytes).into_owned();
-        at += 24 + id_len;
-        let arch = id.rsplit("--").next().unwrap_or("");
-        if arch.split(':').next() == Some(target.name()) {
-            return bytes
-                .get(offset..offset + size)
-                .map(<[u8]>::to_vec)
-                .ok_or_else(|| ElfError("offload bundle entry out of bounds".into()));
-        }
-        found_ids.push(id);
-    }
-    Err(ElfError(format!(
-        "offload bundle contains no {} entry (found {found_ids:?})",
-        target.name()
-    )))
-}
+pub use crate::bundle::unbundle_offload;
 
 #[derive(Clone)]
 struct RawSection {
+    name_offset: u32,
     kind: u32,
     flags: u64,
     addr: u64,
@@ -155,8 +112,7 @@ struct RawSym {
     size: u64,
 }
 
-/// Parses an ELF64 AMDGPU code object (`.co`) from raw bytes.
-pub fn read_code_object(img: &[u8]) -> Result<CodeObject, ElfError> {
+fn section_table(img: &[u8]) -> Result<(Target, u32, Vec<RawSection>), ElfError> {
     if img.len() < 64 || &img[0..4] != b"\x7fELF" {
         return Err(ElfError(
             "not an ELF binary (missing \\x7fELF magic)".into(),
@@ -183,10 +139,14 @@ pub fn read_code_object(img: &[u8]) -> Result<CodeObject, ElfError> {
         return Err(ElfError("ELF has no valid section header table".into()));
     }
 
+    if shoff > img.len() || shnum > (img.len() - shoff) / shentsize {
+        return Err(ElfError("section header table outside ELF image".into()));
+    }
     let mut sections = Vec::with_capacity(shnum);
     for i in 0..shnum {
         let base = shoff + i * shentsize;
         sections.push(RawSection {
+            name_offset: r_u32(img, base)?,
             kind: r_u32(img, base + 4)?,
             flags: r_u64(img, base + 8)?,
             addr: r_u64(img, base + 16)?,
@@ -196,14 +156,67 @@ pub fn read_code_object(img: &[u8]) -> Result<CodeObject, ElfError> {
         });
     }
 
+    for sec in &sections {
+        // SHT_NOBITS occupies virtual memory only.
+        if sec.kind != 8
+            && sec
+                .offset
+                .checked_add(sec.size)
+                .is_none_or(|end| end > img.len() as u64)
+        {
+            return Err(ElfError("section outside ELF image".into()));
+        }
+    }
+
+    Ok((target, e_flags, sections))
+}
+
+/// Locate the complete executable .text range without relying on kernel symbols.
+/// Refuse multiple executable sections to avoid reporting partial coverage.
+pub fn text_range(img: &[u8]) -> Result<(Target, std::ops::Range<usize>), ElfError> {
+    let (target, _, sections) = section_table(img)?;
+    let names = sections
+        .get(usize::from(r_u16(img, 62)?))
+        .filter(|s| s.kind == 3)
+        .ok_or_else(|| ElfError("invalid section name table".into()))?;
+    let names = &img[names.offset as usize..(names.offset + names.size) as usize];
+    let mut executable = sections
+        .iter()
+        .filter(|s| s.flags & SHF_EXECINSTR != 0 && s.size > 0);
+    let text = executable
+        .next()
+        .ok_or_else(|| ElfError("missing or empty executable .text".into()))?;
+    if executable.next().is_some() {
+        return Err(ElfError(
+            "multiple executable sections are unsupported".into(),
+        ));
+    }
+    let name = names
+        .get(text.name_offset as usize..)
+        .and_then(|s| std::ffi::CStr::from_bytes_until_nul(s).ok());
+    if text.kind != 1 || name != Some(c".text") || text.flags & 0x800 != 0 {
+        return Err(ElfError(
+            "expected an uncompressed executable .text section".into(),
+        ));
+    }
+    Ok((
+        target,
+        text.offset as usize..(text.offset + text.size) as usize,
+    ))
+}
+
+/// Parses an ELF64 AMDGPU code object from raw bytes.
+pub fn read_code_object(img: &[u8]) -> Result<CodeObject, ElfError> {
+    let (target, e_flags, sections) = section_table(img)?;
     // Parse symbols from .symtab and .dynsym.
     let mut syms = Vec::new();
     for sec in &sections {
         if sec.kind == SHT_SYMTAB || sec.kind == SHT_DYNSYM {
-            let str_sec = sections.get(sec.link as usize);
-            let strtab = str_sec
+            let strtab = sections
+                .get(sec.link as usize)
+                .filter(|s| s.kind == 3)
                 .and_then(|s| img.get(s.offset as usize..(s.offset + s.size) as usize))
-                .unwrap_or(&[]);
+                .ok_or_else(|| ElfError("invalid symbol string table link".into()))?;
             let count = (sec.size as usize) / 24;
             for i in 0..count {
                 let b = sec.offset as usize + i * 24;
@@ -214,10 +227,17 @@ pub fn read_code_object(img: &[u8]) -> Result<CodeObject, ElfError> {
                 let st_shndx = r_u16(img, b + 6)?;
                 let st_value = r_u64(img, b + 8)?;
                 let st_size = r_u64(img, b + 16)?;
-                let name = read_cstr(strtab, st_name);
+                // ELF index zero denotes an unnamed symbol, even for an empty table.
+                if st_name == 0 {
+                    continue;
+                }
+                let name = strtab
+                    .get(st_name..)
+                    .and_then(|bytes| std::ffi::CStr::from_bytes_until_nul(bytes).ok())
+                    .ok_or_else(|| ElfError(format!("invalid symbol string at index {st_name}")))?;
                 if !name.is_empty() {
                     syms.push(RawSym {
-                        name,
+                        name: name.to_string_lossy().into_owned(),
                         kind: st_info & 0x0F,
                         section: st_shndx,
                         value: st_value,
@@ -277,7 +297,14 @@ pub fn read_code_object(img: &[u8]) -> Result<CodeObject, ElfError> {
     for s in &syms {
         if let Some(kname) = s.name.strip_suffix(".kd") {
             if let Some(sec) = sections.get(usize::from(s.section)) {
-                let rel = s.value.saturating_sub(sec.addr) as usize;
+                if sec.kind == 8
+                    || s.value < sec.addr
+                    || s.value - sec.addr > sec.size
+                    || sec.size - (s.value - sec.addr) < 64
+                {
+                    return Err(ElfError("invalid kernel descriptor location".into()));
+                }
+                let rel = (s.value - sec.addr) as usize;
                 let file_off = sec.offset as usize + rel;
                 if let Some(raw_kd) = img.get(file_off..file_off + 64) {
                     let kd: [u8; 64] = raw_kd.try_into().expect("64 bytes");
@@ -300,7 +327,14 @@ pub fn read_code_object(img: &[u8]) -> Result<CodeObject, ElfError> {
         if sec.flags & SHF_EXECINSTR == 0 {
             continue;
         }
-        let rel = s.value.saturating_sub(sec.addr) as usize;
+        if sec.kind == 8
+            || s.value < sec.addr
+            || s.value - sec.addr > sec.size
+            || s.size > sec.size - (s.value - sec.addr)
+        {
+            return Err(ElfError("invalid kernel code range".into()));
+        }
+        let rel = (s.value - sec.addr) as usize;
         let file_off = sec.offset as usize + rel;
         let max_avail = (sec.offset + sec.size) as usize;
         let code_len = if s.size > 0 {
@@ -379,30 +413,24 @@ pub fn decode_kernel_descriptor(kd: &[u8; 64]) -> KernelDescInfo {
     }
 }
 
-fn r_u16(b: &[u8], at: usize) -> Result<u16, ElfError> {
-    b.get(at..at + 2)
-        .map(|s| u16::from_le_bytes(s.try_into().expect("2")))
+fn field<const N: usize>(image: &[u8], at: usize) -> Result<[u8; N], ElfError> {
+    image
+        .get(at..)
+        .and_then(<[u8]>::first_chunk::<N>)
+        .copied()
         .ok_or_else(|| ElfError(format!("ELF read out of bounds at {at:#x}")))
+}
+
+fn r_u16(b: &[u8], at: usize) -> Result<u16, ElfError> {
+    field(b, at).map(u16::from_le_bytes)
 }
 
 fn r_u32(b: &[u8], at: usize) -> Result<u32, ElfError> {
-    b.get(at..at + 4)
-        .map(|s| u32::from_le_bytes(s.try_into().expect("4")))
-        .ok_or_else(|| ElfError(format!("ELF read out of bounds at {at:#x}")))
+    field(b, at).map(u32::from_le_bytes)
 }
 
 fn r_u64(b: &[u8], at: usize) -> Result<u64, ElfError> {
-    b.get(at..at + 8)
-        .map(|s| u64::from_le_bytes(s.try_into().expect("8")))
-        .ok_or_else(|| ElfError(format!("ELF read out of bounds at {at:#x}")))
-}
-
-fn read_cstr(table: &[u8], off: usize) -> String {
-    let Some(rest) = table.get(off..) else {
-        return String::new();
-    };
-    let end = rest.iter().position(|&c| c == 0).unwrap_or(rest.len());
-    String::from_utf8_lossy(&rest[..end]).into_owned()
+    field(b, at).map(u64::from_le_bytes)
 }
 
 const fn align4(n: usize) -> usize {

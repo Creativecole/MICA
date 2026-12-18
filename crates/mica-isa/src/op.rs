@@ -267,6 +267,7 @@ pub const OP_TABLE: &[OpSpec] = &[
     },
     OpSpec {
         reads_m0: true,
+        gfx950_only: true,
         ..base_op(
             "buffer_load_dwordx4_lds",
             OpClass::VmemLdsDma,
@@ -317,6 +318,8 @@ pub const OP_TABLE: &[OpSpec] = &[
         WaitQueue::Vmcnt,
     ),
     // --- LDS Operations (DS -> lgkmcnt) ---
+    // Wave-local gather uses the DS pipeline and its result waits on LGKM.
+    ds_op("ds_bpermute_b32", OpClass::DsRead, false),
     ds_op("ds_read_b32", OpClass::DsRead, false),
     ds_op("ds_read_b64", OpClass::DsRead, false),
     ds_op("ds_read_b128", OpClass::DsRead, false),

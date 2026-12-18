@@ -1,9 +1,8 @@
 """MI300X (`gfx942`) GEMM Roofline & LLM Batch Sweep benchmark driver.
 
 Run offline (`--dry-run`) on any CPU host to compile all kernels, emit native ELF64 `.co`
-binaries, verify 0 LDS bank conflicts, run the standalone auditor, and inspect occupancy +
-LLM batch dispatch decisions. Run without `--dry-run` on an MI300X ROCm host to measure
-empirical ceilings and alternating medians against `torch.matmul`.
+binaries, model LDS bank conflicts, run the standalone auditor, and inspect occupancy +
+LLM batch dispatch decisions. GPU benchmarking is not implemented.
 """
 
 from __future__ import annotations
@@ -25,9 +24,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Compile, emit .co, and audit offline without GPU")
     args = parser.parse_args(argv)
 
-    print(f"=== mica Kernel Suite ({args.target}) ===")
-    bank_proof = verify_gemm_lds_swizzle(banks=64 if args.target == "gfx950" else 32)
-    print(f"LDS Swizzle Proof: {bank_proof.summary()}\n")
+    if not args.dry_run:
+        parser.error("GPU benchmarking is not implemented. Use --dry-run for static estimates.")
+    print(f"=== MICA Kernel Suite ({args.target}) ===")
+    banks = 64 if args.target == "gfx950" else 32
+    plain = verify_gemm_lds_swizzle(banks=banks, swizzle=False)
+    tiled = verify_gemm_lds_swizzle(banks=banks)
+    print(f"Modeled v3 ds_read_b64 ({banks} banks, {tiled.phase_lanes} contiguous lanes/phase) "
+          f"plain {plain.max_way_conflict}-way, XOR {tiled.max_way_conflict}-way")
 
     builders = [
         build_vadd(target=args.target),
@@ -49,16 +53,14 @@ def main(argv: list[str] | None = None) -> int:
 
     print("\n=== LLM Inference Batch Dispatch Sweep (N=4096, K=4096) ===")
     disp = LinearDispatcher(target=args.target)
-    print("| M (Batch) | AI (FLOP/B) | Regime | Selected Kernel | Grid | Occ% |")
-    print("|---|---|---|---|---|---|")
+    print("| M (Batch) | AI (FLOP/B) | Regime | Selected Kernel | Grid | Padded M,N,K | Occ% |")
+    print("|---|---|---|---|---|---|---|")
     for row in disp.summarize_sweep():
         print(
             f"| {row['M']} | {row['AI_flop_per_byte']} | {row['regime']} | "
-            f"`{row['kernel']}` | {row['grid']} | {row['occupancy_pct']}% |"
+            f"`{row['kernel']}` | {row['grid']} | {row['padded_shape'] or '-'} | {row['occupancy_pct']}% |"
         )
 
-    if not args.dry_run:
-        print("\nNote: GPU execution requires a ROCm host with PyTorch ROCm + libamdhip64.so.")
     return 0
 
 

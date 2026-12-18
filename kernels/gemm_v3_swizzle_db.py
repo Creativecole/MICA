@@ -1,183 +1,189 @@
-"""GEMM v3 (Swizzled Ping-Pong Double-Buffered MFMA): MI300X compute-bound kernel design.
-
-Combines three key techniques that push CDNA 3 MFMA kernels toward the hardware power wall:
-1. Compile-time verified **0-bank-conflict XOR Swizzle LDS layout** (`SwizzledLayout` +
-   `analyze_lds_banks` proof asserted during kernel generation).
-2. **Ping-pong double-buffered LDS** (`buf0` / `buf1` distinct `LdsRegion`s) so `k+1`
-   global-to-LDS DMAs overlap with `k` MFMA waves without cross-wavefront LDS races.
-3. **Interleaved `ds_read_b128` + `v_mfma_f32_16x16x16_bf16`** schedule with fine-grained
-   non-zero `s_waitcnt lgkmcnt(N)` / `vmcnt(M)` lowering verified by the independent checker.
-"""
+"""Full-tile BF16 A @ B.T with alternating 32 KiB LDS stages and FP32 output."""
 
 from __future__ import annotations
 
 from mica.dsl import Args, Builder, KernelDef
-from mica.layout import BankConflictReport, Layout, Swizzle, SwizzledLayout, analyze_lds_banks
+from mica.layout import BankConflictReport, Swizzle, analyze_lds_banks
 
 
-def verify_gemm_lds_swizzle(tile_m: int = 128, tile_k: int = 64, banks: int = 32) -> BankConflictReport:
-    """Statically proves 0-bank-conflict LDS access for wave64 reading a `(tile_m, tile_k)` BF16 tile.
+# A row holds 64 BF16s. XOR the 8-byte chunk index with the low four row bits.
+_SWIZZLE = Swizzle(bits=4, base=3, shift=7)
 
-    Each lane `t in 0..63` reads a 16-byte (`ds_read_b128`, 8 BF16 elements) chunk at
-    `row = t % 16`, `k_group = t // 16` (4 groups of 8 BF16 = 32 BF16 = 64 bytes across K).
-    With a `(bits=3, base=4, shift=7)` byte-space XOR swizzle on a 128B-wide row,
-    all 8 lanes in each `ds_read_b128` hardware phase map to 32 distinct LDS banks.
-    """
-    raw_layout = Layout.row_major(tile_m, tile_k)
-    swizzled = SwizzledLayout(raw_layout, Swizzle(bits=3, base=4, shift=7), elem_bytes=2)
-    lane_offsets = [swizzled.byte_offset(lane % 16, (lane // 16) * 8) for lane in range(64)]
-    return analyze_lds_banks(lane_offsets, banks=banks, access_bytes=16, phase_lanes=32)
+
+def gemm_v3_grid(m: int, n: int, k: int) -> tuple[int, int, int]:
+    """Validate full pairs of K stages. Use k_pairs=K/128 and stride_bytes=2*K."""
+    if min(m, n, k) <= 0 or m % 128 or n % 128 or k % 128:
+        raise ValueError("v3 requires positive multiples of 128 for M, N and K")
+    if m // 128 > 65535 or max(m*k*2, n*k*2, m*n*4) >= 1 << 32:
+        raise ValueError("grid Y or 32-bit descriptor limit exceeded")
+    if max(k*2, n) >= 1 << 23:
+        raise ValueError("stride exceeds signed 24-bit multiply range")
+    return n // 128, m // 128, 1
+
+
+def verify_gemm_lds_swizzle(
+    tile_m: int = 128, tile_k: int = 64, banks: int = 32, *,
+    wgsize: int = 256, tile_n: int = 128, swizzle: bool = True,
+) -> BankConflictReport:
+    """Worst ds_read_b64 under a contiguous, one-dword-per-bank phase model."""
+    if banks not in (32, 64) or wgsize not in (64, 128, 192, 256):
+        raise ValueError("expected 32 or 64 banks and one to four complete waves")
+    if (tile_m, tile_n, tile_k) != (128, 128, 64):
+        raise ValueError("reads may exceed bounds outside the 128x128x64 layout")
+    # Every A/B subtile and stage starts on a 2048-byte boundary. Translation
+    # by that multiple preserves both the XOR mask and every bank index.
+    reports = []
+    for sub in range(4):
+        raw = [(tid % 16)*128 + sub*32 + (tid//16 % 4)*8 for tid in range(wgsize)]
+        offsets = [_SWIZZLE(x) for x in raw] if swizzle else raw
+        reports.append(analyze_lds_banks(offsets, banks=banks, access_bytes=8, phase_lanes=banks))
+    return max(reports, key=lambda report: report.max_way_conflict)
 
 
 def build_gemm_v3_swizzle_db(
-    *,
-    target: str = "gfx942",
-    wgsize: int = 256,
-    tile_m: int = 128,
-    tile_n: int = 128,
-    tile_k: int = 64,
+    *, target: str = "gfx942", wgsize: int = 256, tile_m: int = 128,
+    tile_n: int = 128, tile_k: int = 64,
 ) -> KernelDef:
-    """Builds a ping-pong double-buffered, 0-bank-conflict swizzled BF16 MFMA GEMM kernel."""
-    banks = 64 if target.lower() == "gfx950" else 32
-    bank_proof = verify_gemm_lds_swizzle(tile_m=tile_m, tile_k=tile_k, banks=banks)
-    if not bank_proof.conflict_free:
-        raise AssertionError(f"LDS swizzle failed bank-conflict proof: {bank_proof.summary()}")
-
+    """Each wave computes 32x128. Call gemm_v3_grid before launching."""
+    if (wgsize, tile_m, tile_n, tile_k) != (256, 128, 128, 64):
+        raise ValueError("v3 requires 256 threads and a 128x128x64 tile")
+    report = verify_gemm_lds_swizzle(banks=64 if target.lower() == "gfx950" else 32)
     args = Args(a="ptr", b="ptr", c="ptr", m="u32", n="u32", k_pairs="u32", stride_bytes="u32")
 
     def body(b: Builder) -> None:
-        a_stage_bytes = tile_m * tile_k * 2  # 16 KiB
-        b_stage_bytes = tile_k * tile_n * 2  # 16 KiB
-        # Double-buffered ping-pong LDS regions: 2 * (16 KiB + 16 KiB) = 64 KiB on MI300X.
-        lds_a0 = b.alloc_lds("tile_a_buf0", a_stage_bytes)
-        lds_b0 = b.alloc_lds("tile_b_buf0", b_stage_bytes)
-        lds_a1 = b.alloc_lds("tile_a_buf1", a_stage_bytes)
-        lds_b1 = b.alloc_lds("tile_b_buf1", b_stage_bytes)
+        def scalar(name, op, *src):
+            dst = b.s(name)
+            b.emit(op, dsts=[dst], srcs=list(src))
+            return dst
 
-        a_ptr = b.load_arg("a")
-        b_ptr = b.load_arg("b")
-        c_ptr = b.load_arg("c")
-        k_pairs = b.load_arg("k_pairs")
-        stride = b.load_arg("stride_bytes")
-        b.wait(a_ptr, b_ptr, c_ptr, k_pairs, stride)
+        def vector(name, op, *src):
+            dst = b.v(name)
+            b.emit(op, dsts=[dst], srcs=list(src))
+            return dst
 
-        assert b.wgid_x is not None
-        off_lo = b.s("off_lo")
-        off_hi = b.s("off_hi")
-        b.emit("s_mul_i32", dsts=[off_lo], srcs=[b.wgid_x, stride])
-        b.emit("s_mul_hi_u32", dsts=[off_hi], srcs=[b.wgid_x, stride])
-        a_base = b.s("a_base", dwords=2, align=2)
-        b.emit("s_add_u32", dsts=[a_base.slice(0, 1)], srcs=[a_ptr.slice(0, 1), off_lo])
-        b.emit("s_addc_u32", dsts=[a_base.slice(1, 1)], srcs=[a_ptr.slice(1, 1), off_hi])
+        stages = [(b.alloc_lds(f"a{i}", 16384), b.alloc_lds(f"b{i}", 16384)) for i in range(2)]
+        a, wt, c, m, n, pairs, stride = (b.load_arg(name) for name in
+                                        ("a", "b", "c", "m", "n", "k_pairs", "stride_bytes"))
+        b.wait(a, wt, c, m, n, pairs, stride)
+        assert b.wgid_x is not None and b.wgid_y is not None
+        ra = b.make_buffer_rsrc("ra", a, scalar("size_a", "s_mul_i32", m, stride))
+        rb = b.make_buffer_rsrc("rb", wt, scalar("size_b", "s_mul_i32", n, stride))
+        pitch = scalar("pitch", "s_lshl_b32", n, 2)
+        rc = b.make_buffer_rsrc("rc", c, scalar("size_c", "s_mul_i32", m, pitch))
 
-        limit = b.s("limit")
-        b.emit("s_mov_b32", dsts=[limit], srcs=[0x7FFF_FFFF])
-        ra = b.make_buffer_rsrc("rsrc_a", a_base, limit)
-        rb = b.make_buffer_rsrc("rsrc_b", b_ptr, limit)
-        rc = b.make_buffer_rsrc("rsrc_c", c_ptr, limit)
+        # DMA destinations are fixed: M0 + lane*4. Apply the inverse XOR to
+        # the global source instead. Each 1 KiB slab contains eight rows.
+        wave_v = vector("wave_v", "v_lshrrev_b32", 6, b.tid_x)
+        wave = scalar("wave", "v_readfirstlane_b32", wave_v)
+        row = vector("row", "v_lshrrev_b32", 5, b.tid_x)
+        pair = vector("pair", "v_and_b32", 31, b.tid_x)
+        byte = vector("byte", "v_lshlrev_b32", 2, pair)
+        mask = vector("mask", "v_lshlrev_b32", _SWIZZLE.base, row)
+        shuffled = vector("shuffled", "v_xor_b32", mask, byte)
+        line = vector("line", "v_mul_i32_i24", stride, row)
+        local = vector("local", "v_add_u32", line, shuffled)
+        wave_base = scalar("wave_base", "s_lshl_b32", wave, 8)
+        slab = scalar("slab", "s_lshl_b32", stride, 3)
+        block = scalar("block", "s_lshl_b32", stride, 7)
+        origins = []
+        for name, axis in (("a", b.wgid_y), ("b", b.wgid_x)):
+            base = scalar(name + "_block", "s_mul_i32", axis, block)
+            origins.append(vector(name + "_origin", "v_add_u32", base, local))
 
-        # Coalesced 16B global offset & XOR-swizzled LDS read addresses.
-        v_gmem = b.v("v_gmem")
-        b.emit("v_lshlrev_b32", dsts=[v_gmem], srcs=[4, b.tid_x])
+        # Lane 16*g+j supplies four BF16 values starting at K=sub*16+4*g.
+        j = vector("j", "v_and_b32", 15, b.tid_x)
+        group = vector("group", "v_lshrrev_b32", 4, b.tid_x)
+        g = vector("g", "v_and_b32", 3, group)
+        row_start = vector("row_start", "v_lshlrev_b32", _SWIZZLE.shift, j)
+        chunk = vector("chunk", "v_xor_b32", j, g)
+        inner = vector("inner", "v_lshlrev_b32", _SWIZZLE.base, chunk)
+        frag = vector("frag", "v_add_u32", row_start, inner)
+        wave_rows = scalar("wave_rows", "s_lshl_b32", wave, 12)
+        acc = [[b.a(f"acc{r}_{i}", dwords=4, align=4) for i in range(8)] for r in range(2)]
+        for stripe in acc:
+            for tile in stripe:
+                for t in range(4):
+                    b.emit("v_accvgpr_write_b32", dsts=[tile.slice(t, 1)], srcs=[0])
+        offset = scalar("offset", "s_mov_b32", 0)
+        left = scalar("left", "s_sub_u32", pairs, 1)
 
-        # Compute swizzled LDS address: raw ^ (((raw >> 7) & 7) << 4)
-        v_raw = b.v("v_raw")
-        b.emit("v_lshlrev_b32", dsts=[v_raw], srcs=[4, b.tid_x], comment="raw LDS byte addr")
-        v_swz_hi = b.v("v_swz_hi")
-        b.emit("v_lshrrev_b32", dsts=[v_swz_hi], srcs=[7, v_raw])
-        v_swz_m = b.v("v_swz_m")
-        b.emit("v_and_b32", dsts=[v_swz_m], srcs=[7, v_swz_hi])
-        v_swz_sh = b.v("v_swz_sh")
-        b.emit("v_lshlrev_b32", dsts=[v_swz_sh], srcs=[4, v_swz_m])
-        v_lds0 = b.v("v_lds0")
-        b.emit("v_xor_b32", dsts=[v_lds0], srcs=[v_raw, v_swz_sh], comment="0-conflict swizzle")
-        v_lds1 = b.v("v_lds1")
-        b.emit("v_add_u32", dsts=[v_lds1], srcs=[lds_a1.offset, v_lds0])
+        def prefetch(stage, tag):
+            for side, (region, desc, addr) in enumerate(zip(stages[stage], (ra, rb), origins)):
+                for i in range(16):
+                    key = f"{tag}_{side}_{i}"
+                    if i:
+                        addr = vector("addr" + key, "v_add_u32", slab, addr)
+                    # Row bit 3 toggles chunk bit 3 in alternating slabs.
+                    src = vector("odd" + key, "v_xor_b32", 64, addr) if i % 2 else addr
+                    dest = scalar("dest" + key, "s_add_u32", wave_base, region.offset + i*1024)
+                    b.set_m0(dest)
+                    b.buffer_load_lds(src, desc, region, offset, byte_range=(i*1024, (i+1)*1024))
+            b.emit("s_add_u32", dsts=[offset], srcs=[offset, 128])
 
-        # 2x2 MFMA accumulator register block (16 AGPRs per wave).
-        accs = [b.a(f"acc_{i}", dwords=4, align=4) for i in range(4)]
+        def compute(stage, tag):
+            la, lb = stages[stage]
+            for sub in range(4):
+                key = f"{tag}_{sub}"
+                pos = vector("pos" + key, "v_xor_b32", sub*32, frag) if sub else frag
+                a_pos = vector("apos" + key, "v_add_u32", wave_rows, pos)
+                xs = [b.v(f"x{key}_{r}", dwords=2, align=2) for r in range(2)]
+                ys = [b.v(f"y{key}_{i}", dwords=2, align=2) for i in range(8)]
+                for r, x in enumerate(xs):
+                    b.ds_read(x, a_pos, la, bytes_width=8, offset=la.offset + r*2048)
+                for i, y in enumerate(ys):
+                    b.ds_read(y, pos, lb, bytes_width=8, offset=lb.offset + i*2048)
+                for i, y in enumerate(ys):
+                    if i == 0:
+                        b.wait(*xs, y)
+                    else:
+                        b.wait(y)
+                    for r, x in enumerate(xs):
+                        tile = acc[r][i]
+                        b.mfma("v_mfma_f32_16x16x16_bf16", tile, x, y, tile)
 
-        k_soff = b.s("k_soff")
-        b.emit("s_mov_b32", dsts=[k_soff], srcs=[0])
+        def swap():
+            b.wait_queue("vmcnt", 0)
+            b.barrier()
 
-        # Prologue: prefetch K-stage 0 into buf0.
-        b.set_m0(lds_a0.offset, comment="prologue DMA -> buf0 A")
-        b.buffer_load_lds(v_gmem, ra, lds_a0, k_soff, dwords=4)
-        b.set_m0(lds_b0.offset, comment="prologue DMA -> buf0 B")
-        b.buffer_load_lds(v_gmem, rb, lds_b0, k_soff, dwords=4)
-        b.emit("s_add_u32", dsts=[k_soff], srcs=[k_soff, tile_k * 2])
+        prefetch(0, "prime")
+        swap()
+        loop = b.label(".L_pingpong")
+        prefetch(1, "odd")
+        compute(0, "even")
+        swap()
+        b.emit("s_sub_u32", dsts=[left], srcs=[left, 1])
+        b.emit("s_cbranch_scc1", srcs=[".L_drain"])
+        prefetch(0, "even")
+        compute(1, "odd")
+        swap()
+        b.emit("s_branch", srcs=[loop])
+        b.label(".L_drain")
+        compute(1, "last")
 
-        b.wait_lds(lds_a0)
-        b.wait_lds(lds_b0)
-        b.barrier(comment="buf0 ready")
-
-        # Main ping-pong loop: each iteration executes 2 K-stages (buf0 while prefetching buf1,
-        # then buf1 while prefetching next buf0).
-        k_loop = b.label(".L_pingpong")
-
-        def emit_stage(
-            cur_a,
-            cur_b,
-            nxt_a,
-            nxt_b,
-            v_addr,
-            tag: str,
-        ) -> None:
-            # Issue next-stage global->LDS DMA immediately to hide HBM3 latency behind MFMAs.
-            b.set_m0(nxt_a.offset, comment=f"prefetch {tag} A")
-            b.buffer_load_lds(v_gmem, ra, nxt_a, k_soff, dwords=4)
-            b.set_m0(nxt_b.offset, comment=f"prefetch {tag} B")
-            b.buffer_load_lds(v_gmem, rb, nxt_b, k_soff, dwords=4)
-
-            # Interleaved ds_read_b128 + 2x2 MFMA micro-pipeline over current LDS buffer.
-            a0 = b.v(f"{tag}_a0", dwords=4, align=4)
-            a1 = b.v(f"{tag}_a1", dwords=4, align=4)
-            b0 = b.v(f"{tag}_b0", dwords=4, align=4)
-            b1 = b.v(f"{tag}_b1", dwords=4, align=4)
-
-            b.ds_read(a0, v_addr, cur_a, bytes_width=16, offset=0)
-            b.ds_read(b0, v_addr, cur_b, bytes_width=16, offset=cur_b.offset - cur_a.offset)
-            b.ds_read(a1, v_addr, cur_a, bytes_width=16, offset=2048)
-            b.ds_read(b1, v_addr, cur_b, bytes_width=16, offset=cur_b.offset - cur_a.offset + 2048)
-
-            # Fine-grained wait: only wait for a0 & b0 first while a1 & b1 stay in flight!
-            b.wait(a0, b0)
-            b.mfma("v_mfma_f32_16x16x16_bf16", accs[0], a0.slice(0, 2), b0.slice(0, 2), accs[0])
-            b.mfma("v_mfma_f32_16x16x16_bf16", accs[1], a0.slice(2, 2), b0.slice(2, 2), accs[1])
-
-            # Now wait for a1 & b1 and issue remaining MFMAs.
-            b.wait(a1, b1)
-            b.mfma("v_mfma_f32_16x16x16_bf16", accs[2], a1.slice(0, 2), b1.slice(0, 2), accs[2])
-            b.mfma("v_mfma_f32_16x16x16_bf16", accs[3], a1.slice(2, 2), b1.slice(2, 2), accs[3])
-
-            b.emit("s_add_u32", dsts=[k_soff], srcs=[k_soff, tile_k * 2])
-            b.wait_lds(nxt_a)
-            b.wait_lds(nxt_b)
-            b.barrier(comment=f"swap ping-pong after {tag}")
-
-        emit_stage(lds_a0, lds_b0, lds_a1, lds_b1, v_lds0, "s0")
-        emit_stage(lds_a1, lds_b1, lds_a0, lds_b0, v_lds1, "s1")
-
-        b.emit("s_sub_u32", dsts=[k_pairs], srcs=[k_pairs, 1])
-        b.emit("s_cbranch_scc1", srcs=[k_loop])
-
-        # Epilogue: drain final AGPR accumulators into VGPRs and store to global C.
-        out_v = b.v("out_c", dwords=4, align=4)
-        for idx in range(4):
-            b.emit("v_accvgpr_read_b32", dsts=[out_v.slice(idx, 1)], srcs=[accs[0].slice(idx, 1)])
-        b.buffer_store(out_v, v_gmem, rc, dwords=4, nt=True, comment="store C tile")
+        # C row = 128*wg_y + 32*wave + 16*r + 4*g + t.
+        row0 = scalar("row0", "s_lshl_b32", b.wgid_y, 7)
+        start = scalar("start", "s_mul_i32", row0, pitch)
+        col0 = scalar("col0", "s_lshl_b32", b.wgid_x, 9)
+        origin = scalar("origin", "s_add_u32", start, col0)
+        wave_group = vector("wave_group", "v_lshlrev_b32", 3, wave_v)
+        group0 = vector("group0", "v_add_u32", wave_group, g)
+        rows = vector("rows", "v_mul_i32_i24", n, group0)
+        delta = vector("delta", "v_lshlrev_b32", 4, rows)
+        col = vector("col", "v_lshlrev_b32", 2, j)
+        pos = vector("pos", "v_add_u32", col, delta)
+        first = vector("first", "v_add_u32", origin, pos)
+        stripe_pitch = scalar("stripe_pitch", "s_lshl_b32", pitch, 4)
+        for r, stripe in enumerate(acc):
+            out = first if not r else vector("second", "v_add_u32", stripe_pitch, first)
+            for t in range(4):
+                if t:
+                    out = vector(f"out{r}_{t}", "v_add_u32", pitch, out)
+                for i, tile in enumerate(stripe):
+                    val = vector(f"c{r}_{t}_{i}", "v_accvgpr_read_b32", tile.slice(t, 1))
+                    b.buffer_store(val, out, rc, offset=i*64)
         b.wait_queue("vmcnt", 0)
         b.endpgm()
 
-    return KernelDef(
-        "gemm_v3_swizzle_db",
-        args,
-        body,
-        wgsize=wgsize,
-        target=target,
-        workgroup_ids=(True, True, False),
-        meta={
-            "tile": (tile_m, tile_n, tile_k),
-            "bank_proof": bank_proof.summary(),
-        },
-    )
+    return KernelDef("gemm_v3_swizzle_db", args, body, wgsize=wgsize, target=target,
+                     workgroup_ids=(True, True, False),
+                     meta={"tile": (tile_m, tile_n, tile_k), "bank_proof": report.summary()})

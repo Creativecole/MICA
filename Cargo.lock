@@ -19,66 +19,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mica-audit"
-version = "0.1.0"
-dependencies = [
- "mica-ir",
- "mica-isa",
- "mica-passes",
- "serde",
-]
-
-[[package]]
-name = "mica-codegen"
-version = "0.1.0"
-dependencies = [
- "mica-audit",
- "mica-ir",
- "mica-isa",
- "mica-passes",
- "serde",
-]
-
-[[package]]
-name = "mica-ir"
-version = "0.1.0"
-dependencies = [
- "mica-isa",
- "serde",
-]
-
-[[package]]
-name = "mica-isa"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "mica-passes"
-version = "0.1.0"
-dependencies = [
- "mica-ir",
- "mica-isa",
- "serde",
-]
-
-[[package]]
-name = "mica-py"
-version = "0.1.0"
-dependencies = [
- "mica-audit",
- "mica-codegen",
- "mica-ir",
- "mica-isa",
- "mica-passes",
- "pyo3",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -130,6 +70,75 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "mica-audit"
+version = "0.1.0"
+dependencies = [
+ "mica-ir",
+ "mica-isa",
+ "mica-passes",
+ "serde",
+]
+
+[[package]]
+name = "mica-binding-check"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "serde_json",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "mica-codegen"
+version = "0.1.0"
+dependencies = [
+ "mica-audit",
+ "mica-ir",
+ "mica-isa",
+ "mica-passes",
+ "serde",
+]
+
+[[package]]
+name = "mica-ir"
+version = "0.1.0"
+dependencies = [
+ "mica-isa",
+ "serde",
+]
+
+[[package]]
+name = "mica-isa"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "mica-passes"
+version = "0.1.0"
+dependencies = [
+ "mica-ir",
+ "mica-isa",
+ "serde",
+]
+
+[[package]]
+name = "mica-py"
+version = "0.1.0"
+dependencies = [
+ "mica-audit",
+ "mica-codegen",
+ "mica-ir",
+ "mica-isa",
+ "mica-passes",
+ "pyo3",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

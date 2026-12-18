@@ -14,7 +14,7 @@ use mica_passes::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::elf::{read_code_object, unbundle_offload, KernelDescInfo};
+use crate::elf::{read_code_object, KernelDescInfo};
 
 /// Instruction mix breakdown for static performance and roofline diagnosis.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,12 +105,11 @@ pub fn audit_code_object(
     raw_bytes: &[u8],
     target_hint: Option<Target>,
 ) -> Result<Vec<AuditReport>, String> {
-    let elf_bytes = if let Some(t) = target_hint {
-        unbundle_offload(raw_bytes, t).map_err(|e| e.0)?
-    } else {
-        raw_bytes.to_vec()
+    let image = match target_hint {
+        Some(target) => crate::bundle::select(raw_bytes, target).map_err(|err| err.0)?,
+        None => raw_bytes,
     };
-    let obj = read_code_object(&elf_bytes).map_err(|e| e.0)?;
+    let obj = read_code_object(image).map_err(|e| e.0)?;
     let mut reports = Vec::with_capacity(obj.kernels.len());
 
     for k in &obj.kernels {

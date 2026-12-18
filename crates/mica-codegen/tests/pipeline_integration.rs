@@ -79,7 +79,7 @@ fn sample_dma_mfma_program(target: Target, include_barrier: bool) -> Program {
     ];
 
     let mut dma = Instr::op(
-        "buffer_load_dwordx4",
+        "buffer_load_dword",
         vec![],
         vec![
             Operand::Virt(ValId(3)),
@@ -243,6 +243,21 @@ fn full_compile_emit_co_and_binary_audit_round_trip() {
         "clean compiled .co must have 0 audit findings, got {:?}",
         reports[0].findings
     );
+}
+
+#[test]
+fn wide_lds_dma_requires_gfx950() {
+    let mut prog = sample_dma_mfma_program(Target::Gfx942, true);
+    let ins = prog
+        .instrs
+        .iter_mut()
+        .find(|i| i.mnemonic == "buffer_load_dword")
+        .unwrap();
+    ins.mnemonic = "buffer_load_dwordx4".into();
+    let errors = compile_program(&prog, CompileOptions::default()).unwrap_err();
+    assert!(errors.iter().any(|e| e.kind == DiagKind::TargetUnsupported));
+    prog.target = Target::Gfx950;
+    compile_program(&prog, CompileOptions::default()).unwrap();
 }
 
 #[test]

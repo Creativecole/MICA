@@ -172,7 +172,9 @@ class Builder:
     ) -> None:
         self.name = name
         self.args = args
-        self.target = target
+        if target.lower() not in {"gfx942", "gfx950"}:
+            raise ValueError(f"unsupported target: {target}")
+        self.target = target.lower()
         self.wgsize = wgsize
         self.workgroup_ids = list(workgroup_ids)
         self.user_sgpr_count = 2
@@ -421,12 +423,12 @@ class Builder:
         region: LdsRegion,
         soffset: Val | int = 0,
         *,
-        dwords: int = 4,
+        dwords: int = 1,
         offset: int = 0,
         byte_range: tuple[int, int] | None = None,
         comment: str | None = None,
     ) -> None:
-        """Emits a direct VMEM-to-LDS DMA (`buffer_load_dword[x4] ... offen lds`)."""
+        """Emit a direct VMEM-to-LDS DMA. Wide loads require gfx950."""
         op = {1: "buffer_load_dword", 4: "buffer_load_dwordx4"}[dwords]
         mods: list[dict[str, Any]] = [{"Flag": "offen"}]
         if offset:

@@ -1,0 +1,15 @@
+[package]
+name = "mica-binding-check"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "2", features = ["full", "visit"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true

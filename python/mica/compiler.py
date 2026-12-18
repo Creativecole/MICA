@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Callable
 
 from mica import _native
@@ -45,6 +46,14 @@ class CompiledKernel:
     def emit_co(self) -> bytes:
         """Emits a self-contained AMDGPU ELF64 `.co` code object via the native Rust codec."""
         return bytes(_native.emit_code_object_bytes(self._artifact_json))
+
+    def emit_llvm(self) -> bytes:
+        """Assemble and link with an AMDGPU-enabled LLVM toolchain on PATH."""
+        with TemporaryDirectory(prefix="mica-") as directory:
+            asm = self.save_asm(Path(directory) / "kernel.s")
+            output = asm.with_suffix(".co")
+            _native.assemble_external(asm, output, self.target)
+            return output.read_bytes()
 
     def save_asm(self, path: str | Path) -> Path:
         """Writes the rendered AMDHSA `.s` assembly to disk."""

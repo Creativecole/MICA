@@ -84,7 +84,7 @@ def emit_dma(rsrc, lds_ptr, global_offset, bits):
     llvm.InlineAsmOp(
         None,
         [lds_ptr, global_offset, rsrc],
-        "s_mov_b32 m0, $0\\n\\tbuffer_load_dwordx4 $1, $2, 0 offen " + bits + " lds",
+        "s_mov_b32 m0, $0\\n\\tbuffer_load_dword $1, $2, 0 offen " + bits + " lds",
         "s,v,s",
         has_side_effects=True,
     )
@@ -94,7 +94,7 @@ def emit_dma(rsrc, lds_ptr, global_offset, pol):
     llvm.InlineAsmOp(
         None,
         [lds_ptr, global_offset, rsrc],
-        f"s_mov_b32 m0, $0\\n\\ts_nop 0\\n\\tbuffer_load_dwordx4 $1, $2, 0 offen {pol} lds",
+        f"s_mov_b32 m0, $0\\n\\ts_nop 0\\n\\tbuffer_load_dword $1, $2, 0 offen {pol} lds",
         "s,v,s",
         has_side_effects=True,
     )

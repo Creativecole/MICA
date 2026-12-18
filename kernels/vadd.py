@@ -2,11 +2,23 @@
 
 from __future__ import annotations
 
-from mica.dsl import Args, Builder, KernelDef
+from mica.dsl import Args, Builder, KernelDef, cdiv
+
+
+def vadd_grid(n: int, wgsize: int = 256) -> tuple[int, int, int]:
+    """Validate the descriptor byte count and every lane's 32-bit byte offset."""
+    if not 1 <= wgsize <= 1024:
+        raise ValueError("wgsize must be in [1, 1024]")
+    groups = cdiv(n, wgsize)
+    if not 0 < n < (1 << 30) or groups * wgsize > (1 << 30):
+        raise ValueError("VADD requires a nonempty input and 32-bit byte addressing")
+    return groups, 1, 1
 
 
 def build_vadd(*, target: str = "gfx942", wgsize: int = 256) -> KernelDef:
     """Builds a minimal `vadd` kernel using explicit buffer descriptors and `b.wait(...)`."""
+    if not 1 <= wgsize <= 1024:
+        raise ValueError("wgsize must be in [1, 1024]")
     args = Args(x="ptr", y="ptr", z="ptr", n="u32")
 
     def body(b: Builder) -> None:
@@ -26,9 +38,11 @@ def build_vadd(*, target: str = "gfx942", wgsize: int = 256) -> KernelDef:
 
         # Global byte offset: (wgid_x * wgsize + tid_x) * 4.
         wg_base = b.s("wg_base")
-        wg_shift = wgsize.bit_length() - 1
         assert b.wgid_x is not None
-        b.emit("s_lshl_b32", dsts=[wg_base], srcs=[b.wgid_x, wg_shift])
+        if wgsize & (wgsize - 1):
+            b.emit("s_mul_i32", dsts=[wg_base], srcs=[b.wgid_x, wgsize])
+        else:
+            b.emit("s_lshl_b32", dsts=[wg_base], srcs=[b.wgid_x, wgsize.bit_length() - 1])
         gid = b.v("gid")
         b.emit("v_add_u32", dsts=[gid], srcs=[wg_base, b.tid_x])
         voff = b.v("voff")
@@ -42,7 +56,7 @@ def build_vadd(*, target: str = "gfx942", wgsize: int = 256) -> KernelDef:
 
         out = b.v("out")
         b.emit("v_add_f32", dsts=[out], srcs=[a, c], comment="x[i] + y[i]")
-        b.buffer_store(out, voff, rz, nt=True, comment="store z[i]")
+        b.buffer_store(out, voff, rz, comment="store z[i]")
         b.wait_queue("vmcnt", 0)
         b.endpgm()
 

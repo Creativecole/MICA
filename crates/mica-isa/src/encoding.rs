@@ -73,7 +73,7 @@ pub const fn encode_waitcnt_simm16(
         Some(l) => l & 0x0F,
         None => 0x0F,
     };
-    let mut simm: u16 = 0x3080; // unused bits [13:12] and [7] set to 1 per hardware encoding
+    let mut simm: u16 = 0; // LLVM leaves the reserved bits clear
     simm |= (vm as u16) & 0x000F;
     simm |= ((exp as u16) & 0x0007) << 4;
     simm |= ((lgkm as u16) & 0x000F) << 8;
@@ -103,6 +103,14 @@ pub fn encode_instruction(
     ins: &ParsedInstruction,
     rel_dwords: Option<i16>,
 ) -> Result<Vec<u8>, CodecError> {
+    for operand in &ins.operands {
+        if let ParsedOperand::Reg { file, start, count } = operand {
+            let limit = if *file == RegFile::S { 106 } else { 256 };
+            if *count == 0 || u32::from(*start) + u32::from(*count) > limit {
+                return Err(CodecError::new(None, "register range out of bounds"));
+            }
+        }
+    }
     match ins.mnemonic.as_str() {
         // --- SOPP (bits [31:23] = 0b101111111 = 0x17F, op in [22:16], simm16 in [15:0]) ---
         "s_nop" => {
@@ -114,6 +122,7 @@ pub fn encode_instruction(
             Ok(sopp(0x00, n))
         }
         "s_endpgm" => Ok(sopp(0x01, 0)),
+        "s_code_end" => Ok(sopp(0x1f, 0)),
         "s_branch" => Ok(sopp(0x02, rel_dwords.unwrap_or(0) as u16)),
         "s_cbranch_scc0" => Ok(sopp(0x04, rel_dwords.unwrap_or(0) as u16)),
         "s_cbranch_scc1" => Ok(sopp(0x05, rel_dwords.unwrap_or(0) as u16)),
@@ -124,6 +133,23 @@ pub fn encode_instruction(
         "s_barrier" => Ok(sopp(0x0A, 0)),
         "s_waitcnt" => {
             let (vm, lgkm, exp) = ins.wait_counts();
+            if let [ParsedOperand::Int(v)] = ins.operands.as_slice() {
+                if ins.mods.is_empty() {
+                    return Ok(sopp(
+                        0x0C,
+                        u16::try_from(*v)
+                            .map_err(|_| CodecError::new(None, "invalid wait immediate"))?,
+                    ));
+                }
+            }
+            if !ins.operands.is_empty()
+                || ins.mods.is_empty()
+                || vm > Some(63)
+                || exp > Some(7)
+                || lgkm > Some(15)
+            {
+                return Err(CodecError::new(None, "invalid s_waitcnt counters"));
+            }
             let simm = encode_waitcnt_simm16(vm, exp, lgkm);
             Ok(sopp(0x0C, simm))
         }
@@ -161,6 +187,7 @@ pub fn encode_instruction(
         "ds_write_b32" => encode_ds(0x0D, ins, true),
         "ds_write_b64" => encode_ds(0x4D, ins, true),
         "ds_write_b128" => encode_ds(0xDF, ins, true),
+        "ds_bpermute_b32" => encode_ds(0x3F, ins, false),
         "ds_read_b32" => encode_ds(0x36, ins, false),
         "ds_read_b64" => encode_ds(0x76, ins, false),
         "ds_read_b128" => encode_ds(0xFF, ins, false),
@@ -182,7 +209,47 @@ pub fn encode_instruction(
         "v_xor_b32" | "v_xor_b32_e32" => encode_vop2(0x15, ins),
         "v_add_u32" | "v_add_u32_e32" => encode_vop2(0x34, ins),
 
+        // VOP1 with a scalar destination.
+        "v_readfirstlane_b32" => {
+            let [ParsedOperand::Reg {
+                file: RegFile::S,
+                start: dst @ 0..=105,
+                count: 1,
+            }, ParsedOperand::Reg {
+                file: RegFile::V,
+                start: src @ 0..=255,
+                count: 1,
+            }] = ins.operands.as_slice()
+            else {
+                return Err(CodecError::new(None, "expected one SGPR and one VGPR"));
+            };
+            let word = 0x7e00_0500 | (u32::from(*dst) << 17) | u32::from(*src);
+            Ok(word.to_le_bytes().to_vec())
+        }
         // --- VOP3P-ACCVGPR & MFMA (64-bit, bits [31:23] = 0b110100111 = 0x1A7) ---
+        "v_accvgpr_write" | "v_accvgpr_write_b32" => {
+            let [ParsedOperand::Reg {
+                file: RegFile::A,
+                start: dst @ 0..=255,
+                count: 1,
+            }, src] = ins.operands.as_slice()
+            else {
+                return Err(CodecError::new(
+                    None,
+                    "expected one AGPR destination and a source",
+                ));
+            };
+            if matches!(src, ParsedOperand::Reg { count, .. } if *count != 1) {
+                return Err(CodecError::new(None, "expected a single source register"));
+            }
+            let (value, literal) = encode_vsrc9(Some(src))?;
+            if literal.is_some() || value < 128 {
+                return Err(CodecError::new(None, "expected VGPR or inline constant"));
+            }
+            let lo = 0xd3d9_4000 | u32::from(*dst);
+            let hi = 0x1800_0000 | u32::from(value);
+            Ok([lo.to_le_bytes(), hi.to_le_bytes()].concat())
+        }
         "v_accvgpr_read" | "v_accvgpr_read_b32" => encode_accvgpr_read(ins),
         "v_mfma_f32_32x32x8_bf16" => encode_mfma(0x60, ins),
         "v_mfma_f32_16x16x16_bf16" => encode_mfma(0x61, ins),
@@ -262,6 +329,23 @@ fn encode_vop2(op: u32, ins: &ParsedInstruction) -> Result<Vec<u8>, CodecError> 
     Ok(out)
 }
 
+fn checked_offset(ins: &ParsedInstruction, max: i64) -> Result<u32, CodecError> {
+    let mut offsets = ins
+        .mods
+        .iter()
+        .filter(|m| matches!(m, ParsedMod::KeyValue { key, .. } if key == "offset"));
+    if offsets.next().is_none() {
+        return Ok(0);
+    }
+    match ins.offset_mod() {
+        Some(n) if (0..=max).contains(&n) && offsets.next().is_none() => Ok(n as u32),
+        _ => Err(CodecError::new(
+            None,
+            format!("expected one offset in [0, {max}]"),
+        )),
+    }
+}
+
 fn encode_mubuf(op: u32, ins: &ParsedInstruction) -> Result<Vec<u8>, CodecError> {
     let lds = ins.has_lds_mod();
     let offen = ins
@@ -275,12 +359,16 @@ fn encode_mubuf(op: u32, ins: &ParsedInstruction) -> Result<Vec<u8>, CodecError>
     let glc = ins
         .mods
         .iter()
-        .any(|m| matches!(m, ParsedMod::Flag(f) if f == "glc"));
+        .any(|m| matches!(m, ParsedMod::Flag(f) if f == "glc" || f == "sc0"));
     let slc = ins
         .mods
         .iter()
-        .any(|m| matches!(m, ParsedMod::Flag(f) if f == "slc"));
-    let offset = ins.offset_mod().unwrap_or(0) as u32 & 0x0FFF;
+        .any(|m| matches!(m, ParsedMod::Flag(f) if f == "slc" || f == "nt"));
+    let sc1 = ins
+        .mods
+        .iter()
+        .any(|m| matches!(m, ParsedMod::Flag(f) if f == "sc1"));
+    let offset = checked_offset(ins, 0x0FFF)?;
 
     let (vdata, vaddr, srsrc, soff) = if lds {
         let vaddr = encode_vgpr(ins.operands.first())?;
@@ -305,6 +393,7 @@ fn encode_mubuf(op: u32, ins: &ParsedInstruction) -> Result<Vec<u8>, CodecError>
         | ((op & 0x7F) << 18)
         | (u32::from(slc) << 17)
         | (u32::from(lds) << 16)
+        | (u32::from(sc1) << 15)
         | (u32::from(glc) << 14)
         | (u32::from(idxen) << 13)
         | (u32::from(offen) << 12)
@@ -320,8 +409,31 @@ fn encode_mubuf(op: u32, ins: &ParsedInstruction) -> Result<Vec<u8>, CodecError>
 }
 
 fn encode_ds(op: u32, ins: &ParsedInstruction, is_write: bool) -> Result<Vec<u8>, CodecError> {
-    let offset = ins.offset_mod().unwrap_or(0) as u32 & 0xFFFF;
-    let (addr, data0, vdst) = if is_write {
+    let offset = checked_offset(ins, 0xFFFF)?;
+    let (addr, data0, vdst) = if op == 0x3F {
+        if ins.operands.len() != 3
+            || !ins.operands.iter().all(|v| {
+                matches!(
+                    v,
+                    ParsedOperand::Reg {
+                        file: RegFile::V,
+                        count: 1,
+                        ..
+                    }
+                )
+            })
+        {
+            return Err(CodecError::new(
+                None,
+                "ds_bpermute_b32 requires three single VGPRs",
+            ));
+        }
+        (
+            encode_vgpr(ins.operands.get(1))?,
+            encode_vgpr(ins.operands.get(2))?,
+            encode_vgpr(ins.operands.first())?,
+        )
+    } else if is_write {
         (
             encode_vgpr(ins.operands.first())?,
             encode_vgpr(ins.operands.get(1))?,
@@ -358,12 +470,12 @@ fn encode_smem(op: u32, ins: &ParsedInstruction) -> Result<Vec<u8>, CodecError> 
         }
     };
     let offset = match ins.operands.get(2) {
-        Some(ParsedOperand::Int(v)) => (*v as u32) & 0x001F_FFFF,
+        Some(ParsedOperand::Int(v)) if (0..=0x001F_FFFF).contains(v) => *v as u32,
         None => 0,
         _ => {
             return Err(CodecError::new(
                 None,
-                "SMEM offset must be an immediate integer",
+                "SMEM offset must be an unsigned 21-bit immediate",
             ))
         }
     };
@@ -385,8 +497,8 @@ fn encode_accvgpr_read(ins: &ParsedInstruction) -> Result<Vec<u8>, CodecError> {
         }) if *start <= 255 => u32::from(*start) + 256,
         _ => return Err(CodecError::new(None, "v_accvgpr_read_b32 src must be AGPR")),
     };
-    let w0: u32 = (0x1A7 << 23) | (0x58 << 16) | (vdst & 0xFF);
-    let w1: u32 = asrc & 0x1FF;
+    let w0: u32 = (0x1A7 << 23) | (0x58 << 16) | (1 << 14) | vdst;
+    let w1: u32 = (3 << 27) | asrc;
     let mut out = Vec::with_capacity(8);
     out.extend_from_slice(&w0.to_le_bytes());
     out.extend_from_slice(&w1.to_le_bytes());
@@ -448,7 +560,9 @@ fn encode_ssrc(op: Option<&ParsedOperand>) -> Result<(u8, Option<u32>), CodecErr
         Some(ParsedOperand::Named(n)) if n == "m0" => Ok((124, None)),
         Some(ParsedOperand::Int(v)) if (0..=64).contains(v) => Ok(((128 + *v) as u8, None)),
         Some(ParsedOperand::Int(v)) if (-16..=-1).contains(v) => Ok(((192 - *v) as u8, None)),
-        Some(ParsedOperand::Int(v)) => Ok((255, Some(*v as u32))),
+        Some(ParsedOperand::Int(v)) if (i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(v) => {
+            Ok((255, Some(*v as u32)))
+        }
         _ => Err(CodecError::new(None, "invalid scalar source operand")),
     }
 }
@@ -496,6 +610,100 @@ fn encode_vsrc9(op: Option<&ParsedOperand>) -> Result<(u16, Option<u32>), CodecE
 mod tests {
     use super::*;
     use crate::asm::{parse_asm, AsmItem};
+
+    fn encode_line(line: &str) -> Result<Vec<u8>, CodecError> {
+        let items = parse_asm(line).unwrap();
+        let AsmItem::Instruction(ins) = &items[0] else {
+            panic!("expected instruction")
+        };
+        encode_instruction(ins, None)
+    }
+
+    #[test]
+    fn wave_gather_encoding() {
+        assert_eq!(
+            encode_line("ds_bpermute_b32 v1, v2, v3").unwrap(),
+            [0, 0, 126, 216, 2, 3, 0, 1]
+        );
+        for line in [
+            "ds_bpermute_b32 v0, v1",
+            "ds_bpermute_b32 v0, s1, v2",
+            "ds_bpermute_b32 v0, v1, v[2:3]",
+            "ds_bpermute_b32 v0, v1, v2 offset:65536",
+        ] {
+            assert!(encode_line(line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn wave_and_accumulator_operands() {
+        assert_eq!(
+            encode_line("v_readfirstlane_b32 s6, v2").unwrap(),
+            [2, 5, 12, 126]
+        );
+        assert_eq!(
+            encode_line("v_accvgpr_write_b32 a1, 0").unwrap(),
+            [1, 64, 217, 211, 128, 0, 0, 24]
+        );
+        assert_eq!(
+            encode_line("v_accvgpr_write_b32 a3, v12").unwrap(),
+            [3, 64, 217, 211, 12, 1, 0, 24]
+        );
+        for line in [
+            "v_accvgpr_write_b32 a3, v[0:1]",
+            "v_readfirstlane_b32 v6, v2",
+            "v_readfirstlane_b32 s6, s2",
+            "v_accvgpr_write_b32 v1, 0",
+            "v_accvgpr_write_b32 a1, 123456",
+        ] {
+            assert!(encode_line(line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn rejects_truncating_operands() {
+        for line in [
+            "buffer_load_dword v1, v0, s[4:7], 0 offen offset:4096",
+            "buffer_load_dword v1, v0, s[4:7], 0 offen offset:-1",
+            "buffer_load_dword v1, v0, s[4:7], 0 offen offset:bad",
+            "buffer_load_dword v1, v0, s[104:107], 0 offen",
+            "ds_read_b32 v1, v0 offset:65536",
+            "s_load_dword s0, s[0:1], 0x200000",
+            "s_load_dword s0, s[106:107], 0",
+            "s_mov_b32 s0, 0x100000000",
+            "v_mov_b32 v256, 0",
+            "s_waitcnt vmcnt(64)",
+            "s_waitcnt lgkmcnt(16)",
+            "s_waitcnt expcnt(8)",
+            "s_waitcnt 65536",
+        ] {
+            assert!(encode_line(line).is_err(), "{line}");
+        }
+        for line in [
+            "buffer_load_dword v1, v0, s[4:7], 0 offen offset:4095",
+            "ds_read_b32 v1, v0 offset:65535",
+            "s_load_dword s0, s[0:1], 0x1fffff",
+            "s_mov_b32 s0, 0xffffffff",
+        ] {
+            assert!(encode_line(line).is_ok(), "{line}");
+        }
+    }
+
+    #[test]
+    fn llvm_reference_encodings() {
+        assert_eq!(
+            encode_line("s_waitcnt vmcnt(0)").unwrap(),
+            0xbf8c0f70u32.to_le_bytes()
+        );
+        assert_eq!(
+            encode_line("s_waitcnt lgkmcnt(0)").unwrap(),
+            0xbf8cc07fu32.to_le_bytes()
+        );
+        assert_eq!(
+            encode_line("v_accvgpr_read_b32 v4, a0").unwrap(),
+            [4, 64, 216, 211, 0, 1, 0, 24]
+        );
+    }
 
     #[test]
     fn waitcnt_round_trip() {

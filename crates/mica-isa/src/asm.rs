@@ -517,7 +517,7 @@ fn try_parse_reg(tok: &str) -> Option<ParsedOperand> {
         return Some(ParsedOperand::Reg {
             file,
             start: lo,
-            count: hi - lo + 1,
+            count: (hi - lo).checked_add(1)?,
         });
     }
     let idx: u16 = rest.parse().ok()?;

@@ -1,131 +1,124 @@
-"""GEMM v2 (LDS Tiling + MFMA): single-buffered LDS staging with CDNA `v_mfma_f32_16x16x16_bf16`.
-
-Demonstrates:
-- Direct VMEM-to-LDS DMA (`buffer_load_dwordx4 ... lds`) into named `LdsRegion`s
-- Automatic `s_nop 0` hazard insertion after `m0` writes prior to LDS DMA
-- Exact `s_waitcnt vmcnt(N)` and `lgkmcnt(M)` calculation and `s_barrier` epoch checks
-- AGPR accumulator allocation (`a[0:3]`) via CDNA unified VGPR+AGPR register file
-"""
+"""Single-buffered BF16 A[M,K] @ B[N,K].T -> FP32 C[M,N], full tiles only."""
 
 from __future__ import annotations
 
 from mica.dsl import Args, Builder, KernelDef
 
 
+def gemm_v2_grid(m: int, n: int, k: int) -> tuple[int, int, int]:
+    """Validate contiguous tensors and return the grid for stride_bytes=2*K, k_iters=K/32."""
+    if min(m, n, k) <= 0 or m % 64 or n % 64 or k % 32:
+        raise ValueError("require positive multiples of (64, 64, 32)")
+    if m // 64 > 65535 or max(m*k*2, n*k*2, m*n*4) >= 1 << 32:
+        raise ValueError("grid Y or 32-bit descriptor limit exceeded")
+    if max(k*2, n) >= 1 << 23:
+        raise ValueError("row stride exceeds signed 24-bit multiply range")
+    return n // 64, m // 64, 1
+
+
 def build_gemm_v2_lds_mfma(
-    *,
-    target: str = "gfx942",
-    wgsize: int = 256,
-    tile_m: int = 64,
-    tile_n: int = 64,
-    tile_k: int = 32,
+    *, target: str = "gfx942", wgsize: int = 256,
+    tile_m: int = 64, tile_n: int = 64, tile_k: int = 32,
 ) -> KernelDef:
-    """Builds a single-buffered LDS-tiled BF16 MFMA GEMM kernel."""
+    """Use gemm_v2_grid before launching. Each of four waves computes 16x64."""
+    if (wgsize, tile_m, tile_n, tile_k) != (256, 64, 64, 32):
+        raise ValueError("v2 requires 256 threads and a 64x64x32 tile")
     args = Args(a="ptr", b="ptr", c="ptr", m="u32", n="u32", k_iters="u32", stride_bytes="u32")
 
     def body(b: Builder) -> None:
-        a_bytes = tile_m * tile_k * 2
-        b_bytes = tile_k * tile_n * 2
-        lds_a = b.alloc_lds("tile_a", a_bytes)
-        lds_b = b.alloc_lds("tile_b", b_bytes)
+        def scalar(name, op, *src):
+            dst = b.s(name)
+            b.emit(op, dsts=[dst], srcs=list(src))
+            return dst
 
-        a_ptr = b.load_arg("a")
-        b_ptr = b.load_arg("b")
-        c_ptr = b.load_arg("c")
-        k_iters = b.load_arg("k_iters")
-        stride = b.load_arg("stride_bytes")
-        b.wait(a_ptr, b_ptr, c_ptr, k_iters, stride)
+        def vector(name, op, *src):
+            dst = b.v(name)
+            b.emit(op, dsts=[dst], srcs=list(src))
+            return dst
 
-        assert b.wgid_x is not None
-        off_lo = b.s("off_lo")
-        off_hi = b.s("off_hi")
-        b.emit("s_mul_i32", dsts=[off_lo], srcs=[b.wgid_x, stride])
-        b.emit("s_mul_hi_u32", dsts=[off_hi], srcs=[b.wgid_x, stride])
-        a_base = b.s("a_base", dwords=2, align=2)
-        b.emit("s_add_u32", dsts=[a_base.slice(0, 1)], srcs=[a_ptr.slice(0, 1), off_lo])
-        b.emit("s_addc_u32", dsts=[a_base.slice(1, 1)], srcs=[a_ptr.slice(1, 1), off_hi])
+        la, lb = b.alloc_lds("tile_a", 4096), b.alloc_lds("tile_b", 4096)
+        a, wt, c, m, n, iters, stride = (b.load_arg(name) for name in
+                                          ("a", "b", "c", "m", "n", "k_iters", "stride_bytes"))
+        b.wait(a, wt, c, m, n, iters, stride)
+        assert b.wgid_x is not None and b.wgid_y is not None
+        ra = b.make_buffer_rsrc("ra", a, scalar("size_a", "s_mul_i32", m, stride))
+        rb = b.make_buffer_rsrc("rb", wt, scalar("size_b", "s_mul_i32", n, stride))
+        pitch = scalar("pitch", "s_lshl_b32", n, 2)
+        rc = b.make_buffer_rsrc("rc", c, scalar("size_c", "s_mul_i32", m, pitch))
 
-        limit = b.s("limit")
-        b.emit("s_mov_b32", dsts=[limit], srcs=[0x7FFF_FFFF])
-        ra = b.make_buffer_rsrc("rsrc_a", a_base, limit)
-        rb = b.make_buffer_rsrc("rsrc_b", b_ptr, limit)
-        rc = b.make_buffer_rsrc("rsrc_c", c_ptr, limit)
+        # A DMA writes one dword per lane to m0 + 4*lane. Each round covers
+        # 16 rows of 16 dwords each, split into four disjoint wave slices.
+        group = vector("group", "v_lshrrev_b32", 4, b.tid_x)
+        index = vector("index", "v_and_b32", 15, b.tid_x)
+        wave_v = vector("wave_v", "v_lshrrev_b32", 6, b.tid_x)
+        wave = scalar("wave", "v_readfirstlane_b32", wave_v)
+        col = vector("col", "v_lshlrev_b32", 2, index)
+        row = vector("row", "v_mul_i32_i24", stride, group)
+        local = vector("local", "v_add_u32", col, row)
+        wave_base = scalar("wave_base", "s_lshl_b32", wave, 8)
+        slab = scalar("slab", "s_lshl_b32", stride, 4)
+        block = scalar("block", "s_lshl_b32", stride, 6)
+        dma = []
+        for name, axis, region, desc in (("a", b.wgid_y, la, ra), ("b", b.wgid_x, lb, rb)):
+            base = scalar(name + "_block", "s_mul_i32", axis, block)
+            addr = vector(name + "_addr0", "v_add_u32", base, local)
+            for i in range(4):
+                if i:
+                    addr = vector(f"{name}_addr{i}", "v_add_u32", slab, addr)
+                dest = scalar(f"{name}_dest{i}", "s_add_u32", wave_base, region.offset + i*1024)
+                dma.append((dest, addr, desc, region, i))
 
-        # Per-lane byte offset for coalesced 16-byte global->LDS DMA and LDS reads.
-        v_gmem_off = b.v("v_gmem_off")
-        b.emit("v_lshlrev_b32", dsts=[v_gmem_off], srcs=[4, b.tid_x], comment="tid * 16B")
-        v_lds_a = b.v("v_lds_a")
-        b.emit("v_lshlrev_b32", dsts=[v_lds_a], srcs=[3, b.tid_x], comment="LDS A read addr")
-        v_lds_b = b.v("v_lds_b")
-        b.emit("v_add_u32", dsts=[v_lds_b], srcs=[lds_b.offset, v_lds_a], comment="LDS B read addr")
+        # Lane 16*g+j supplies four consecutive K values for row/column j.
+        g = vector("g", "v_and_b32", 3, group)
+        part = vector("part", "v_lshlrev_b32", 3, g)
+        line = vector("line", "v_lshlrev_b32", 6, index)
+        frag = vector("frag", "v_add_u32", part, line)
+        wave_rows = scalar("wave_rows", "s_lshl_b32", wave, 10)
+        frag_a = vector("frag_a", "v_add_u32", wave_rows, frag)
+        acc = [b.a(f"acc{i}", dwords=4, align=4) for i in range(4)]
+        for tile in acc:
+            for r in range(4):
+                b.emit("v_accvgpr_write_b32", dsts=[tile.slice(r, 1)], srcs=[0])
 
-        acc0 = b.a("acc0", dwords=4, align=4)
-        acc1 = b.a("acc1", dwords=4, align=4)
-        k_soff = b.s("k_soff")
-        b.emit("s_mov_b32", dsts=[k_soff], srcs=[0])
+        offset = scalar("offset", "s_mov_b32", 0)
+        left = scalar("left", "s_sub_u32", iters, 1)
+        loop = b.label(".L_k_loop")
+        for dest, addr, desc, region, i in dma:
+            b.set_m0(dest)
+            b.buffer_load_lds(addr, desc, region, offset, byte_range=(i*1024, (i+1)*1024))
+        b.wait_queue("vmcnt", 0)
+        b.barrier()
+        for half in range(2):
+            x = b.v(f"x{half}", dwords=2, align=2)
+            ys = [b.v(f"y{half}_{i}", dwords=2, align=2) for i in range(4)]
+            b.ds_read(x, frag_a, la, bytes_width=8, offset=half*32)
+            for i, y in enumerate(ys):
+                b.ds_read(y, frag, lb, bytes_width=8, offset=lb.offset + i*1024 + half*32)
+            b.wait(x, *ys)
+            for tile, y in zip(acc, ys):
+                b.mfma("v_mfma_f32_16x16x16_bf16", tile, x, y, tile)
+        b.barrier()
+        b.emit("s_add_u32", dsts=[offset], srcs=[offset, 64])
+        b.emit("s_sub_u32", dsts=[left], srcs=[left, 1])
+        b.emit("s_cbranch_scc0", srcs=[loop])
 
-        k_loop = b.label(".L_k_loop")
-
-        # Stage: VMEM -> LDS DMA (compiler inserts `s_nop 0` after each `set_m0`).
-        b.set_m0(lds_a.offset, comment="DMA dest = tile_a")
-        b.buffer_load_lds(v_gmem_off, ra, lds_a, k_soff, dwords=4, comment="DMA A -> LDS")
-        b.set_m0(lds_b.offset, comment="DMA dest = tile_b")
-        b.buffer_load_lds(v_gmem_off, rb, lds_b, k_soff, dwords=4, comment="DMA B -> LDS")
-
-        # Drain both LDS DMAs before barrier so every wave sees complete tiles.
-        b.wait_lds(lds_a)
-        b.wait_lds(lds_b)
-        b.barrier(comment="publish LDS tiles A & B")
-
-        # Two K=16 slices per K=32 tile using `v_mfma_f32_16x16x16_bf16`.
-        for k_sub in range(2):
-            frag_a = b.v(f"frag_a_{k_sub}", dwords=2, align=2)
-            frag_b0 = b.v(f"frag_b0_{k_sub}", dwords=2, align=2)
-            frag_b1 = b.v(f"frag_b1_{k_sub}", dwords=2, align=2)
-            b.ds_read(frag_a, v_lds_a, lds_a, bytes_width=8, offset=k_sub * 32)
-            b.ds_read(frag_b0, v_lds_b, lds_b, bytes_width=8, offset=k_sub * 32)
-            b.ds_read(frag_b1, v_lds_b, lds_b, bytes_width=8, offset=k_sub * 32 + 512)
-            b.wait(frag_a, frag_b0, frag_b1)
-            b.mfma(
-                "v_mfma_f32_16x16x16_bf16",
-                acc0,
-                frag_a,
-                frag_b0,
-                0 if k_sub == 0 else acc0,
-                comment=f"MFMA tile 0 k={k_sub}",
-            )
-            b.mfma(
-                "v_mfma_f32_16x16x16_bf16",
-                acc1,
-                frag_a,
-                frag_b1,
-                0 if k_sub == 0 else acc1,
-                comment=f"MFMA tile 1 k={k_sub}",
-            )
-
-        b.barrier(comment="finish LDS reads before next K-tile DMA")
-        b.emit("s_add_u32", dsts=[k_soff], srcs=[k_soff, tile_k * 2])
-        b.emit("s_sub_u32", dsts=[k_iters], srcs=[k_iters, 1])
-        b.emit("s_cbranch_scc1", srcs=[k_loop])
-
-        # Epilogue: read AGPR accumulators into VGPRs and store to global C.
-        out_v = b.v("out_v", dwords=4, align=4)
-        for lane_r in range(4):
-            b.emit(
-                "v_accvgpr_read_b32",
-                dsts=[out_v.slice(lane_r, 1)],
-                srcs=[acc0.slice(lane_r, 1)],
-            )
-        b.buffer_store(out_v, v_gmem_off, rc, dwords=4, nt=True, comment="store C tile")
+        # Lane 16*g+j owns rows 4*g..4*g+3 at column j in each 16x16 tile.
+        row0 = scalar("row0", "s_lshl_b32", b.wgid_y, 6)
+        start = scalar("start", "s_mul_i32", row0, pitch)
+        col0 = scalar("col0", "s_lshl_b32", b.wgid_x, 8)
+        origin = scalar("origin", "s_add_u32", start, col0)
+        rows = vector("rows", "v_mul_i32_i24", n, group)
+        delta = vector("delta", "v_lshlrev_b32", 4, rows)
+        pos = vector("pos", "v_add_u32", col, delta)
+        out = vector("out", "v_add_u32", origin, pos)
+        for r in range(4):
+            if r:
+                out = vector(f"out{r}", "v_add_u32", pitch, out)
+            for i, tile in enumerate(acc):
+                val = vector(f"c{r}_{i}", "v_accvgpr_read_b32", tile.slice(r, 1))
+                b.buffer_store(val, out, rc, offset=i*64)
         b.wait_queue("vmcnt", 0)
         b.endpgm()
 
-    return KernelDef(
-        "gemm_v2_lds_mfma",
-        args,
-        body,
-        wgsize=wgsize,
-        target=target,
-        workgroup_ids=(True, True, False),
-        meta={"tile": (tile_m, tile_n, tile_k)},
-    )
+    return KernelDef("gemm_v2_lds_mfma", args, body, wgsize=wgsize, target=target,
+                     workgroup_ids=(True, True, False), meta={"tile": (tile_m, tile_n, tile_k)})

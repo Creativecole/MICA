@@ -285,8 +285,8 @@ fn render_amdhsa_asm(prog: &Program, vgprs: u32, agprs: u32, sgprs: u32) -> Stri
         vgprs
     };
 
-    s.push_str(&format!("\t.amdgcn_target \"{}\"\n", target.triple()));
     s.push_str("\t.amdhsa_code_object_version 5\n");
+    s.push_str(&format!("\t.amdgcn_target \"{}\"\n", target.triple()));
     s.push_str("\t.text\n");
     s.push_str(&format!("\t.globl {name}\n"));
     s.push_str("\t.p2align 8\n");
@@ -343,6 +343,7 @@ fn render_amdhsa_asm(prog: &Program, vgprs: u32, agprs: u32, sgprs: u32) -> Stri
     s.push_str("\t.amdgpu_metadata\n");
     s.push_str("---\n");
     s.push_str("amdhsa.version:\n  - 1\n  - 2\n");
+    s.push_str(&format!("amdhsa.target: '{}'\n", target.triple()));
     s.push_str("amdhsa.kernels:\n");
     s.push_str(&format!("  - .name: {name}\n"));
     s.push_str(&format!("    .symbol: {name}.kd\n"));
@@ -364,8 +365,12 @@ fn render_amdhsa_asm(prog: &Program, vgprs: u32, agprs: u32, sgprs: u32) -> Stri
     if !prog.args.is_empty() {
         s.push_str("    .args:\n");
         for arg in &prog.args {
-            s.push_str(&format!("      - .name: {}\n", arg.name));
+            // LLVM YAML interprets bare argument names such as y and n as booleans.
+            s.push_str(&format!("      - .name: arg_{}\n", arg.name));
             s.push_str(&format!("        .value_kind: {}\n", arg.kind));
+            if arg.kind == "global_buffer" {
+                s.push_str("        .address_space: global\n");
+            }
             s.push_str(&format!("        .size: {}\n", arg.size));
             s.push_str(&format!("        .offset: {}\n", arg.offset));
         }

@@ -24,7 +24,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: astral-sh/setup-uv@v5
       - run: uv python install 3.12
-      - run: uv sync --extra dev
+      - run: uv sync --locked --extra dev
       - run: uv run python -m tools.check_binding
       - run: uv run maturin develop --release
-      - run: uv run pytest
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: mica-llvm
+          create-args: >-
+            -c conda-forge
+            llvm-tools=21
+            clang=21
+            lld=21
+      - name: Run tests with AMDGPU LLVM
+        shell: bash -el {0}
+        env:
+          MICA_REQUIRE_LLVM: "1"
+        run: |
+          llvm-mc --version
+          uv run pytest -ra
+          uv run python -m inference_bench.bench_mi300x --target gfx942 --dry-run
+          uv run python -m inference_bench.bench_mi300x --target gfx950 --dry-run

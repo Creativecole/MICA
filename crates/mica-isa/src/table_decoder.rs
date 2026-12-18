@@ -151,6 +151,19 @@ pub fn decode_stream_for_target(
     bytes: &[u8],
     target: Target,
 ) -> Result<Vec<DecodedWord>, CodecError> {
+    decode_section(bytes, target, false)
+}
+
+/// Decode all words, including explicit linker padding between functions.
+pub fn decode_text_section(bytes: &[u8], target: Target) -> Result<Vec<DecodedWord>, CodecError> {
+    decode_section(bytes, target, true)
+}
+
+fn decode_section(
+    bytes: &[u8],
+    target: Target,
+    retain_padding: bool,
+) -> Result<Vec<DecodedWord>, CodecError> {
     if bytes.len() % 4 != 0 {
         return Err(CodecError::new(
             Some(bytes.len()),
@@ -165,6 +178,24 @@ pub fn decode_stream_for_target(
         let w0 = read_u32(bytes, off)?;
         // LLVM emits `s_code_end` (0xBF9F0000) as trailing padding between kernels in `.text`.
         if w0 == 0xBF9F_0000 {
+            if retain_padding {
+                out.push(DecodedWord {
+                    offset: off,
+                    size: 4,
+                    text: "s_code_end".into(),
+                });
+                off += 4;
+                continue;
+            }
+            if !bytes[off..]
+                .chunks_exact(4)
+                .all(|word| word == 0xBF9F_0000u32.to_le_bytes())
+            {
+                return Err(CodecError::new(
+                    Some(off),
+                    "unexpected data after s_code_end padding",
+                ));
+            }
             break;
         }
         let (size, text) = decode_one(bytes, off, w0, target, tbl)?;

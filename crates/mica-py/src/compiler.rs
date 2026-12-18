@@ -36,7 +36,17 @@ fn emit_code_object_bytes<'py>(
     Ok(PyBytes::new(py, &bytes))
 }
 
+#[pyfunction]
+fn assemble_external(
+    asm: std::path::PathBuf,
+    output: std::path::PathBuf,
+    target: &str,
+) -> PyResult<()> {
+    mica_codegen::assemble_external(&asm, &output, crate::parse_target(target)?).map_err(to_py_err)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(assemble_external, m)?)?;
     m.add_function(wrap_pyfunction!(compile_program_json, m)?)?;
     m.add_function(wrap_pyfunction!(emit_code_object_bytes, m)?)?;
     Ok(())

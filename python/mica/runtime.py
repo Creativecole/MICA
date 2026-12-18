@@ -36,9 +36,10 @@ class HipModule:
         )
 
     @classmethod
-    def from_compiled(cls, kernel: CompiledKernel) -> HipModule:
-        """Emits ELF64 `.co` bytes from `kernel` and loads them onto the active AMD GPU."""
-        return cls(kernel.emit_co(), kernel.name, int(kernel.manifest["wgsize"]))
+    def from_compiled(cls, kernel: CompiledKernel, *, native: bool = False) -> HipModule:
+        """Load an LLVM-linked image by default. Native emission is experimental."""
+        image = kernel.emit_co() if native else kernel.emit_llvm()
+        return cls(image, kernel.name, int(kernel.manifest["wgsize"]))
 
     def launch(
         self,
