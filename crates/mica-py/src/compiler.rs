@@ -45,7 +45,35 @@ fn assemble_external(
     mica_codegen::assemble_external(&asm, &output, crate::parse_target(target)?).map_err(to_py_err)
 }
 
+#[pyfunction]
+fn reencode_text<'py>(py: Python<'py>, listing: &str) -> PyResult<Bound<'py, PyBytes>> {
+    let bytes = mica_codegen::roundtrip::reencode_text(listing).map_err(to_py_err)?;
+    Ok(PyBytes::new(py, &bytes))
+}
+
+type TextResult<'py> = (&'static str, usize, usize, String, Bound<'py, PyBytes>);
+
+#[pyfunction]
+#[pyo3(signature = (image, target=None))]
+fn roundtrip_co<'py>(
+    py: Python<'py>,
+    image: &[u8],
+    target: Option<&str>,
+) -> PyResult<TextResult<'py>> {
+    let expected = target.map(crate::parse_target).transpose()?;
+    let result = mica_codegen::roundtrip::roundtrip_co(image, expected).map_err(to_py_err)?;
+    Ok((
+        result.target.name(),
+        result.offset,
+        result.instructions,
+        result.assembly,
+        PyBytes::new(py, &result.encoded),
+    ))
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(reencode_text, m)?)?;
+    m.add_function(wrap_pyfunction!(roundtrip_co, m)?)?;
     m.add_function(wrap_pyfunction!(assemble_external, m)?)?;
     m.add_function(wrap_pyfunction!(compile_program_json, m)?)?;
     m.add_function(wrap_pyfunction!(emit_code_object_bytes, m)?)?;

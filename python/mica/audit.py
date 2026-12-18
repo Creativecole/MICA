@@ -389,7 +389,14 @@ def format_audit_markdown(
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in ("disasm", "roundtrip", "reencode"):
+        from mica.roundtrip import main as run_roundtrip
+
+        return run_roundtrip(argv)
+
     parser = argparse.ArgumentParser(
+        epilog="Other commands: mica disasm FILE [-o FILE.s], mica reencode FILE.s -o FILE.bin, mica roundtrip FILE [--json] [-o FILE.co]",
         description="Static auditor for CDNA3/CDNA4 .co binaries, .s assemblies, directories, and FlyDSL inline-asm"
     )
     parser.add_argument(

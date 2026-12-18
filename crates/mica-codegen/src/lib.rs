@@ -3,6 +3,7 @@
 
 pub mod elf;
 pub mod pipeline;
+pub mod roundtrip;
 
 pub use elf::{assemble_external, emit_code_object};
 pub use pipeline::{compile_program, CompileArtifact, CompileOptions, KernelManifest};
