@@ -27,6 +27,7 @@ class HardwareCeiling:
     measured_hbm_gbs: float
     cus: int
     simds_per_cu: int = 4
+    provenance: str = "user supplied"
 
     @property
     def ridge_point_flop_per_byte(self) -> float:
@@ -40,6 +41,7 @@ MI300X_CEILING = HardwareCeiling(
     datasheet_bf16_tflops=1307.44,
     measured_hbm_gbs=3854.7,
     cus=304,
+    provenance="Reference values for MI300X VF with ROCm 10.1, not measured by MICA",
 )
 
 MI355X_CEILING = HardwareCeiling(
@@ -48,6 +50,7 @@ MI355X_CEILING = HardwareCeiling(
     datasheet_bf16_tflops=2500.0,
     measured_hbm_gbs=7200.0,
     cus=256,
+    provenance="Unverified modeling assumptions, replace with measurements before reporting efficiency",
 )
 
 
@@ -60,6 +63,7 @@ class RooflinePoint:
     n: int
     k: int
     elem_bytes: int
+    output_bytes: int
     median_ms: float
     tflops: float
     effective_bw_gbs: float
@@ -77,13 +81,16 @@ def compute_roofline(
     median_ms: float,
     *,
     elem_bytes: int = 2,
+    output_bytes: int = 4,
     ceiling: HardwareCeiling = MI300X_CEILING,
 ) -> RooflinePoint:
     """Computes TFLOP/s, effective bandwidth, arithmetic intensity, and Roofline efficiency."""
     if median_ms <= 0:
         raise ValueError("median_ms must be positive")
+    if min(m, n, k, elem_bytes, output_bytes) <= 0:
+        raise ValueError("dimensions and element widths must be positive")
     flops = 2.0 * m * n * k
-    bytes_moved = float(elem_bytes) * (m * k + k * n + m * n)
+    bytes_moved = float(elem_bytes) * (m * k + k * n) + output_bytes * m * n
     sec = median_ms * 1e-3
     tflops = flops / sec / 1e12
     bw_gbs = bytes_moved / sec / 1e9
@@ -101,6 +108,7 @@ def compute_roofline(
         n=n,
         k=k,
         elem_bytes=elem_bytes,
+        output_bytes=output_bytes,
         median_ms=median_ms,
         tflops=tflops,
         effective_bw_gbs=bw_gbs,

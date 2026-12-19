@@ -195,3 +195,26 @@ probe:
     subprocess.run([*cli, "roundtrip", image, "-o", rebuilt], check=True)
     assert raw.read_bytes() == sections(image.read_bytes())[".text"][2]
     assert rebuilt.read_bytes() == image.read_bytes()
+
+
+def test_zero_size_function_ends_at_next_same_name_symbol():
+    image = bytearray(compile(build_vadd()).emit_co())
+    sec = sections(bytes(image))
+    first = sec[".symtab"][1] + 24
+    name, _, _, section, start, length = struct.unpack_from("<IBBHQQ", image, first)
+    # Replace the descriptor symbol with a second local function. Both
+    # functions have the same name and the first has no recorded size.
+    struct.pack_into("<IBBHQQ", image, first, name, 2, 0, section, start, 0)
+    struct.pack_into("<IBBHQQ", image, first + 24, name, 2, 0, section, start + length - 4, 4)
+    left, right = audit_code_object(bytes(image))
+    assert left["mix"]["branch"] == 0
+    assert right["mix"]["total"] == right["mix"]["branch"] == 1
+
+
+def test_unknown_workgroup_has_no_residency():
+    image = bytearray(compile(build_vadd()).emit_co())
+    key = b".max_flat_workgroup_size"
+    assert key in image
+    image[image.index(key)] = ord("_")
+    report, = audit_code_object(bytes(image))
+    assert report["descriptor"] and report["residency"] is None

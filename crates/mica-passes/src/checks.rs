@@ -98,26 +98,32 @@ pub fn audit_program(snap: &Snapshot, opts: StaticAuditOptions) -> Vec<Diag> {
     diags
 }
 
-type EpochAccess = (usize, bool, Option<(u32, u32)>);
-
 fn check_ir_lds_races(snap: &Snapshot, diags: &mut Vec<Diag>) {
     let prog = &snap.program;
-    // Track per-region accesses in the current barrier epoch: (instr_index, is_write, byte_range).
-    let mut epoch_accesses: HashMap<String, Vec<EpochAccess>> = HashMap::new();
-
     for (idx, ins) in prog.instrs.iter().enumerate() {
-        if ins.is_label() {
+        let Some(acc) = &ins.lds_access else {
+            continue;
+        };
+        if !snap.reachable[idx] {
             continue;
         }
-        if ins.mnemonic == "s_barrier" {
-            epoch_accesses.clear();
-            continue;
-        }
-        if let Some(acc) = &ins.lds_access {
-            let entry = epoch_accesses.entry(acc.region.clone()).or_default();
-            for &(prev_idx, prev_write, prev_range) in entry.iter() {
-                if (acc.is_write || prev_write) && ranges_may_overlap(acc.byte_range, prev_range) {
-                    let prev_text = prog.instrs[prev_idx].render(&prog.values).trim().to_owned();
+        // Stop each path at its own barrier. A backedge may bring a
+        // previous iteration's write to the same static instruction.
+        let mut work = snap.preds[idx].clone();
+        let mut visited = HashSet::new();
+        while let Some(prev_idx) = work.pop() {
+            let prev = &prog.instrs[prev_idx];
+            if !snap.reachable[prev_idx]
+                || !visited.insert(prev_idx)
+                || prev.mnemonic == "s_barrier"
+            {
+                continue;
+            }
+            if let Some(other) = &prev.lds_access {
+                if other.region == acc.region
+                    && (acc.is_write || other.is_write)
+                    && ranges_may_overlap(acc.byte_range, other.byte_range)
+                {
                     diags.push(Diag {
                         severity: Severity::Error,
                         kind: DiagKind::LdsRace,
@@ -126,17 +132,14 @@ fn check_ir_lds_races(snap: &Snapshot, diags: &mut Vec<Diag>) {
                         line: ins.source_line.map(|l| l as usize),
                         instr_text: ins.render(&prog.values).trim().to_owned(),
                         message: format!(
-                            "potential cross-wavefront LDS race on region '{}': {} conflicts with \
-                             earlier {} `{prev_text}` (instr {prev_idx}) with no intervening `s_barrier`",
-                            acc.region,
-                            if acc.is_write { "write" } else { "read" },
-                            if prev_write { "write" } else { "read" }
+                            "potential cross-wavefront LDS race on region '{}' with instr {prev_idx} on a path without s_barrier",
+                            acc.region
                         ),
                     });
                     break;
                 }
             }
-            entry.push((idx, acc.is_write, acc.byte_range));
+            work.extend(snap.preds[prev_idx].iter().copied());
         }
     }
 }
@@ -150,20 +153,24 @@ fn ranges_may_overlap(a: Option<(u32, u32)>, b: Option<(u32, u32)>) -> bool {
 
 fn check_ir_numeric_and_addr(snap: &Snapshot, opts: StaticAuditOptions, diags: &mut Vec<Diag>) {
     let prog = &snap.program;
-    // Track registers tainted by 32-bit multiply without a matching high-word mul_hi.
-    let mut mul32_taint: HashMap<(RegFile, u16), usize> = HashMap::new();
-    let mut has_mul_hi = false;
     let mut prev_rndne: HashSet<(RegFile, u16)> = HashSet::new();
-
-    for ins in &prog.instrs {
-        if matches!(
-            ins.mnemonic.as_str(),
-            "s_mul_hi_u32" | "s_mul_hi_i32" | "v_mul_hi_u32" | "v_mad_u64_u32"
-        ) {
-            has_mul_hi = true;
+    if opts.check_addr_overflow32 {
+        let text = prog
+            .instrs
+            .iter()
+            .map(|i| i.render(&prog.values))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for mut d in audit_asm_static(&text, prog.target, opts)
+            .into_iter()
+            .filter(|d| d.kind == DiagKind::AddrOverflow32)
+        {
+            let index = d.line.and_then(|n| n.checked_sub(1));
+            d.instr_index = index;
+            d.line = index.and_then(|i| prog.instrs.get(i)?.source_line.map(|n| n as usize));
+            diags.push(d);
         }
     }
-
     for (idx, ins) in prog.instrs.iter().enumerate() {
         let Some(spec) = lookup_op(&ins.mnemonic, ins.has_lds_mod()) else {
             continue;
@@ -198,54 +205,58 @@ fn check_ir_numeric_and_addr(snap: &Snapshot, opts: StaticAuditOptions, diags: &
                 }
             }
         }
+    }
+}
 
-        if opts.check_addr_overflow32 && !has_mul_hi {
-            if spec.is_mul32 {
-                for op in &ins.dsts {
-                    if let Operand::Phys { file, start, .. } = op {
-                        mul32_taint.insert((*file, *start), idx);
-                    }
-                }
-            } else if matches!(
-                spec.class,
-                OpClass::VmemLoad | OpClass::VmemStore | OpClass::VmemLdsDma
-            ) {
-                for op in &ins.srcs {
-                    if let Operand::Phys { file, start, .. } = op {
-                        if let Some(&mul_idx) = mul32_taint.get(&(*file, *start)) {
-                            diags.push(Diag {
-                                severity: Severity::Warning,
-                                kind: DiagKind::AddrOverflow32,
-                                instr_index: Some(idx),
-                                byte_offset: None,
-                                line: ins.source_line.map(|l| l as usize),
-                                instr_text: text.clone(),
-                                message: format!(
-                                    "memory offset {}{start} comes from 32-bit multiply at instr {mul_idx} \
-                                     with no 64-bit `mul_hi`/`mad_u64` in kernel; offsets >= 4 GiB will wrap silently",
-                                    file.letter()
-                                ),
-                            });
-                            break;
-                        }
-                    }
-                }
-            } else if matches!(ins.mnemonic.as_str(), "s_add_u32" | "v_add_u32") {
-                // Propagate 32-bit multiply taint through address offset additions.
-                let src_taint = ins.srcs.iter().find_map(|op| match op {
-                    Operand::Phys { file, start, .. } => mul32_taint.get(&(*file, *start)).copied(),
-                    _ => None,
-                });
-                if let Some(mul_idx) = src_taint {
-                    for op in &ins.dsts {
-                        if let Operand::Phys { file, start, .. } = op {
-                            mul32_taint.insert((*file, *start), mul_idx);
-                        }
-                    }
-                }
+fn reg(op: &ParsedOperand) -> Option<(AsmRegFile, u16)> {
+    if let ParsedOperand::Reg { file, start, .. } = op {
+        Some((*file, *start))
+    } else {
+        None
+    }
+}
+
+// A high half only protects the corresponding product when the carry
+// consumes that very definition. Refuse to infer a pair across branches.
+fn paired(code: &[ParsedInstruction], mul: usize, add: usize) -> bool {
+    let Some(carry) = code.get(add + 1).filter(|i| i.mnemonic == "s_addc_u32") else {
+        return false;
+    };
+    let low = &code[mul];
+    if low.operands.len() != 3 || low.mnemonic != "s_mul_i32" {
+        return false;
+    }
+    if !matches!((code[add].operands.first().and_then(reg),carry.operands.first().and_then(reg)),
+        (Some((AsmRegFile::S,lo)),Some((AsmRegFile::S,hi))) if lo.checked_add(1)==Some(hi))
+    {
+        return false;
+    }
+    let mut high = None;
+    let mut inputs_live = true;
+    for (i, ins) in code[mul..=add].iter().enumerate() {
+        if lookup_op(&ins.mnemonic, ins.has_lds_mod()).is_some_and(|op| op.class == OpClass::Branch)
+        {
+            return false;
+        }
+        if let Some(dst) = ins.operands.first().and_then(reg) {
+            if high == Some(dst) {
+                high = None;
+            }
+            if inputs_live
+                && matches!(ins.mnemonic.as_str(), "s_mul_hi_u32" | "s_mul_hi_i32")
+                && ins.operands[1..] == low.operands[1..]
+            {
+                high = Some(dst);
+            }
+            if low.operands[1..].iter().any(|o| reg(o) == Some(dst)) {
+                inputs_live = false;
+            }
+            if i > 0 && i + mul < add && reg(&low.operands[0]) == Some(dst) {
+                return false;
             }
         }
     }
+    high.is_some_and(|h| carry.operands.iter().skip(1).any(|o| reg(o) == Some(h)))
 }
 
 /// Audits raw AMDGCN assembly text for target support, register spills, 32-bit address wraparound,
@@ -264,13 +275,7 @@ pub fn audit_asm_static(asm_text: &str, target: Target, opts: StaticAuditOptions
         .collect();
 
     let mut diags = Vec::new();
-    let has_mul_hi = instrs.iter().any(|ins| {
-        matches!(
-            ins.mnemonic.as_str(),
-            "s_mul_hi_u32" | "s_mul_hi_i32" | "v_mul_hi_u32" | "v_mad_u64_u32"
-        )
-    });
-    let mut mul32_taint: HashMap<(AsmRegFile, u16), (usize, String)> = HashMap::new();
+    let mut mul32_taint: HashMap<(AsmRegFile, u16), usize> = HashMap::new();
     let mut rndne_ready: HashSet<(AsmRegFile, u16)> = HashSet::new();
 
     for (idx, ins) in instrs.iter().enumerate() {
@@ -332,66 +337,68 @@ pub fn audit_asm_static(asm_text: &str, target: Target, opts: StaticAuditOptions
             }
         }
 
-        if opts.check_addr_overflow32 && !has_mul_hi {
-            if spec.is_mul32 {
-                if let Some(ParsedOperand::Reg { file, start, .. }) = ins.operands.first() {
-                    mul32_taint.insert((*file, *start), (ins.line, ins.text.clone()));
-                }
-            } else if matches!(
-                ins.mnemonic.as_str(),
-                "s_add_u32" | "v_add_u32" | "s_add_i32"
-            ) {
-                let found = ins.operands.iter().skip(1).find_map(|op| match op {
-                    ParsedOperand::Reg { file, start, .. } => {
-                        mul32_taint.get(&(*file, *start)).cloned()
-                    }
-                    _ => None,
-                });
-                if let Some((src_line, src_txt)) = found {
-                    if let Some(ParsedOperand::Reg { file, start, .. }) = ins.operands.first() {
-                        // Flag when a 32-bit multiply result is added into an address/base register
-                        // followed by `s_addc_u32 ..., 0, ...` (missing high 32-bit carry).
-                        if instrs
-                            .get(idx + 1)
-                            .is_some_and(|next| next.mnemonic == "s_addc_u32")
-                        {
-                            diags.push(Diag {
-                                severity: Severity::Warning,
-                                kind: DiagKind::AddrOverflow32,
-                                instr_index: Some(idx),
-                                byte_offset: ins.byte_offset,
-                                line: Some(ins.line),
-                                instr_text: ins.text.clone(),
-                                message: format!(
-                                    "64-bit base add uses 32-bit multiply `{src_txt}` (line {src_line}) \
-                                     with zero high-word carry; offsets >= 4 GiB will wrap around"
-                                ),
-                            });
-                        }
-                        mul32_taint.insert((*file, *start), (src_line, src_txt));
-                    }
-                }
-            } else if matches!(
+        if opts.check_addr_overflow32 {
+            let memory = matches!(
                 spec.class,
                 OpClass::VmemLoad | OpClass::VmemStore | OpClass::VmemLdsDma
-            ) {
-                for op in &ins.operands {
-                    if let ParsedOperand::Reg { file, start, .. } = op {
-                        if let Some((src_line, src_txt)) = mul32_taint.get(&(*file, *start)) {
-                            diags.push(Diag {
-                                severity: Severity::Warning,
-                                kind: DiagKind::AddrOverflow32,
-                                instr_index: Some(idx),
-                                byte_offset: ins.byte_offset,
-                                line: Some(ins.line),
-                                instr_text: ins.text.clone(),
-                                message: format!(
-                                    "memory offset uses 32-bit multiply `{src_txt}` (line {src_line}) \
-                                     without 64-bit address calculation; offsets >= 4 GiB will wrap around"
-                                ),
-                            });
-                            break;
-                        }
+            );
+            let add = matches!(
+                mica_isa::op::normalize_mnemonic(&ins.mnemonic),
+                "s_add_u32" | "v_add_u32" | "s_add_i32"
+            );
+            let mut propagate = None;
+            if memory || add {
+                let skip = if matches!(spec.class, OpClass::VmemLdsDma)
+                    || ins.mnemonic.starts_with("global_store")
+                    || ins.mnemonic.starts_with("flat_store")
+                {
+                    0
+                } else {
+                    1
+                };
+                for source in ins.operands.iter().skip(skip).filter_map(reg) {
+                    let Some(&mul) = mul32_taint.get(&source) else {
+                        continue;
+                    };
+                    if add && paired(&instrs, mul, idx) {
+                        continue;
+                    }
+                    if add {
+                        propagate = Some(mul);
+                    }
+                    if memory
+                        || instrs
+                            .get(idx + 1)
+                            .is_some_and(|i| i.mnemonic == "s_addc_u32")
+                    {
+                        let src = &instrs[mul];
+                        diags.push(Diag {
+                            severity: Severity::Warning,
+                            kind: DiagKind::AddrOverflow32,
+                            instr_index: Some(idx),
+                            byte_offset: ins.byte_offset,
+                            line: Some(ins.line),
+                            instr_text: ins.text.clone(),
+                            message: format!(
+                                "address uses 32-bit multiply `{}` (line {}) without a matching high half, offsets >= 4 GiB may wrap",
+                                src.text, src.line
+                            ),
+                        });
+                        break;
+                    }
+                }
+            }
+            if !matches!(
+                spec.class,
+                OpClass::VmemStore | OpClass::VmemLdsDma | OpClass::DsWrite | OpClass::Branch
+            ) && !ins.mnemonic.starts_with("s_cmp")
+            {
+                if let Some(ParsedOperand::Reg { file, start, count }) = ins.operands.first() {
+                    for n in 0..*count {
+                        mul32_taint.remove(&(*file, start.saturating_add(n)));
+                    }
+                    if let Some(origin) = if spec.is_mul32 { Some(idx) } else { propagate } {
+                        mul32_taint.insert((*file, *start), origin);
                     }
                 }
             }

@@ -225,6 +225,9 @@ fn append_comment(mut line: String, comment: Option<&str>) -> String {
 /// Kernel ABI argument declaration for AMDHSA kernarg metadata.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KernelArg {
+    /// Frontend scalar type for host argument packing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dtype: Option<String>,
     /// Argument name.
     pub name: String,
     /// Kind (`"global_buffer"` or `"by_value"`).

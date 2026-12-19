@@ -6,6 +6,13 @@ on:
   pull_request:
 
 jobs:
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.86.0
+      - run: cargo check --locked --workspace --exclude mica-py
+
   rust:
     runs-on: ubuntu-latest
     steps:
@@ -27,14 +34,21 @@ jobs:
       - run: uv sync --locked --extra dev
       - run: uv run python -m tools.check_binding
       - run: uv run maturin develop --release
+      - name: Check the installed wheel
+        run: |
+          uv run maturin build --locked --release -o dist
+          uv venv --python 3.12 "$RUNNER_TEMP/smoke"
+          uv pip install --python "$RUNNER_TEMP/smoke/bin/python" dist/*.whl
+          "$RUNNER_TEMP/smoke/bin/python" -I -c 'import mica; assert mica.audit_asm("s_endpgm")["decoded_ok"]'
+          "$RUNNER_TEMP/smoke/bin/mica" --help
       - uses: mamba-org/setup-micromamba@v2
         with:
           environment-name: mica-llvm
           create-args: >-
             -c conda-forge
-            llvm-tools=21
-            clang=21
-            lld=21
+            llvm-tools=22
+            clang=22
+            lld=22
       - name: Run tests with AMDGPU LLVM
         shell: bash -el {0}
         env:

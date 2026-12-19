@@ -21,6 +21,16 @@ dev = [
     "numpy>=1.26",
 ]
 
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "Cargo.lock" },
+    { file = "crates/**/Cargo.toml" },
+    { file = "crates/**/*.rs" },
+    { file = "crates/mica-isa/data/**" },
+]
+
 [tool.maturin]
 manifest-path = "crates/mica-py/Cargo.toml"
 python-source = "python"

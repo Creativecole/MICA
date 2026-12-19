@@ -25,6 +25,7 @@ class ArgSpec:
     """One ABI argument entry inside the AMDHSA kernarg buffer."""
 
     name: str
+    dtype: str
     kind: str  # "global_buffer" or "by_value"
     size: int
     align: int
@@ -34,6 +35,7 @@ class ArgSpec:
         return {
             "name": self.name,
             "kind": self.kind,
+            "dtype": self.dtype,
             "size": self.size,
             "align": self.align,
             "offset": self.offset,
@@ -56,7 +58,7 @@ class Args:
             else:
                 raise ValueError(f"unsupported arg type '{ty}' for '{name}'")
             offset = ((offset + align - 1) // align) * align
-            self.specs.append(ArgSpec(name=name, kind=kind, size=size, align=align, offset=offset))
+            self.specs.append(ArgSpec(name=name, dtype=ty, kind=kind, size=size, align=align, offset=offset))
             offset += size
         self._by_name = {a.name: a for a in self.specs}
 

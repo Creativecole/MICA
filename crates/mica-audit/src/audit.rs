@@ -66,7 +66,7 @@ pub struct AuditReport {
     pub residency: Option<Residency>,
     /// Static instruction mix.
     pub mix: InstructionMix,
-    /// Whether native binary decoding succeeded (or assembly text was provided directly).
+    /// Whether instruction decoding and control-flow recovery completed.
     pub decoded_ok: bool,
     /// Optional note explaining partial decode refusal.
     pub decode_note: Option<String>,
@@ -85,21 +85,41 @@ pub fn audit_asm(asm_text: &str, target: Target, kernel_name: &str) -> AuditRepo
         StaticAuditOptions::default(),
     ));
 
+    let decode_note = findings
+        .iter()
+        .find(|d| d.kind == mica_ir::DiagKind::DataflowError)
+        .map(|d| d.message.clone())
+        .or_else(|| {
+            parse_asm(asm_text)
+                .ok()?
+                .into_iter()
+                .find_map(|item| match item {
+                    AsmItem::Instruction(ins)
+                        if lookup_op(&ins.mnemonic, ins.has_lds_mod()).is_none() =>
+                    {
+                        Some(format!(
+                            "line {}: unknown instruction {}",
+                            ins.line, ins.mnemonic
+                        ))
+                    }
+                    _ => None,
+                })
+        });
     AuditReport {
         kernel: kernel_name.to_owned(),
         target,
         descriptor: None,
         residency: None,
         mix,
-        decoded_ok: true,
-        decode_note: None,
+        decoded_ok: decode_note.is_none(),
+        decode_note,
         findings,
     }
 }
 
 /// Audits every kernel inside an ELF64 AMDGPU `.co` code object (or offload bundle).
 ///
-/// Always extracts descriptor resources and residency; decodes machine code via the native
+/// Estimates residency when descriptor and workgroup metadata are present. Uses the native
 /// reversible CDNA codec and runs full CFG waitcnt, hazard, spill, and 4 GiB overflow audits.
 pub fn audit_code_object(
     raw_bytes: &[u8],
@@ -118,12 +138,17 @@ pub fn audit_code_object(
             .as_ref()
             .and_then(|m| m.get(".max_flat_workgroup_size"))
             .and_then(|v| v.as_u64())
-            .map(|v| (v as u32).clamp(64, 1024))
-            .unwrap_or(256);
+            .and_then(|v| u32::try_from(v).ok());
 
         let residency = k.descriptor.as_ref().and_then(|d| {
             obj.target
-                .residency(d.vgpr_split, d.agpr_count, d.lds_bytes, wgsize)
+                .residency_with_sgprs(
+                    d.vgpr_split,
+                    d.agpr_count,
+                    d.lds_bytes,
+                    wgsize?,
+                    d.allocated_sgprs,
+                )
                 .ok()
         });
 

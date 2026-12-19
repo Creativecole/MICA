@@ -8,6 +8,8 @@ runtime dependencies.
 from __future__ import annotations
 
 import ctypes
+import operator
+from contextlib import ExitStack
 import struct
 from typing import Any
 
@@ -28,12 +30,31 @@ class HipModule:
         self._mod = ctypes.c_void_p()
         self._func = ctypes.c_void_p()
         _check(self._hip.hipModuleLoadData(ctypes.byref(self._mod), co_bytes), "hipModuleLoadData")
-        _check(
-            self._hip.hipModuleGetFunction(
-                ctypes.byref(self._func), self._mod, kernel_name.encode("utf-8")
-            ),
-            "hipModuleGetFunction",
-        )
+        try:
+            _check(
+                self._hip.hipModuleGetFunction(
+                    ctypes.byref(self._func), self._mod, kernel_name.encode("utf-8")
+                ),
+                "hipModuleGetFunction",
+            )
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        """Unload after synchronizing all streams that use this module."""
+        if self._mod.value:
+            _check(self._hip.hipModuleUnload(self._mod), "hipModuleUnload")
+            self._mod = ctypes.c_void_p()
+            self._func = ctypes.c_void_p()
+
+    def __enter__(self) -> HipModule:
+        if not self._mod.value:
+            raise HipRuntimeError("module is closed")
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
     @classmethod
     def from_compiled(cls, kernel: CompiledKernel, *, native: bool = False) -> HipModule:
@@ -50,6 +71,12 @@ class HipModule:
         stream: int = 0,
     ) -> None:
         """Launches the loaded kernel with an explicit packed kernarg buffer."""
+        if not self._mod.value:
+            raise HipRuntimeError("module is closed")
+        if len(grid) != 3 or any(not 0 < x <= 0xFFFFFFFF for x in grid):
+            raise ValueError("grid requires three positive uint32 dimensions")
+        if not 0 <= lds_bytes <= 0xFFFFFFFF:
+            raise ValueError("invalid LDS size")
         buf = ctypes.create_string_buffer(kernarg_bytes)
         size = ctypes.c_size_t(len(kernarg_bytes))
         # HIP_LAUNCH_PARAM_BUFFER_POINTER = 1, SIZE = 2, END = 3
@@ -88,25 +115,28 @@ class HipModule:
         iters: int = 60,
     ) -> float:
         """Measures per-launch GPU execution time in milliseconds using HIP events."""
+        if warmup < 0 or iters <= 0:
+            raise ValueError("warmup must be nonnegative and iters positive")
         for _ in range(warmup):
             self.launch(grid, kernarg_bytes, lds_bytes=lds_bytes)
         _check(self._hip.hipDeviceSynchronize(), "hipDeviceSynchronize")
 
-        ev_start = ctypes.c_void_p()
-        ev_stop = ctypes.c_void_p()
-        _check(self._hip.hipEventCreate(ctypes.byref(ev_start)), "hipEventCreate")
-        _check(self._hip.hipEventCreate(ctypes.byref(ev_stop)), "hipEventCreate")
-        _check(self._hip.hipEventRecord(ev_start, None), "hipEventRecord")
-        for _ in range(iters):
-            self.launch(grid, kernarg_bytes, lds_bytes=lds_bytes)
-        _check(self._hip.hipEventRecord(ev_stop, None), "hipEventRecord")
-        _check(self._hip.hipEventSynchronize(ev_stop), "hipEventSynchronize")
+        with ExitStack() as cleanup:
+            ev_start = ctypes.c_void_p()
+            ev_stop = ctypes.c_void_p()
+            _check(self._hip.hipEventCreate(ctypes.byref(ev_start)), "hipEventCreate")
+            cleanup.callback(self._hip.hipEventDestroy, ev_start)
+            _check(self._hip.hipEventCreate(ctypes.byref(ev_stop)), "hipEventCreate")
+            cleanup.callback(self._hip.hipEventDestroy, ev_stop)
+            _check(self._hip.hipEventRecord(ev_start, None), "hipEventRecord")
+            for _ in range(iters):
+                self.launch(grid, kernarg_bytes, lds_bytes=lds_bytes)
+            _check(self._hip.hipEventRecord(ev_stop, None), "hipEventRecord")
+            _check(self._hip.hipEventSynchronize(ev_stop), "hipEventSynchronize")
 
-        ms = ctypes.c_float(0.0)
-        _check(self._hip.hipEventElapsedTime(ctypes.byref(ms), ev_start, ev_stop), "hipEventElapsedTime")
-        self._hip.hipEventDestroy(ev_start)
-        self._hip.hipEventDestroy(ev_stop)
-        return float(ms.value) / float(iters)
+            ms = ctypes.c_float(0.0)
+            _check(self._hip.hipEventElapsedTime(ctypes.byref(ms), ev_start, ev_stop), "hipEventElapsedTime")
+            return float(ms.value) / float(iters)
 
 
 def pack_kernargs(arg_specs: list[dict[str, Any]], values: dict[str, Any]) -> bytes:
@@ -120,19 +150,20 @@ def pack_kernargs(arg_specs: list[dict[str, Any]], values: dict[str, Any]) -> by
         if name not in values:
             raise KeyError(f"missing kernel argument '{name}'")
         val = values[name]
-        if hasattr(val, "data_ptr"):
-            val = int(val.data_ptr())
-        off = int(spec["offset"])
-        sz = int(spec["size"])
-        if sz == 8:
-            struct.pack_into("<Q", buf, off, int(val))
-        elif sz == 4:
-            if isinstance(val, float):
-                struct.pack_into("<f", buf, off, val)
-            else:
-                struct.pack_into("<I", buf, off, int(val) & 0xFFFFFFFF)
-        else:
-            raise ValueError(f"unsupported arg size {sz} for '{name}'")
+        dtype = spec.get("dtype")
+        if dtype is None and spec["kind"] == "global_buffer":
+            dtype = "ptr"
+        fmt = {"ptr": "Q", "u64": "Q", "i64": "q", "u32": "I", "i32": "i", "f32": "f"}.get(dtype)
+        if fmt is None or struct.calcsize("<" + fmt) != spec["size"]:
+            raise ValueError(f"missing or invalid ABI type for '{name}'")
+        if dtype == "ptr" and hasattr(val, "data_ptr"):
+            val = val.data_ptr()
+        if dtype != "f32":
+            val = operator.index(val)
+        try:
+            struct.pack_into("<" + fmt, buf, spec["offset"], val)
+        except (OverflowError, struct.error) as exc:
+            raise ValueError(f"invalid {dtype} argument '{name}'") from exc
     return bytes(buf)
 
 

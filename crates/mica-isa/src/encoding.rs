@@ -162,6 +162,40 @@ pub fn encode_instruction(
         }
 
         // --- SOP2 (bits [31:30] = 0b10, op [29:23], sdst [22:16], ssrc1 [15:8], ssrc0 [7:0]) ---
+        "s_lshl1_add_u32" => encode_sop2(0x2e, ins),
+        "s_lshl3_add_u32" => encode_sop2(0x30, ins),
+        "s_lshl4_add_u32" => encode_sop2(0x31, ins),
+        "s_cmp_lt_u32" => {
+            let [a, b] = ins.operands.as_slice() else {
+                return Err(CodecError::new(None, "expected two scalar sources"));
+            };
+            let (x, lx) = encode_ssrc(Some(a))?;
+            let (y, ly) = encode_ssrc(Some(b))?;
+            if lx.is_some() && ly.is_some() {
+                return Err(CodecError::new(None, "two SOPC literals"));
+            }
+            let mut bytes = (0xbf0a0000u32 | u32::from(x) | (u32::from(y) << 8))
+                .to_le_bytes()
+                .to_vec();
+            if let Some(l) = lx.or(ly) {
+                bytes.extend(l.to_le_bytes());
+            }
+            Ok(bytes)
+        }
+        "s_mov_b64" => {
+            let [ParsedOperand::Named(dst), src] = ins.operands.as_slice() else {
+                return Err(CodecError::new(None, "expected EXEC destination"));
+            };
+            if dst != "exec" {
+                return Err(CodecError::new(None, "expected EXEC destination"));
+            }
+            let value = match src {
+                ParsedOperand::Named(n) if n == "vcc" => 106,
+                ParsedOperand::Int(n) if (-16..=64).contains(n) => encode_ssrc(Some(src))?.0,
+                _ => return Err(CodecError::new(None, "expected VCC or inline integer")),
+            };
+            Ok(sop1(1, 126, value, None))
+        }
         "s_add_u32" => encode_sop2(0x00, ins),
         "s_sub_u32" => encode_sop2(0x01, ins),
         "s_addc_u32" => encode_sop2(0x04, ins),
@@ -180,6 +214,7 @@ pub fn encode_instruction(
         // --- MUBUF (64-bit, bits [31:26] = 0b111000 = 0x38) ---
         "buffer_load_dword" => encode_mubuf(0x14, ins),
         "buffer_load_dwordx4" => encode_mubuf(0x17, ins),
+        "buffer_store_short" => encode_mubuf(0x1a, ins),
         "buffer_store_dword" => encode_mubuf(0x1C, ins),
         "buffer_store_dwordx4" => encode_mubuf(0x1F, ins),
 
@@ -189,6 +224,7 @@ pub fn encode_instruction(
         "ds_write_b128" => encode_ds(0xDF, ins, true),
         "ds_bpermute_b32" => encode_ds(0x3F, ins, false),
         "ds_read_b32" => encode_ds(0x36, ins, false),
+        "ds_read_b64_tr_b16" => encode_ds(0xe3, ins, false),
         "ds_read_b64" => encode_ds(0x76, ins, false),
         "ds_read_b128" => encode_ds(0xFF, ins, false),
 
@@ -209,6 +245,59 @@ pub fn encode_instruction(
         "v_xor_b32" | "v_xor_b32_e32" => encode_vop2(0x15, ins),
         "v_add_u32" | "v_add_u32_e32" => encode_vop2(0x34, ins),
 
+        "v_lshl_add_u32" => encode_vop3(0x1fd, 3, ins),
+        "v_perm_b32" => encode_vop3(0x1ed, 3, ins),
+        "v_bfe_u32" => encode_vop3(0x1c8, 3, ins),
+        "v_add3_u32" => encode_vop3(0x1ff, 3, ins),
+        "v_cvt_pk_bf16_f32" => encode_vop3(0x268, 2, ins),
+        "v_cmp_gt_u32" | "v_cmp_gt_u32_e32" => {
+            let [ParsedOperand::Named(dst), a, b] = ins.operands.as_slice() else {
+                return Err(CodecError::new(None, "expected vcc and two sources"));
+            };
+            let (x, lit) = encode_vsrc9(Some(a))?;
+            if dst != "vcc" || lit.is_some() {
+                return Err(CodecError::new(None, "expected vcc and nonliteral source"));
+            }
+            let y = encode_vgpr(Some(b))?;
+            Ok((0x7d980000u32 | u32::from(x) | (u32::from(y) << 9))
+                .to_le_bytes()
+                .to_vec())
+        }
+        "global_load_dword" | "global_store_dword" => {
+            let load = ins.mnemonic == "global_load_dword";
+            let [a, b, ParsedOperand::Reg {
+                file: RegFile::S,
+                start,
+                count: 2,
+            }] = ins.operands.as_slice()
+            else {
+                return Err(CodecError::new(None, "expected two VGPRs and an SGPR pair"));
+            };
+            if start % 2 != 0
+                || !ins.mods.is_empty()
+                || ![a, b].iter().all(|op| {
+                    matches!(
+                        op,
+                        ParsedOperand::Reg {
+                            file: RegFile::V,
+                            count: 1,
+                            ..
+                        }
+                    )
+                })
+            {
+                return Err(CodecError::new(
+                    None,
+                    "unsupported GLOBAL operands or modifiers",
+                ));
+            }
+            let (addr, data) = if load { (b, a) } else { (a, b) };
+            let lo: u32 = if load { 0xdc508000 } else { 0xdc708000 };
+            let hi = u32::from(encode_vgpr(Some(addr))?)
+                | (u32::from(*start) << 16)
+                | (u32::from(encode_vgpr(Some(data))?) << if load { 24 } else { 8 });
+            Ok([lo.to_le_bytes(), hi.to_le_bytes()].concat())
+        }
         // VOP1 with a scalar destination.
         "v_readfirstlane_b32" => {
             let [ParsedOperand::Reg {
@@ -252,6 +341,7 @@ pub fn encode_instruction(
         }
         "v_accvgpr_read" | "v_accvgpr_read_b32" => encode_accvgpr_read(ins),
         "v_mfma_f32_32x32x8_bf16" => encode_mfma(0x60, ins),
+        "v_mfma_f32_16x16x32_bf16" => encode_mfma(0x35, ins),
         "v_mfma_f32_16x16x16_bf16" => encode_mfma(0x61, ins),
         "v_mfma_f32_16x16x32_fp8_fp8" => encode_mfma(0x73, ins),
 
@@ -303,6 +393,31 @@ fn encode_sop2(op: u32, ins: &ParsedInstruction) -> Result<Vec<u8>, CodecError> 
         out.extend_from_slice(&l.to_le_bytes());
     }
     Ok(out)
+}
+
+fn encode_vop3(op: u32, arity: usize, ins: &ParsedInstruction) -> Result<Vec<u8>, CodecError> {
+    if ins.operands.len() != arity + 1
+        || !ins.mods.is_empty()
+        || ins
+            .operands
+            .iter()
+            .any(|v| matches!(v,ParsedOperand::Reg{count,..} if *count!=1))
+    {
+        return Err(CodecError::new(
+            None,
+            "unsupported VOP3 operands or modifiers",
+        ));
+    }
+    let lo = 0xd0000000 | (op << 16) | u32::from(encode_vgpr(ins.operands.first())?);
+    let mut hi = 0u32;
+    for (i, arg) in ins.operands[1..].iter().enumerate() {
+        let (v, lit) = encode_vsrc9(Some(arg))?;
+        if lit.is_some() {
+            return Err(CodecError::new(None, "VOP3 literal not supported"));
+        }
+        hi |= u32::from(v) << (9 * i);
+    }
+    Ok([lo.to_le_bytes(), hi.to_le_bytes()].concat())
 }
 
 fn encode_vop1(op: u32, ins: &ParsedInstruction) -> Result<Vec<u8>, CodecError> {

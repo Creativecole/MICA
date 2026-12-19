@@ -4,6 +4,7 @@
 //! immutable [`mica_ir::Snapshot`] and produces a new [`mica_ir::Program`] or diagnostic list.
 
 pub mod checks;
+mod flow;
 pub mod hazards;
 pub mod regalloc;
 pub mod waitcnt;

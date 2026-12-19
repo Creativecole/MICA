@@ -58,7 +58,7 @@ def test_mutant_weakened_lgkmcnt_before_mfma_is_caught() -> None:
 
 def test_mutant_dropped_m0_nop_before_lds_dma_is_caught() -> None:
     clean = compile(build_gemm_v2_lds_mfma(target="gfx942")).asm
-    mutated = re.sub(r"^\ts_nop 0.*$", "", clean, count=1, flags=re.MULTILINE)
+    mutated = re.sub(r"^\ts_nop 0.*SALU_WRITE_M0_TO_LDS_DMA.*$", "", clean, count=1, flags=re.MULTILINE)
     assert mutated != clean
     rep = audit_asm(mutated, target="gfx942", name="gemm_mut_m0_hazard")
     assert any(

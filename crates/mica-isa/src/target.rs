@@ -75,7 +75,7 @@ impl Target {
                 max_sgprs_per_wave: 102,
                 vgpr_granule: 8,
                 accum_granule: 4,
-                sgpr_granule: 8,
+                sgpr_granule: 16,
                 lds_bytes_per_cu: 64 * 1024,
                 lds_banks: 32,
                 max_wg_size: 1024,
@@ -99,7 +99,7 @@ impl Target {
                 max_sgprs_per_wave: 102,
                 vgpr_granule: 8,
                 accum_granule: 4,
-                sgpr_granule: 8,
+                sgpr_granule: 16,
                 lds_bytes_per_cu: 160 * 1024,
                 lds_banks: 64,
                 max_wg_size: 1024,
@@ -125,7 +125,25 @@ impl Target {
         lds_bytes: u32,
         wgsize: u32,
     ) -> Result<Residency, String> {
+        self.residency_with_sgprs(vgprs, agprs, lds_bytes, wgsize, 0)
+    }
+
+    /// Include reserved SGPRs in the per-wave footprint. Zero omits this constraint.
+    pub fn residency_with_sgprs(
+        self,
+        vgprs: u32,
+        agprs: u32,
+        lds_bytes: u32,
+        wgsize: u32,
+        sgprs: u32,
+    ) -> Result<Residency, String> {
         let s = self.spec();
+        if sgprs > 112 {
+            return Err(format!(
+                "SGPR footprint {sgprs} exceeds 112 including reservations"
+            ));
+        }
+
         if wgsize == 0 || wgsize > s.max_wg_size {
             return Err(format!(
                 "workgroup size {wgsize} out of bounds [1, {}]",
@@ -169,6 +187,11 @@ impl Target {
         }
 
         let waves_by_reg = (s.unified_vgpr_per_simd / alloc_total).min(s.max_waves_per_simd);
+        // LLVM 22 AMDGPUBaseInfo.cpp, getTotalNumSGPRs and getSGPRAllocGranule.
+        // The descriptor encodes groups of eight, allocation uses sixteen.
+        let waves_by_sgpr =
+            (800 / round_up(sgprs.max(1), s.sgpr_granule)).min(s.max_waves_per_simd);
+        let wgs_by_sgpr = waves_by_sgpr * s.simds_per_cu / waves_per_wg;
         let wgs_by_waves = max_waves_cu / waves_per_wg;
         let wgs_by_reg = (waves_by_reg * s.simds_per_cu) / waves_per_wg;
         let wgs_by_lds = if lds_bytes == 0 {
@@ -179,7 +202,10 @@ impl Target {
             s.lds_bytes_per_cu / alloc_lds
         };
 
-        let wgs_per_cu = wgs_by_waves.min(wgs_by_reg).min(wgs_by_lds);
+        let wgs_per_cu = wgs_by_waves
+            .min(wgs_by_reg)
+            .min(wgs_by_lds)
+            .min(wgs_by_sgpr);
         if wgs_per_cu == 0 {
             return Err(format!(
                 "kernel cannot fit even 1 workgroup per CU (waves_per_wg={waves_per_wg}, \
@@ -190,6 +216,8 @@ impl Target {
         let limiter =
             if wgs_per_cu == wgs_by_reg && wgs_by_reg < wgs_by_waves && wgs_by_reg <= wgs_by_lds {
                 "vgpr+agpr"
+            } else if wgs_per_cu == wgs_by_sgpr && wgs_by_sgpr < wgs_by_waves {
+                "sgpr"
             } else if wgs_per_cu == wgs_by_lds && wgs_by_lds < wgs_by_waves {
                 "lds"
             } else {
@@ -284,7 +312,7 @@ pub struct Residency {
     pub active_waves_per_cu: u32,
     /// Percentage of maximum wave slots occupied per CU.
     pub occupancy_pct: f64,
-    /// Primary occupancy bottleneck (`"vgpr+agpr"`, `"lds"`, or `"wave_slots"`).
+    /// Primary occupancy bottleneck (`"vgpr+agpr"`, `"sgpr"`, `"lds"`, or `"wave_slots"`).
     pub limiter: String,
 }
 
@@ -308,6 +336,14 @@ mod tests {
         assert_eq!(r.wgs_per_cu, 2);
         assert_eq!(r.active_waves_per_cu, 8);
         assert_eq!(r.limiter, "vgpr+agpr");
+    }
+
+    #[test]
+    fn sgpr_allocation_limits_waves() {
+        for target in [Target::Gfx942, Target::Gfx950] {
+            let r = target.residency_with_sgprs(8, 0, 0, 256, 104).unwrap();
+            assert_eq!((r.wgs_per_cu, r.limiter.as_str()), (7, "sgpr"));
+        }
     }
 
     #[test]

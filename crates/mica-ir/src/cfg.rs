@@ -79,6 +79,10 @@ impl Snapshot {
                             ),
                         })?;
                         add_edge(&mut succs, &mut preds, i, dst);
+                    } else {
+                        return Err(CfgError {
+                            message: format!("instruction {i} needs a branch label before padding"),
+                        });
                     }
                     // Conditional branches also fall through to the next instruction.
                     if ins.mnemonic != "s_branch" && i + 1 < n {

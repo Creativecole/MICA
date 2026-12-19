@@ -9,6 +9,7 @@ is bank-conflict-free across CDNA 3 (32 banks) or CDNA 4 (64 banks).
 from __future__ import annotations
 
 from collections import Counter
+from itertools import product
 from dataclasses import dataclass
 from typing import Iterable, Sequence
 
@@ -103,6 +104,9 @@ class Swizzle:
         if self.bits < 0 or self.base < 0 or self.shift < 0:
             raise ValueError("Swizzle parameters must be non-negative")
 
+        if self.bits and self.base == self.shift:
+            raise ValueError("XOR would erase address bits")
+
     def __call__(self, offset: int) -> int:
         if self.bits == 0:
             return offset
@@ -118,6 +122,25 @@ class SwizzledLayout:
     swizzle: Swizzle
     elem_bytes: int = 2
 
+    def __post_init__(self) -> None:
+        width = self.elem_bytes
+        if width <= 0 or width & (width - 1):
+            raise ValueError("element width must be a power of two")
+        if self.swizzle.bits and self.swizzle.base < width.bit_length() - 1:
+            raise ValueError("swizzle may misalign elements")
+        if any(step < 0 for step in self.layout.stride):
+            raise ValueError("negative strides require a shifted origin")
+        # XOR with a nonzero bit displacement is invertible. Check the
+        # underlying affine layout separately for aliased coordinates.
+        span = 1
+        for step, extent in sorted(zip(self.layout.stride, self.layout.shape)):
+            if extent > 1 and step < span:
+                offsets = {self.layout(*c) for c in product(*map(range, self.layout.shape))}
+                if len(offsets) != self.layout.size():
+                    raise ValueError("layout aliases elements")
+                break
+            span += (extent - 1) * step
+
     def byte_offset(self, *coords: int) -> int:
         """Returns the swizzled byte offset for logical coordinates."""
         raw = self.layout(*coords) * self.elem_bytes
@@ -125,7 +148,9 @@ class SwizzledLayout:
 
     def bytes_required(self) -> int:
         """Total backing bytes required for this LDS tile."""
-        return self.layout.cosize() * self.elem_bytes
+        if not self.swizzle.bits:
+            return self.layout.cosize() * self.elem_bytes
+        return max(self.byte_offset(*c) for c in product(*map(range, self.layout.shape))) + self.elem_bytes
 
 
 @dataclass(frozen=True)

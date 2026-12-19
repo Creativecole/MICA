@@ -4,7 +4,8 @@
 //! 1. `SALU write M0 -> VMEM-to-LDS DMA`: requires 1 wait state (`s_nop 0`).
 //! 2. `VALU write VGPR -> *_dpp read same VGPR`: requires 2 wait states (`s_nop 1`).
 //! 3. `MFMA write VGPR/AGPR -> dependent VALU/DS/VMEM or MFMA`: requires target MFMA pass wait states.
-//! 4. `VALU write VCC -> s_cbranch_vccz/nz` (1 wait state) and `VALU write EXEC -> s_cbranch_execz/nz` (4 wait states).
+//! 4. VALU write to a VGPR consumed by readlane or readfirstlane (1 wait state).
+//! 5. `VALU write VCC -> s_cbranch_vccz/nz` (1 wait state) and `VALU write EXEC -> s_cbranch_execz/nz` (4 wait states).
 //!
 //! Insertion never reorders instructions; it inserts minimal `s_nop N` padding only where needed.
 
@@ -12,7 +13,7 @@ use std::collections::HashSet;
 
 use mica_ir::{Diag, DiagKind, Instr, Operand, Program, RegFile, Severity, Snapshot};
 use mica_isa::{
-    asm::{parse_asm, AsmItem, ParsedInstruction, ParsedOperand, RegFile as AsmRegFile},
+    asm::{ParsedInstruction, ParsedOperand, RegFile as AsmRegFile},
     lookup_op,
     op::is_dpp_mnemonic,
     OpClass, OpSpec,
@@ -48,83 +49,130 @@ enum ProducerKind {
     Mfma,
 }
 
-/// Audits a physical IR [`Snapshot`] for missing manually-inserted CDNA wait states.
-pub fn audit_hazards(snap: &Snapshot) -> Vec<Diag> {
-    let prog = &snap.program;
-    let mut diags = Vec::new();
-    let mut history: Vec<ProducerEvent> = Vec::new();
-
-    for (idx, ins) in prog.instrs.iter().enumerate() {
-        if ins.is_label() {
-            // Conservatively keep short history across fall-through labels; clear at unconditional barrier.
-            continue;
-        }
-        let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
-        let (reads, writes, is_mfma_ab, is_mfma_c) = ir_reg_sets(ins, spec);
-        let dpp = is_dpp_mnemonic(&ins.mnemonic);
-        let ins_text = ins.render(&prog.values).trim().to_owned();
-
-        if let Some((need, rule, prod_text)) = check_consumer_need(
-            &history,
-            &ins.mnemonic,
-            spec,
-            dpp,
-            &reads,
-            &is_mfma_ab,
-            &is_mfma_c,
-        ) {
-            diags.push(Diag {
-                severity: Severity::Error,
-                kind: DiagKind::Hazard,
-                instr_index: Some(idx),
-                byte_offset: None,
-                line: ins.source_line.map(|l| l as usize),
-                instr_text: ins_text.clone(),
-                message: format!(
-                    "{rule}: needs {need} more wait state(s) (`s_nop {}`) after `{prod_text}`",
-                    need - 1
-                ),
-            });
-        }
-
-        let step = instruction_wait_states(ins, spec);
-        advance_history(&mut history, step);
-        if matches!(spec.map(|s| s.class), Some(OpClass::Barrier)) {
-            history.clear();
-        }
-        record_ir_producer(&mut history, ins, spec, &writes, ins_text);
-    }
-
-    diags
+#[derive(Default)]
+struct Site {
+    events: Vec<ProducerEvent>,
+    step: u32,
+    barrier: bool,
+    padding: u32,
 }
 
-/// Inserts minimal `s_nop N` instructions into a physical [`Snapshot`] so every CDNA hardware
-/// hazard rule is satisfied without reordering or altering any existing instruction.
-pub fn insert_hazards(snap: &Snapshot) -> (Program, usize) {
-    let prog = &snap.program;
-    let mut out_instrs = Vec::with_capacity(prog.instrs.len());
-    let mut history: Vec<ProducerEvent> = Vec::new();
-    let mut inserted = 0usize;
+// Follow actual incoming edges. Only the shortest separation from each
+// producer matters, including dependencies carried over a loop backedge.
+fn history(
+    sites: &[Site],
+    preds: &[Vec<usize>],
+    reachable: &[bool],
+    i: usize,
+) -> Vec<ProducerEvent> {
+    let mut result = Vec::new();
+    let mut work = vec![(i, 0u32)];
+    let mut best = std::collections::HashMap::new();
+    while let Some((at, elapsed)) = work.pop() {
+        for &p in &preds[at] {
+            if !reachable[p] || sites[p].barrier || best.get(&p).is_some_and(|&v| v <= elapsed) {
+                continue;
+            }
+            best.insert(p, elapsed);
+            let next = elapsed + sites[p].step + sites[p].padding;
+            if next <= 16 {
+                work.push((p, next));
+            }
+        }
+    }
+    let mut rows: Vec<_> = best.into_iter().collect();
+    rows.sort_unstable();
+    for (p, elapsed) in rows {
+        for event in &sites[p].events {
+            let mut event = event.clone();
+            event.states_elapsed = elapsed;
+            result.push(event);
+        }
+    }
+    result
+}
 
-    for ins in &prog.instrs {
-        if ins.is_label() {
-            out_instrs.push(ins.clone());
+fn ir_needs(snap: &Snapshot, insert: bool) -> Vec<(usize, u32, &'static str, String)> {
+    let prog = &snap.program;
+    let mut sites: Vec<_> = prog
+        .instrs
+        .iter()
+        .map(|ins| {
+            if ins.is_label() {
+                return Site::default();
+            }
+            let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
+            let mut events = Vec::new();
+            record_ir_producer(
+                &mut events,
+                ins,
+                spec,
+                &ir_reg_sets(ins, spec).1,
+                ins.render(&prog.values).trim().to_owned(),
+            );
+            Site {
+                events,
+                step: instruction_wait_states(ins, spec),
+                barrier: spec.is_some_and(|s| s.class == OpClass::Barrier),
+                padding: 0,
+            }
+        })
+        .collect();
+    let mut needs = Vec::new();
+    for (i, ins) in prog.instrs.iter().enumerate() {
+        if ins.is_label() || !snap.reachable[i] {
             continue;
         }
         let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
-        let (reads, writes, is_mfma_ab, is_mfma_c) = ir_reg_sets(ins, spec);
-        let dpp = is_dpp_mnemonic(&ins.mnemonic);
-        let ins_text = ins.render(&prog.values).trim().to_owned();
-
-        if let Some((need, rule, _prod_text)) = check_consumer_need(
-            &history,
+        let (reads, _, ab, c) = ir_reg_sets(ins, spec);
+        if let Some((need, rule, prod)) = check_consumer_need(
+            &history(&sites, &snap.preds, &snap.reachable, i),
             &ins.mnemonic,
             spec,
-            dpp,
+            is_dpp_mnemonic(&ins.mnemonic),
             &reads,
-            &is_mfma_ab,
-            &is_mfma_c,
+            &ab,
+            &c,
         ) {
+            if insert {
+                sites[i].padding = need;
+            }
+            needs.push((i, need, rule, prod));
+        }
+    }
+    needs
+}
+
+/// Check the physical register dependencies on every reachable path.
+pub fn audit_hazards(snap: &Snapshot) -> Vec<Diag> {
+    ir_needs(snap, false)
+        .into_iter()
+        .map(|(i, need, rule, prod)| {
+            let ins = &snap.program.instrs[i];
+            Diag {
+                severity: Severity::Error,
+                kind: DiagKind::Hazard,
+                instr_index: Some(i),
+                byte_offset: None,
+                line: ins.source_line.map(|l| l as usize),
+                instr_text: ins.render(&snap.program.values).trim().to_owned(),
+                message: format!(
+                    "{rule}: needs {need} more wait state(s) (`s_nop {}`) after `{prod}`",
+                    need - 1
+                ),
+            }
+        })
+        .collect()
+}
+
+/// Pad consumers after their labels so incoming branches also execute the wait.
+pub fn insert_hazards(snap: &Snapshot) -> (Program, usize) {
+    let mut prog = snap.program.clone();
+    let mut needs = ir_needs(snap, true).into_iter().peekable();
+    let mut out_instrs = Vec::new();
+    let mut inserted = 0;
+    for (i, ins) in prog.instrs.drain(..).enumerate() {
+        if let Some((_, need, rule, _)) = needs.next_if(|row| row.0 == i) {
             // `s_nop k` provides `k + 1` wait states (max single s_nop is 15 => 16 states).
             let mut rem = need;
             while rem > 0 {
@@ -138,44 +186,47 @@ pub fn insert_hazards(snap: &Snapshot) -> (Program, usize) {
                 nop.source_line = ins.source_line;
                 nop.comment = Some(format!("hazard: {rule} ({take} wait state(s))"));
                 out_instrs.push(nop);
-                advance_history(&mut history, take);
+
                 inserted += 1;
                 rem -= take;
             }
         }
 
-        out_instrs.push(ins.clone());
-        let step = instruction_wait_states(ins, spec);
-        advance_history(&mut history, step);
-        if matches!(spec.map(|s| s.class), Some(OpClass::Barrier)) {
-            history.clear();
-        }
-        record_ir_producer(&mut history, ins, spec, &writes, ins_text);
+        out_instrs.push(ins);
     }
-
-    let mut new_prog = prog.clone();
-    new_prog.instrs = out_instrs;
-    (new_prog, inserted)
+    prog.instrs = out_instrs;
+    (prog, inserted)
 }
 
-/// Audits raw AMDGCN assembly text (`.s` or `llvm-objdump` listing) for CDNA manual wait-state hazards.
+/// Check physical assembly along resolved control-flow edges.
 pub fn audit_asm_hazards(asm_text: &str) -> Vec<Diag> {
-    let items = match parse_asm(asm_text) {
-        Ok(it) => it,
-        Err(_) => return Vec::new(),
+    let Ok(flow) = crate::flow::flow(asm_text) else {
+        return Vec::new();
     };
+    let sites: Vec<_> = flow
+        .instrs
+        .iter()
+        .map(|ins| {
+            let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
+            let mut events = Vec::new();
+            record_asm_producer(&mut events, ins, spec, &asm_reg_sets(ins, spec).1);
+            Site {
+                events,
+                step: asm_wait_states(ins, spec),
+                barrier: spec.is_some_and(|s| s.class == OpClass::Barrier),
+                padding: 0,
+            }
+        })
+        .collect();
     let mut diags = Vec::new();
-    let mut history: Vec<ProducerEvent> = Vec::new();
-    let mut instr_idx = 0usize;
-
-    for item in items {
-        let AsmItem::Instruction(ins) = item else {
+    for (instr_idx, ins) in flow.instrs.iter().enumerate() {
+        if !flow.reachable[instr_idx] {
             continue;
-        };
+        }
+        let history = history(&sites, &flow.preds, &flow.reachable, instr_idx);
         let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
-        let (reads, writes, is_mfma_ab, is_mfma_c) = asm_reg_sets(&ins, spec);
+        let (reads, _, is_mfma_ab, is_mfma_c) = asm_reg_sets(ins, spec);
         let dpp = is_dpp_mnemonic(&ins.mnemonic);
-
         if let Some((need, rule, prod_text)) = check_consumer_need(
             &history,
             &ins.mnemonic,
@@ -198,16 +249,7 @@ pub fn audit_asm_hazards(asm_text: &str) -> Vec<Diag> {
                 ),
             });
         }
-
-        let step = asm_wait_states(&ins, spec);
-        advance_history(&mut history, step);
-        if matches!(spec.map(|s| s.class), Some(OpClass::Barrier)) {
-            history.clear();
-        }
-        record_asm_producer(&mut history, &ins, spec, &writes);
-        instr_idx += 1;
     }
-
     diags
 }
 
@@ -242,6 +284,13 @@ fn check_consumer_need(
                 }
             }
             ProducerKind::ValuVgpr => {
+                if matches!(
+                    mica_isa::op::normalize_mnemonic(mnemonic),
+                    "v_readfirstlane_b32" | "v_readlane_b32"
+                ) && reads.iter().any(|r| prod.written.contains(r))
+                {
+                    consider(1, "VALU_WRITE_VGPR_TO_READLANE", prod);
+                }
                 if is_dpp && reads.iter().any(|r| prod.written.contains(r)) {
                     consider(2, "VALU_WRITE_VGPR_TO_DPP", prod);
                 }
@@ -276,13 +325,6 @@ fn check_consumer_need(
         }
     }
     worst
-}
-
-fn advance_history(history: &mut Vec<ProducerEvent>, states: u32) {
-    for ev in history.iter_mut() {
-        ev.states_elapsed = ev.states_elapsed.saturating_add(states);
-    }
-    history.retain(|ev| ev.states_elapsed <= 16);
 }
 
 fn instruction_wait_states(ins: &Instr, spec: Option<&OpSpec>) -> u32 {

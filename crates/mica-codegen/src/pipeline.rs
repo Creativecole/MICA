@@ -120,7 +120,7 @@ pub fn compile_program(
 
     // 2. Lower high-level wait directives to minimal exact `s_waitcnt`.
     let t1 = Instant::now();
-    let waited_prog = lower_waits(&snap0);
+    let waited_prog = lower_waits(&snap0).map_err(|d| vec![d])?;
     pass_times.insert("waitcnt_lower".to_owned(), ms(t1));
 
     // 3. Allocate aligned physical registers.
@@ -187,7 +187,13 @@ pub fn compile_program(
 
     let residency = final_prog
         .target
-        .residency(vgprs, agprs, final_prog.lds_bytes, final_prog.wgsize)
+        .residency_with_sgprs(
+            vgprs,
+            agprs,
+            final_prog.lds_bytes,
+            final_prog.wgsize,
+            sgprs + 6,
+        )
         .map_err(|msg| {
             vec![Diag {
                 severity: Severity::Error,

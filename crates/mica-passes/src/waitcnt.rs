@@ -1,15 +1,14 @@
-//! CFG dataflow `s_waitcnt` lowering AND a completely independent assembly wait verifier.
+//! CFG dataflow for `s_waitcnt` lowering and physical assembly verification.
 //!
 //! Architectural separation: [`lower_waits`] lowers high-level [`WaitTarget`] directives in
 //! virtual IR using CFG queue tracking, whereas [`verify_asm_waits`] parses rendered AMDGCN
-//! assembly text from scratch with its own physical register queue state so it cannot mask
-//! compiler lowering mistakes by sharing logic.
+//! assembly text using its own physical register state.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashSet;
 
 use mica_ir::{Diag, DiagKind, Instr, InstrMod, Program, Severity, Snapshot, ValId, WaitTarget};
 use mica_isa::{
-    asm::{parse_asm, AsmItem, ParsedInstruction, ParsedOperand, RegFile as AsmRegFile},
+    asm::{ParsedInstruction, ParsedOperand, RegFile as AsmRegFile},
     lookup_op, OpClass, Target, WaitQueue,
 };
 
@@ -20,88 +19,54 @@ enum PendingTag {
     Anonymous,
 }
 
-/// Forward queue state at a program point: FIFO of in-flight ops (oldest at front, newest at back).
+// Age is a lower bound across paths. Two mutually exclusive loads can both
+// have age zero. Counting the union as a FIFO would permit an early read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Pending {
+    tag: PendingTag,
+    younger: usize,
+    unordered: bool,
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct QueueState {
-    vm: Vec<PendingTag>,
-    lgkm: Vec<PendingTag>,
+    vm: Vec<Pending>,
+    lgkm: Vec<Pending>,
 }
 
 impl QueueState {
-    /// Joins two incoming path states conservatively: for every pending tag present in either
-    /// predecessor, keep the smaller number of younger ops behind it (i.e. requires waiting harder).
-    fn join_with(&mut self, other: &Self, max_vm: usize, max_lgkm: usize) -> bool {
-        let vm_changed = join_fifo(&mut self.vm, &other.vm, max_vm);
-        let lgkm_changed = join_fifo(&mut self.lgkm, &other.lgkm, max_lgkm);
-        vm_changed || lgkm_changed
-    }
-
-    fn drain_vm(&mut self, keep_youngest: usize) {
-        if self.vm.len() > keep_youngest {
-            let drop = self.vm.len() - keep_youngest;
-            self.vm.drain(0..drop);
-        }
-    }
-
-    fn drain_lgkm(&mut self, keep_youngest: usize) {
-        if self.lgkm.len() > keep_youngest {
-            let drop = self.lgkm.len() - keep_youngest;
-            self.lgkm.drain(0..drop);
-        }
-    }
-}
-
-fn join_fifo(dst: &mut Vec<PendingTag>, src: &Vec<PendingTag>, cap: usize) -> bool {
-    if dst == src {
-        return false;
-    }
-    // Conservative merge: keep every distinct tag with its minimum distance from the back
-    // (smallest count of younger ops => strictest required waitcnt).
-    let mut best_younger: Vec<(PendingTag, usize)> = Vec::new();
-    let mut record = |q: &Vec<PendingTag>| {
-        let len = q.len();
-        for (idx, tag) in q.iter().enumerate() {
-            let younger = len - 1 - idx;
-            if let Some((_, cur)) = best_younger.iter_mut().find(|(t, _)| t == tag) {
-                if younger < *cur {
-                    *cur = younger;
+    fn join_with(&mut self, other: &Self) {
+        for (dst, src) in [(&mut self.vm, &other.vm), (&mut self.lgkm, &other.lgkm)] {
+            for op in src {
+                if let Some(old) = dst.iter_mut().find(|v| v.tag == op.tag) {
+                    old.younger = old.younger.min(op.younger);
+                    old.unordered |= op.unordered;
+                } else {
+                    dst.push(op.clone());
                 }
-            } else {
-                best_younger.push((tag.clone(), younger));
             }
         }
-    };
-    record(dst);
-    record(src);
-    // Reconstruct ordered FIFO: larger `younger` means older => closer to index 0.
-    best_younger.sort_by_key(|a| std::cmp::Reverse(a.1));
-    let mut merged: Vec<PendingTag> = best_younger.into_iter().map(|(t, _)| t).collect();
-    if merged.len() > cap {
-        let drop = merged.len() - cap;
-        merged.drain(0..drop);
     }
-    if merged != *dst {
-        *dst = merged;
-        true
-    } else {
-        false
+    fn drain_vm(&mut self, keep: usize) {
+        self.vm.retain(|x| x.younger < keep);
+    }
+    fn drain_lgkm(&mut self, keep: usize) {
+        self.lgkm.retain(|x| x.younger < keep);
     }
 }
 
-/// Lowers every [`WaitTarget`] directive in `snap` into a minimal exact `s_waitcnt` instruction.
-pub fn lower_waits(snap: &Snapshot) -> Program {
+/// Lowers every [`WaitTarget`] directive in `snap` into a conservative `s_waitcnt` instruction.
+pub fn lower_waits(snap: &Snapshot) -> Result<Program, Diag> {
     let prog = &snap.program;
     let n = prog.instrs.len();
     let max_vm = usize::from(prog.target.spec().max_vmcnt);
     let max_lgkm = usize::from(prog.target.spec().max_lgkmcnt);
 
-    let mut in_state: Vec<QueueState> = vec![QueueState::default(); n];
     let mut out_state: Vec<QueueState> = vec![QueueState::default(); n];
     let mut resolved_waits: Vec<Option<(Option<u8>, Option<u8>)>> = vec![None; n];
 
     let mut changed = true;
     let mut iters = 0usize;
-    while changed && iters < 64 {
+    while changed && iters <= n.saturating_add(64) {
         changed = false;
         iters += 1;
         for i in 0..n {
@@ -111,10 +76,9 @@ pub fn lower_waits(snap: &Snapshot) -> Program {
             let mut st = QueueState::default();
             for &p in &snap.preds[i] {
                 if snap.reachable[p] {
-                    st.join_with(&out_state[p], max_vm, max_lgkm);
+                    st.join_with(&out_state[p]);
                 }
             }
-            in_state[i] = st.clone();
 
             let ins = &prog.instrs[i];
             if let Some(target) = &ins.wait_directive {
@@ -137,6 +101,9 @@ pub fn lower_waits(snap: &Snapshot) -> Program {
         }
     }
 
+    if changed {
+        return Err(flow_error("wait lowering did not converge".into()));
+    }
     let mut new_prog = prog.clone();
     new_prog.instrs = Vec::with_capacity(n);
     for (i, ins) in prog.instrs.iter().enumerate() {
@@ -165,7 +132,7 @@ pub fn lower_waits(snap: &Snapshot) -> Program {
             new_prog.instrs.push(ins.clone());
         }
     }
-    new_prog
+    Ok(new_prog)
 }
 
 fn resolve_wait_target(target: &WaitTarget, st: &QueueState) -> (Option<u8>, Option<u8>) {
@@ -201,16 +168,11 @@ fn resolve_wait_target(target: &WaitTarget, st: &QueueState) -> (Option<u8>, Opt
     }
 }
 
-fn min_younger_for(q: &[PendingTag], pred: impl Fn(&PendingTag) -> bool) -> Option<u8> {
-    let len = q.len();
-    let mut best: Option<usize> = None;
-    for (idx, tag) in q.iter().enumerate() {
-        if pred(tag) {
-            let younger = len - 1 - idx;
-            best = Some(best.map_or(younger, |b| b.min(younger)));
-        }
-    }
-    best.map(|v| v.min(63) as u8)
+fn min_younger_for(q: &[Pending], pred: impl Fn(&PendingTag) -> bool) -> Option<u8> {
+    q.iter()
+        .filter(|x| pred(&x.tag))
+        .map(|x| x.younger as u8)
+        .min()
 }
 
 fn apply_instr_to_queues(ins: &Instr, st: &mut QueueState, max_vm: usize, max_lgkm: usize) {
@@ -243,21 +205,23 @@ fn apply_instr_to_queues(ins: &Instr, st: &mut QueueState, max_vm: usize, max_lg
         PendingTag::Anonymous
     };
 
-    match spec.queue {
-        WaitQueue::Vmcnt => {
-            st.vm.push(tag);
-            if st.vm.len() > max_vm {
-                st.vm.remove(0);
-            }
+    let (q, limit) = match spec.queue {
+        WaitQueue::Vmcnt => (&mut st.vm, max_vm),
+        WaitQueue::Lgkmcnt => (&mut st.lgkm, max_lgkm),
+        _ => return,
+    };
+    let unordered = spec.class == OpClass::Smem;
+    for x in q.iter_mut() {
+        if !unordered && !x.unordered {
+            x.younger += 1;
         }
-        WaitQueue::Lgkmcnt => {
-            st.lgkm.push(tag);
-            if st.lgkm.len() > max_lgkm {
-                st.lgkm.remove(0);
-            }
-        }
-        WaitQueue::Expcnt | WaitQueue::None => {}
     }
+    q.retain(|x| x.younger < limit && x.tag != tag);
+    q.push(Pending {
+        tag,
+        younger: 0,
+        unordered,
+    });
 }
 
 fn wait_summary(target: &WaitTarget, values: &[mica_ir::ValueDef]) -> String {
@@ -288,6 +252,8 @@ struct PhysReg {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct InFlightOp {
+    younger: usize,
+    unordered: bool,
     /// Physical registers written by this pending load (empty for stores / LDS DMAs).
     writes: Vec<PhysReg>,
     /// True if this op is a VMEM-to-LDS DMA (`buffer_load_* ... lds`).
@@ -307,82 +273,15 @@ struct AsmQueueState {
 /// Independently verifies `s_waitcnt` coverage across every reachable CFG path of raw AMDGCN
 /// assembly text (`vmcnt` and `lgkmcnt` RAW, WAW, and unwaited LDS-DMA-before-barrier bugs).
 pub fn verify_asm_waits(asm_text: &str, target: Target) -> Vec<Diag> {
-    let items = match parse_asm(asm_text) {
-        Ok(it) => it,
-        Err(e) => {
-            return vec![Diag {
-                severity: Severity::Error,
-                kind: DiagKind::DataflowError,
-                instr_index: None,
-                byte_offset: None,
-                line: Some(e.line),
-                instr_text: String::new(),
-                message: format!("independent wait verifier failed to parse assembly: {e}"),
-            }]
-        }
+    let crate::flow::Flow {
+        instrs,
+        preds,
+        reachable,
+    } = match crate::flow::flow(asm_text) {
+        Ok(f) => f,
+        Err(msg) => return vec![flow_error(msg)],
     };
-
-    // Flatten instructions and map labels to instruction indices.
-    let mut instrs: Vec<ParsedInstruction> = Vec::new();
-    let mut labels: HashMap<String, usize> = HashMap::new();
-    for item in items {
-        match item {
-            AsmItem::Label { name, .. } => {
-                labels.insert(name, instrs.len());
-            }
-            AsmItem::Instruction(ins) => instrs.push(ins),
-            AsmItem::Directive { .. } => {}
-        }
-    }
     let n = instrs.len();
-    if n == 0 {
-        return Vec::new();
-    }
-
-    // Build CFG over parsed physical instructions.
-    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (i, ins) in instrs.iter().enumerate() {
-        let op = lookup_op(&ins.mnemonic, ins.has_lds_mod());
-        match op.map(|o| o.class) {
-            Some(OpClass::Endpgm) => {}
-            Some(OpClass::Branch) => {
-                if let Some(ParsedOperand::Symbol(lbl)) = ins.operands.first() {
-                    if let Some(&dst) = labels.get(lbl) {
-                        if dst < n {
-                            succs[i].push(dst);
-                            preds[dst].push(i);
-                        }
-                    }
-                }
-                if ins.mnemonic != "s_branch" && i + 1 < n {
-                    succs[i].push(i + 1);
-                    preds[i + 1].push(i);
-                }
-            }
-            _ => {
-                if i + 1 < n {
-                    succs[i].push(i + 1);
-                    preds[i + 1].push(i);
-                }
-            }
-        }
-    }
-
-    // Reachability from entry (index 0).
-    let mut reachable = vec![false; n];
-    let mut work = VecDeque::new();
-    reachable[0] = true;
-    work.push_back(0usize);
-    while let Some(u) = work.pop_front() {
-        for &v in &succs[u] {
-            if !reachable[v] {
-                reachable[v] = true;
-                work.push_back(v);
-            }
-        }
-    }
-
     let max_vm = usize::from(target.spec().max_vmcnt);
     let max_lgkm = usize::from(target.spec().max_lgkmcnt);
 
@@ -392,7 +291,7 @@ pub fn verify_asm_waits(asm_text: &str, target: Target) -> Vec<Diag> {
 
     let mut changed = true;
     let mut iters = 0usize;
-    while changed && iters < 64 {
+    while changed && iters <= n.saturating_add(64) {
         changed = false;
         iters += 1;
         for i in 0..n {
@@ -402,8 +301,8 @@ pub fn verify_asm_waits(asm_text: &str, target: Target) -> Vec<Diag> {
             let mut st = AsmQueueState::default();
             for &p in &preds[i] {
                 if reachable[p] {
-                    merge_asm_queue(&mut st.vm, &out_q[p].vm, max_vm);
-                    merge_asm_queue(&mut st.lgkm, &out_q[p].lgkm, max_lgkm);
+                    merge_asm_queue(&mut st.vm, &out_q[p].vm);
+                    merge_asm_queue(&mut st.lgkm, &out_q[p].lgkm);
                 }
             }
             in_q[i] = st.clone();
@@ -416,6 +315,9 @@ pub fn verify_asm_waits(asm_text: &str, target: Target) -> Vec<Diag> {
         }
     }
 
+    if changed {
+        return vec![flow_error("assembly wait analysis did not converge".into())];
+    }
     // Check every reachable instruction against its converged incoming in-flight queues.
     let mut diags = Vec::new();
     for i in 0..n {
@@ -428,9 +330,9 @@ pub fn verify_asm_waits(asm_text: &str, target: Target) -> Vec<Diag> {
 
         // Check 1: s_barrier with unwaited VMEM-to-LDS DMA still in flight.
         if matches!(spec.map(|s| s.class), Some(OpClass::Barrier)) {
-            for (idx, pending) in st.vm.iter().enumerate() {
+            for pending in &st.vm {
                 if pending.is_lds_dma {
-                    let younger = st.vm.len() - 1 - idx;
+                    let younger = pending.younger;
                     diags.push(Diag {
                         severity: Severity::Error,
                         kind: DiagKind::WaitCount,
@@ -455,9 +357,9 @@ pub fn verify_asm_waits(asm_text: &str, target: Target) -> Vec<Diag> {
         // Check 2: RAW hazard (reading a register whose async load has not been waited for).
         for (queue_name, queue) in [("vmcnt", &st.vm), ("lgkmcnt", &st.lgkm)] {
             'reg_loop: for r in &reads {
-                for (idx, pending) in queue.iter().enumerate().rev() {
+                for pending in queue.iter().rev() {
                     if pending.writes.contains(r) {
-                        let younger = queue.len() - 1 - idx;
+                        let younger = pending.younger;
                         diags.push(Diag {
                             severity: Severity::Error,
                             kind: DiagKind::WaitCount,
@@ -487,9 +389,9 @@ pub fn verify_asm_waits(asm_text: &str, target: Target) -> Vec<Diag> {
         ) {
             for (queue_name, queue) in [("vmcnt", &st.vm), ("lgkmcnt", &st.lgkm)] {
                 'waw_loop: for w in &writes {
-                    for (idx, pending) in queue.iter().enumerate().rev() {
+                    for pending in queue.iter().rev() {
                         if pending.writes.contains(w) {
-                            let younger = queue.len() - 1 - idx;
+                            let younger = pending.younger;
                             diags.push(Diag {
                                 severity: Severity::Error,
                                 kind: DiagKind::WaitCount,
@@ -517,55 +419,38 @@ pub fn verify_asm_waits(asm_text: &str, target: Target) -> Vec<Diag> {
     diags
 }
 
-fn merge_asm_queue(dst: &mut Vec<InFlightOp>, src: &[InFlightOp], cap: usize) {
-    if dst.is_empty() {
-        *dst = src.to_vec();
-        return;
+fn flow_error(message: String) -> Diag {
+    Diag {
+        severity: Severity::Error,
+        kind: DiagKind::DataflowError,
+        instr_index: None,
+        byte_offset: None,
+        line: None,
+        instr_text: String::new(),
+        message,
     }
-    // Keep union keyed by producer_line + producer_offset, choosing minimum younger count (strictest).
-    let mut entries: Vec<(InFlightOp, usize)> = Vec::new();
-    let mut ingest = |q: &[InFlightOp]| {
-        let len = q.len();
-        for (idx, op) in q.iter().enumerate() {
-            let younger = len - 1 - idx;
-            if let Some((_, cur_y)) = entries.iter_mut().find(|(e, _)| {
-                e.producer_line == op.producer_line && e.producer_offset == op.producer_offset
-            }) {
-                if younger < *cur_y {
-                    *cur_y = younger;
-                }
-            } else {
-                entries.push((op.clone(), younger));
-            }
+}
+fn merge_asm_queue(dst: &mut Vec<InFlightOp>, src: &[InFlightOp]) {
+    for item in src {
+        if let Some(old) = dst
+            .iter_mut()
+            .find(|x| x.producer_line == item.producer_line)
+        {
+            old.younger = old.younger.min(item.younger);
+        } else {
+            dst.push(item.clone());
         }
-    };
-    ingest(dst);
-    ingest(src);
-    entries.sort_by_key(|a| std::cmp::Reverse(a.1));
-    let mut merged: Vec<InFlightOp> = entries.into_iter().map(|(e, _)| e).collect();
-    if merged.len() > cap {
-        let drop = merged.len() - cap;
-        merged.drain(0..drop);
     }
-    *dst = merged;
 }
 
 fn step_asm_queue(ins: &ParsedInstruction, st: &mut AsmQueueState, max_vm: usize, max_lgkm: usize) {
     if ins.mnemonic == "s_waitcnt" {
         let (vm, lgkm, _) = ins.wait_counts();
-        if let Some(v) = vm {
-            let keep = usize::from(v);
-            if st.vm.len() > keep {
-                let drop = st.vm.len() - keep;
-                st.vm.drain(0..drop);
-            }
+        if let Some(v) = vm.filter(|&v| usize::from(v) < max_vm) {
+            st.vm.retain(|x| x.younger < usize::from(v));
         }
-        if let Some(l) = lgkm {
-            let keep = usize::from(l);
-            if st.lgkm.len() > keep {
-                let drop = st.lgkm.len() - keep;
-                st.lgkm.drain(0..drop);
-            }
+        if let Some(l) = lgkm.filter(|&l| usize::from(l) < max_lgkm) {
+            st.lgkm.retain(|x| x.younger < usize::from(l));
         }
         return;
     }
@@ -575,6 +460,8 @@ fn step_asm_queue(ins: &ParsedInstruction, st: &mut AsmQueueState, max_vm: usize
     };
     let (writes, _) = physical_rw_sets(ins, Some(spec.class));
     let op = InFlightOp {
+        younger: 0,
+        unordered: spec.class == OpClass::Smem,
         writes,
         is_lds_dma: spec.class == OpClass::VmemLdsDma,
         producer_line: ins.line,
@@ -582,21 +469,19 @@ fn step_asm_queue(ins: &ParsedInstruction, st: &mut AsmQueueState, max_vm: usize
         producer_text: ins.text.clone(),
     };
 
-    match spec.queue {
-        WaitQueue::Vmcnt => {
-            st.vm.push(op);
-            if st.vm.len() > max_vm {
-                st.vm.remove(0);
-            }
+    let (pending, cap) = match spec.queue {
+        WaitQueue::Vmcnt => (&mut st.vm, max_vm),
+        WaitQueue::Lgkmcnt => (&mut st.lgkm, max_lgkm),
+        _ => return,
+    };
+    // SMEM completions cannot establish ordering for other LGKM events.
+    pending.retain_mut(|old| {
+        if !(old.unordered || op.unordered) {
+            old.younger += 1;
         }
-        WaitQueue::Lgkmcnt => {
-            st.lgkm.push(op);
-            if st.lgkm.len() > max_lgkm {
-                st.lgkm.remove(0);
-            }
-        }
-        WaitQueue::Expcnt | WaitQueue::None => {}
-    }
+        old.younger < cap && old.producer_line != op.producer_line
+    });
+    pending.push(op);
 }
 
 fn physical_rw_sets(

@@ -14,7 +14,7 @@
    - The compiler never reorders, fuses, or silently spills user instructions.
    - Register budget overflows, unsupported target instructions (`gfx950`-only ops on `gfx942`), cross-wavefront LDS races without `s_barrier`, and other detected violations produce structured diagnostics. Failed binary decoding sets `decoded_ok=false`.
 4. **Independent Verification & Negative Controls**
-   - `mica_passes::waitcnt::verify_asm_waits` parses rendered `.s` text from scratch with independent physical register FIFO tracking—it shares no state with `lower_waits`.
+   - `mica_passes::waitcnt::verify_asm_waits` parses rendered `.s` text from scratch with independent physical register tracking. At a merge each producer keeps its minimum count of younger ordered operations across incoming paths. Scalar memory operations require a zero wait before use. Hazard padding follows control-flow edges, including loop backedges.
    - `tests/test_mutants.py` injects real-world CDNA bugs (off-by-one `vmcnt`/`lgkmcnt`, dropped `s_nop 0` after `m0`, unwaited LDS DMA before `s_barrier`, WAW dead load overwrite, 32-bit 4 GiB wraparound, round-toward-zero truncation) as regression cases.
 5. **Table-driven ISA decoding and differential tests**
    - `tools/isagen.py` compiles AMD's official MIT-licensed `amdgpu_isa_cdna3.xml` (`gfx942`, 1,487 entries) and `amdgpu_isa_cdna4.xml` (`gfx950`, 1,586 entries) into embedded JSON decode tables in `crates/mica-isa/data/`.

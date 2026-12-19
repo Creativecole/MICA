@@ -318,7 +318,7 @@ pub fn read_code_object(img: &[u8]) -> Result<CodeObject, ElfError> {
     let mut kernels = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for s in &syms {
-        if s.kind != STT_FUNC || s.section == 0 || !seen.insert(s.name.clone()) {
+        if s.kind != STT_FUNC || s.section == 0 || !seen.insert((&s.name, s.section, s.value)) {
             continue;
         }
         let Some(sec) = sections.get(usize::from(s.section)) else {
@@ -340,7 +340,14 @@ pub fn read_code_object(img: &[u8]) -> Result<CodeObject, ElfError> {
         let code_len = if s.size > 0 {
             (s.size as usize).min(max_avail.saturating_sub(file_off))
         } else {
-            max_avail.saturating_sub(file_off)
+            syms.iter()
+                .filter(|next| {
+                    next.kind == STT_FUNC && next.section == s.section && next.value > s.value
+                })
+                .map(|next| next.value - s.value)
+                .min()
+                .unwrap_or(u64::MAX)
+                .min(max_avail.saturating_sub(file_off) as u64) as usize
         };
         let code_bytes = img
             .get(file_off..file_off + code_len)

@@ -208,6 +208,7 @@ fn sample_dma_mfma_program(target: Target, include_barrier: bool) -> Program {
         wgsize: 256,
         lds_bytes: 4096,
         args: vec![KernelArg {
+            dtype: Some("ptr".into()),
             name: "a".into(),
             kind: "global_buffer".into(),
             size: 8,

@@ -65,7 +65,7 @@ The CLI also runs as `python -m mica.audit`. For uncompressed Clang offload bund
 | `--fail-on-error` | Return 1 for error findings and 2 for incomplete decoding. |
 | `--strict` | Also return 2 for an empty scan or a report with no instructions. Recommended for CI. |
 
-Warnings remain visible without failing CI. An unsupported encoding can produce an `INCOMPLETE` report with zero findings. Review decode coverage alongside findings.
+Unknown mnemonics, unresolved branch targets and nonconvergent wait analysis make the report incomplete. Use labels for DSL branches because inserting waits changes byte distances. Assembly audits also accept numeric SOPP displacements when instruction boundaries are known. Warnings remain visible without failing CI. An unsupported encoding can produce an `INCOMPLETE` report with zero findings. Review decode coverage alongside findings.
 
 ## Compile and inspect
 
@@ -166,7 +166,9 @@ The binding checker uses Rust syntax trees and Cargo metadata. Run `cargo run --
 | LLVM | Machine code bytes, descriptor fields, disassembly boundaries and auditing of linked code objects |
 | ROCm | FP32 VADD, GEMM v1, decode GEMV and BF16 GEMM v2 and v3 against PyTorch with output guards |
 
-The [LLVM tests](tests/test_code_objects.py) use AMDGPU-enabled `llvm-mc`, `llvm-objdump` and `ld.lld`. LLVM 21 is the reference assembler. Set `MICA_REQUIRE_LLVM=1` to fail if these tools are missing. Otherwise the comparisons skip when the tools are unavailable.
+The [LLVM tests](tests/test_code_objects.py) use AMDGPU-enabled `llvm-mc`, `llvm-objdump` and `ld.lld`. LLVM 22 is the reference assembler. Set `MICA_REQUIRE_LLVM=1` to fail if these tools are missing. Otherwise the comparisons skip when the tools are unavailable.
+
+Use the argument specs returned by `KernelDef.build_ir()["args"]` for `pack_kernargs`. Scalar specs must include their declared `dtype`. Integer arguments reject floats and out-of-range values. Synchronize outstanding work before closing a `HipModule` or leaving its context manager.
 
 For [hardware tests](tests/test_vadd.py), use a ROCm host with a matching PyTorch ROCm build installed in the active environment. Run from the checkout with the MICA extension installed. These examples use a POSIX shell.
 

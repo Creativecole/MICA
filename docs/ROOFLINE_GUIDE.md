@@ -17,3 +17,7 @@ The offline sweep estimates resource usage. The following procedure requires a v
 ## 3. Hardware Counters with `rocprofv3`
 
 Collect supported counters in separate passes. Check MFMA activity, cache hit rates and LDS bank conflicts against the measured access pattern. The offline model assumes contiguous lane phases and cannot replace hardware counters.
+
+## Model inputs
+
+`compute_roofline` defaults to 2-byte inputs and a 4-byte output. Use `elem_bytes=4` for FP32 inputs or `output_bytes=2` for BF16 output. The resulting traffic counts one read of each input and one write of the output. Pass padded dimensions to model the executed tile volume and logical dimensions to report useful work. Inspect `HardwareCeiling.provenance` before interpreting percentages. The bundled MI355X values are assumptions.

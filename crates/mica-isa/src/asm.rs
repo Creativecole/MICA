@@ -116,6 +116,12 @@ impl ParsedInstruction {
 
     /// Returns parsed `(vmcnt, lgkmcnt, expcnt)` values if this is an `s_waitcnt` instruction.
     pub fn wait_counts(&self) -> (Option<u8>, Option<u8>, Option<u8>) {
+        if let [ParsedOperand::Int(raw)] = self.operands.as_slice() {
+            if let Ok(bits) = u16::try_from(*raw) {
+                let (vm, exp, lgkm) = crate::encoding::decode_waitcnt_simm16(bits);
+                return (vm, lgkm, exp);
+            }
+        }
         let mut vm = None;
         let mut lgkm = None;
         let mut exp = None;
