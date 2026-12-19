@@ -1,0 +1,310 @@
+{
+  "all_passed": true,
+  "cases": [
+    {
+      "case_id": "addr_4gib_boundary",
+      "counterexample": {
+        "base_hi": 223870975,
+        "base_lo": 2827988992,
+        "idx": 4106550272,
+        "stride": 3904894228
+      },
+      "description": "32-bit s_mul_i32 + s_add_u32 + s_addc_u32(..., 0) wraps past 4 GiB",
+      "expected": "SAT",
+      "passed": true,
+      "replay": {
+        "case_id": "addr_4gib_boundary",
+        "details": {
+          "actual64": 961518521804611584,
+          "expected64": 16997162973101252608,
+          "lost_bytes": 16035644451296641024,
+          "prod64": 16035644454124630016
+        },
+        "violation_reproduced": true
+      },
+      "solver_status": "SAT"
+    },
+    {
+      "case_id": "addr_last_valid_first_invalid",
+      "counterexample": {
+        "first_invalid_offset": 12,
+        "last_valid_offset": 8,
+        "num_records": 12,
+        "partial_oob_offset": 10
+      },
+      "description": "Boundary contrast: num_records - 4 is valid (UNSAT violation) while num_records and num_records - 2 fail (SAT)",
+      "expected": "SAT",
+      "passed": true,
+      "replay": {
+        "case_id": "addr_last_valid_first_invalid",
+        "details": {
+          "first_invalid_oob": true,
+          "last_valid_ok": true,
+          "num_records": 12,
+          "partial_oob": true
+        },
+        "violation_reproduced": true
+      },
+      "solver_status": "SAT"
+    },
+    {
+      "case_id": "addr_unrelated_mul_hi",
+      "counterexample": {
+        "a": 2938091815,
+        "b": 4094784163,
+        "base_hi": 85168543,
+        "base_lo": 4181541335,
+        "c": 3738924919,
+        "d": 4257398741
+      },
+      "description": "s_mul_hi_u32 computed on unrelated operands (c, d) fed into s_addc_u32",
+      "expected": "SAT",
+      "passed": true,
+      "replay": {
+        "case_id": "addr_unrelated_mul_hi",
+        "details": {
+          "actual64": 16283890352974889900,
+          "expected64": 12396647944516436908,
+          "unrelated_hi": 3706220128
+        },
+        "violation_reproduced": true
+      },
+      "solver_status": "SAT"
+    },
+    {
+      "case_id": "addr_mismatched_mul_hi_operands",
+      "counterexample": {
+        "a": 4294967295,
+        "b": 4294967295,
+        "base_hi": 1,
+        "base_lo": 3,
+        "c": 2159742471
+      },
+      "description": "s_mul_i32(a, b) paired with s_mul_hi_u32(a, c) where c != b",
+      "expected": "SAT",
+      "passed": true,
+      "replay": {
+        "case_id": "addr_mismatched_mul_hi_operands",
+        "details": {
+          "actual64": 9276023280727228420,
+          "expected64": 18446744069414584324,
+          "wrong_hi": 2159742470
+        },
+        "violation_reproduced": true
+      },
+      "solver_status": "SAT"
+    },
+    {
+      "case_id": "addr_clobbered_mul_hi",
+      "counterexample": {
+        "a": 3120561342,
+        "b": 1339097052,
+        "base_hi": 2147483646,
+        "base_lo": 3508434248
+      },
+      "description": "s_mul_hi_u32 high product overwritten by s_mov_b32 s_hi, 1 before s_addc_u32",
+      "expected": "SAT",
+      "passed": true,
+      "replay": {
+        "case_id": "addr_clobbered_mul_hi",
+        "details": {
+          "actual64": 9223372039576677008,
+          "clobbered_hi": 1,
+          "expected64": 13402106525430639248
+        },
+        "violation_reproduced": true
+      },
+      "solver_status": "SAT"
+    },
+    {
+      "case_id": "addr_wrong_carry_input",
+      "counterexample": {
+        "alt_base_hi": 3972867898,
+        "base_hi": 214771513,
+        "base_lo": 2147483647,
+        "off_hi": 1127405766,
+        "off_lo": 2147483647
+      },
+      "description": "Both s_add_i32 signed-overflow SCC feeding s_addc_u32 AND wrong high base register",
+      "expected": "SAT",
+      "passed": true,
+      "replay": {
+        "case_id": "addr_wrong_carry_input",
+        "details": {
+          "expected64": 5764607523034234878,
+          "signed_scc": 1,
+          "sub_a_buggy64": 5764607527329202174,
+          "sub_b_buggy64": 3458764518115508222,
+          "true_unsigned_carry": 0
+        },
+        "violation_reproduced": true
+      },
+      "solver_status": "SAT"
+    },
+    {
+      "case_id": "addr_mul24_truncation",
+      "counterexample": {
+        "i24_a": 13983301,
+        "i24_b": 304,
+        "u24_a": 2866408754,
+        "u24_b": 1
+      },
+      "description": "v_mul_i32_i24 truncates operands >= 2^23 and v_mul_u32_u24 truncates operands >= 2^24",
+      "expected": "SAT",
+      "passed": true,
+      "replay": {
+        "case_id": "addr_mul24_truncation",
+        "details": {
+          "i24_exact": 4250923504,
+          "i24_hw": 3445617136,
+          "u24_exact": 2866408754,
+          "u24_hw": 14282034
+        },
+        "violation_reproduced": true
+      },
+      "solver_status": "SAT"
+    },
+    {
+      "case_id": "addr_extreme_stride",
+      "counterexample": {
+        "k": 1073741570,
+        "ldb_bytes": 4,
+        "n": 1,
+        "tid_x": 255,
+        "wgid_x": 0,
+        "wgsize": 256
+      },
+      "description": "gemm_v1 without (k-1)*ldb + groups*wgsize*4 <= 2^32 wraps 32-bit b_off into [0, span)",
+      "expected": "SAT",
+      "passed": true,
+      "replay": {
+        "case_id": "addr_extreme_stride",
+        "details": {
+          "corrupts_in_bounds": true,
+          "exact_b_off": 4294967296,
+          "span": 4294966280,
+          "wrapped_hw_b_off": 0
+        },
+        "violation_reproduced": true
+      },
+      "solver_status": "SAT"
+    },
+    {
+      "case_id": "addr_partial_workgroup",
+      "counterexample": {
+        "n": 1073741769,
+        "tid_x": 134,
+        "wgid_x": 5592405,
+        "wgsize": 192
+      },
+      "description": "vadd with non-power-of-two wgsize=192 and without groups*wgsize <= 2^30 wraps tail-lane voff mod 2^32 into [0, 4*n) and corrupts z[0]",
+      "expected": "SAT",
+      "passed": true,
+      "replay": {
+        "case_id": "addr_partial_workgroup",
+        "details": {
+          "gid": 1073741894,
+          "n": 1073741769,
+          "num_records": 4294967076,
+          "tail_lane_corrupts_valid_slot": true,
+          "voff32": 280
+        },
+        "violation_reproduced": true
+      },
+      "solver_status": "SAT"
+    },
+    {
+      "case_id": "addr_illegal_dimensions",
+      "counterexample": {
+        "k_iters": 1,
+        "m": 65,
+        "n": 64,
+        "tid_x": 0,
+        "wgid_y": 1
+      },
+      "description": "gemm_v2 with non-multiple-of-64 dimension m = 65 exceeds allocated A buffer bounds",
+      "expected": "SAT",
+      "passed": true,
+      "replay": {
+        "case_id": "addr_illegal_dimensions",
+        "details": {
+          "addr": 7168,
+          "m": 65,
+          "row_idx": 112,
+          "size_a": 4160
+        },
+        "violation_reproduced": true
+      },
+      "solver_status": "SAT"
+    },
+    {
+      "case_id": "addr_zero_length_buffer",
+      "counterexample": {
+        "k": 0,
+        "n": 0,
+        "offset": 0
+      },
+      "description": "k == 0 causes s_sub_u32 remaining underflow to 0xFFFFFFFF; n == 0 makes offset 0 OOB",
+      "expected": "SAT",
+      "passed": true,
+      "replay": {
+        "case_id": "addr_zero_length_buffer",
+        "details": {
+          "k": 0,
+          "num_records": 0,
+          "offset": 0,
+          "remaining_underflow": 4294967295
+        },
+        "violation_reproduced": true
+      },
+      "solver_status": "SAT"
+    },
+    {
+      "case_id": "addr_end_of_access_overflow",
+      "counterexample": {
+        "access_bytes": 4,
+        "num_records": 15,
+        "offset": 12
+      },
+      "description": "4-byte MUBUF access at offset = num_records - 2 starts in-bounds yet overflows end of buffer",
+      "expected": "SAT",
+      "passed": true,
+      "replay": {
+        "case_id": "addr_end_of_access_overflow",
+        "details": {
+          "end_out_of_bounds": true,
+          "last_byte": 15,
+          "num_records": 15,
+          "offset": 12,
+          "start_in_bounds": true
+        },
+        "violation_reproduced": true
+      },
+      "solver_status": "SAT"
+    },
+    {
+      "case_id": "addr_branch_bypass",
+      "counterexample": {
+        "capacity": 1024,
+        "voff": 2147483647
+      },
+      "description": "Conditional branch s_cbranch_scc0 .L_write bypasses bounds guard and executes unguarded OOB store",
+      "expected": "SAT",
+      "passed": true,
+      "replay": {
+        "case_id": "addr_branch_bypass",
+        "details": {
+          "bypass_taken": true,
+          "capacity": 1024,
+          "scc": 0,
+          "voff": 2147483647
+        },
+        "violation_reproduced": true
+      },
+      "solver_status": "SAT"
+    }
+  ],
+  "schema_version": "mica.counterexamples.v1",
+  "suite": "address_safety_negative",
+  "total_cases": 13
+}
