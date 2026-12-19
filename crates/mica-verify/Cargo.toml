@@ -1,0 +1,17 @@
+[package]
+name = "mica-verify"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Independent translation validation and artifact digest verification for CDNA IR passes"
+
+[dependencies]
+mica-isa.workspace = true
+mica-ir.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

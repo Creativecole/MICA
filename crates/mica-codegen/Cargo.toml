@@ -11,7 +11,9 @@ mica-isa.workspace = true
 mica-ir.workspace = true
 mica-passes.workspace = true
 mica-audit.workspace = true
+mica-verify.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true
