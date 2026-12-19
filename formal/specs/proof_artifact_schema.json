@@ -1,0 +1,190 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MICA Proof-Carrying Verification Artifact",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "input_artifact",
+    "target",
+    "kernel_symbol",
+    "spec_version",
+    "spec_sha256",
+    "verifier_version",
+    "verifier_sha256",
+    "proof_backend",
+    "status",
+    "preconditions",
+    "preconditions_satisfiable",
+    "trusted_assumptions",
+    "proved_properties",
+    "unsupported_properties",
+    "counterexamples",
+    "proof_artifact_location",
+    "coverage"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "mica.proof.v1"
+    },
+    "input_artifact": {
+      "type": "object",
+      "required": [
+        "kind",
+        "sha256",
+        "canonical_inputs"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "canonical_inputs": {
+          "type": "object",
+          "required": [
+            "target",
+            "spec_sha256",
+            "preconditions_sha256"
+          ],
+          "properties": {
+            "ir_sha256": { "type": ["string", "null"] },
+            "asm_sha256": { "type": ["string", "null"] },
+            "co_sha256": { "type": ["string", "null"] },
+            "args_sha256": { "type": ["string", "null"] },
+            "compile_options_sha256": { "type": ["string", "null"] },
+            "target": { "type": "string" },
+            "spec_sha256": { "type": "string" },
+            "preconditions_sha256": { "type": "string" }
+          }
+        }
+      }
+    },
+    "target": {
+      "type": "string",
+      "enum": ["gfx942", "gfx950", "target-independent"]
+    },
+    "kernel_symbol": {
+      "type": "string"
+    },
+    "spec_version": {
+      "type": "string"
+    },
+    "spec_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "verifier_version": {
+      "type": "string"
+    },
+    "verifier_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "proof_backend": {
+      "type": "string"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "PROVED",
+        "CHECKED",
+        "CONDITIONAL",
+        "FAILED",
+        "UNKNOWN",
+        "UNSUPPORTED",
+        "TIMEOUT",
+        "UNAVAILABLE"
+      ]
+    },
+    "preconditions": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "preconditions_satisfiable": {
+      "type": ["boolean", "null"]
+    },
+    "preconditions_witness": {
+      "type": ["object", "null"]
+    },
+    "trusted_assumptions": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "proved_properties": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "domain", "statement", "status", "backend"],
+        "properties": {
+          "id": { "type": "string" },
+          "domain": { "type": "string" },
+          "statement": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": [
+              "PROVED",
+              "CHECKED",
+              "CONDITIONAL",
+              "FAILED",
+              "UNKNOWN",
+              "UNSUPPORTED",
+              "TIMEOUT",
+              "UNAVAILABLE"
+            ]
+          },
+          "backend": { "type": "string" },
+          "theorem_or_query": { "type": "string" },
+          "elapsed_ms": { "type": "number" }
+        }
+      }
+    },
+    "unsupported_properties": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "location", "reason"],
+        "properties": {
+          "id": { "type": "string" },
+          "location": { "type": "string" },
+          "reason": { "type": "string" }
+        }
+      }
+    },
+    "counterexamples": {
+      "type": "array",
+      "items": { "type": "object" }
+    },
+    "proof_artifact_location": {
+      "type": "string"
+    },
+    "coverage": {
+      "type": "object",
+      "required": [
+        "ir_verified",
+        "host_only",
+        "total_obligations",
+        "proved_obligations",
+        "checked_obligations",
+        "unsupported_obligations"
+      ],
+      "properties": {
+        "ir_verified": { "type": "boolean" },
+        "host_only": { "type": "boolean" },
+        "total_obligations": { "type": "integer", "minimum": 0 },
+        "proved_obligations": { "type": "integer", "minimum": 0 },
+        "checked_obligations": { "type": "integer", "minimum": 0 },
+        "unsupported_obligations": { "type": "integer", "minimum": 0 },
+        "total_memory_ops": { "type": "integer", "minimum": 0 },
+        "proved_memory_ops": { "type": "integer", "minimum": 0 },
+        "masked_or_suppressed_ops": { "type": "integer", "minimum": 0 },
+        "unmodeled_ops": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "elapsed_ms": {
+      "type": "number",
+      "minimum": 0
+    }
+  }
+}
