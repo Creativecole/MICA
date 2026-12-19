@@ -1,0 +1,316 @@
+{
+  "invalid_cases": [
+    {
+      "id": "erase_bits_base_eq_shift",
+      "spec": {
+        "base": 1,
+        "bits": 1,
+        "elem_bytes": 2,
+        "mode": "swizzled_layout",
+        "shape": [
+          4,
+          4
+        ],
+        "shift": 1,
+        "stride": [
+          4,
+          1
+        ]
+      }
+    },
+    {
+      "id": "zero_stride_alias",
+      "spec": {
+        "base": 3,
+        "bits": 1,
+        "elem_bytes": 2,
+        "mode": "swizzled_layout",
+        "shape": [
+          2
+        ],
+        "shift": 1,
+        "stride": [
+          0
+        ]
+      }
+    },
+    {
+      "id": "negative_stride",
+      "spec": {
+        "base": 0,
+        "bits": 0,
+        "elem_bytes": 2,
+        "mode": "swizzled_layout",
+        "shape": [
+          2
+        ],
+        "shift": 0,
+        "stride": [
+          -1
+        ]
+      }
+    },
+    {
+      "id": "misaligned_swizzle_base",
+      "spec": {
+        "base": 1,
+        "bits": 2,
+        "elem_bytes": 4,
+        "mode": "swizzled_layout",
+        "shape": [
+          4,
+          4
+        ],
+        "shift": 4,
+        "stride": [
+          4,
+          1
+        ]
+      }
+    }
+  ],
+  "schema_version": "mica.layout_fixtures.v1",
+  "valid_cases": [
+    {
+      "id": "gemm_v3_tile_a_bf16",
+      "spec": {
+        "base": 3,
+        "bits": 4,
+        "elem_bytes": 2,
+        "expected_bytes_required": 2048,
+        "mode": "swizzled_layout",
+        "sample_coords": [
+          {
+            "coords": [
+              0,
+              0
+            ],
+            "expected_byte_offset": 0
+          },
+          {
+            "coords": [
+              8,
+              32
+            ],
+            "expected_byte_offset": 1024
+          },
+          {
+            "coords": [
+              15,
+              63
+            ],
+            "expected_byte_offset": 1926
+          }
+        ],
+        "shape": [
+          16,
+          64
+        ],
+        "shift": 7,
+        "stride": [
+          64,
+          1
+        ]
+      }
+    },
+    {
+      "id": "span_12_regression",
+      "spec": {
+        "base": 3,
+        "bits": 1,
+        "elem_bytes": 2,
+        "expected_bytes_required": 12,
+        "mode": "swizzled_layout",
+        "sample_coords": [
+          {
+            "coords": [
+              0
+            ],
+            "expected_byte_offset": 0
+          },
+          {
+            "coords": [
+              1
+            ],
+            "expected_byte_offset": 10
+          }
+        ],
+        "shape": [
+          2
+        ],
+        "shift": 1,
+        "stride": [
+          1
+        ]
+      }
+    },
+    {
+      "id": "overlapping_swizzle_2_1_2",
+      "spec": {
+        "base": 1,
+        "bits": 2,
+        "elem_bytes": 2,
+        "expected_bytes_required": 256,
+        "mode": "swizzled_layout",
+        "sample_coords": [
+          {
+            "coords": [
+              0,
+              0
+            ],
+            "expected_byte_offset": 0
+          },
+          {
+            "coords": [
+              4,
+              8
+            ],
+            "expected_byte_offset": 144
+          },
+          {
+            "coords": [
+              7,
+              15
+            ],
+            "expected_byte_offset": 248
+          }
+        ],
+        "shape": [
+          8,
+          16
+        ],
+        "shift": 2,
+        "stride": [
+          16,
+          1
+        ]
+      }
+    },
+    {
+      "id": "overlapping_swizzle_4_2_1",
+      "spec": {
+        "base": 2,
+        "bits": 4,
+        "elem_bytes": 4,
+        "expected_bytes_required": 512,
+        "mode": "swizzled_layout",
+        "sample_coords": [
+          {
+            "coords": [
+              0,
+              0
+            ],
+            "expected_byte_offset": 0
+          },
+          {
+            "coords": [
+              4,
+              8
+            ],
+            "expected_byte_offset": 288
+          },
+          {
+            "coords": [
+              7,
+              15
+            ],
+            "expected_byte_offset": 452
+          }
+        ],
+        "shape": [
+          8,
+          16
+        ],
+        "shift": 1,
+        "stride": [
+          16,
+          1
+        ]
+      }
+    },
+    {
+      "id": "non_radix_injective_3x2",
+      "spec": {
+        "base": 0,
+        "bits": 0,
+        "elem_bytes": 4,
+        "expected_bytes_required": 32,
+        "mode": "swizzled_layout",
+        "sample_coords": [
+          {
+            "coords": [
+              0,
+              0
+            ],
+            "expected_byte_offset": 0
+          },
+          {
+            "coords": [
+              1,
+              1
+            ],
+            "expected_byte_offset": 20
+          },
+          {
+            "coords": [
+              2,
+              1
+            ],
+            "expected_byte_offset": 28
+          }
+        ],
+        "shape": [
+          3,
+          2
+        ],
+        "shift": 0,
+        "stride": [
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "id": "padded_2d_bf16",
+      "spec": {
+        "base": 0,
+        "bits": 0,
+        "elem_bytes": 2,
+        "expected_bytes_required": 1264,
+        "mode": "swizzled_layout",
+        "sample_coords": [
+          {
+            "coords": [
+              0,
+              0
+            ],
+            "expected_byte_offset": 0
+          },
+          {
+            "coords": [
+              8,
+              16
+            ],
+            "expected_byte_offset": 672
+          },
+          {
+            "coords": [
+              15,
+              31
+            ],
+            "expected_byte_offset": 1262
+          }
+        ],
+        "shape": [
+          16,
+          32
+        ],
+        "shift": 0,
+        "stride": [
+          40,
+          1
+        ]
+      }
+    }
+  ]
+}

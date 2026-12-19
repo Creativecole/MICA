@@ -1,0 +1,10 @@
+name = "mica-formal"
+version = "0.1.0"
+defaultTargets = ["Mica", "mica-layout-check"]
+
+[[lean_lib]]
+name = "Mica"
+
+[[lean_exe]]
+name = "mica-layout-check"
+root = "Mica.LayoutCheckCli"
