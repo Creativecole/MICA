@@ -220,6 +220,194 @@ def test_unknown_workgroup_has_no_residency():
     assert report["descriptor"] and report["residency"] is None
 
 
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+@pytest.mark.parametrize("name", ["vadd", "decode_gemv", "gemm_v2", "gemm_v3",
+                                  "gemm_v2_fp16", "gemm_v2_fp8"])
+def test_emulate_llvm_linked_code_object(llvm, target, name):
+    from mica.emu import emulate_co
+    from tools.run_emu_diff import compare, make_case
+
+    case = make_case(name, target, 29)
+    kernel = compile(case.kernel)
+    image = kernel.emit_llvm()
+    assert sections(image)[".text"][2] == sections(kernel.emit_co())[".text"][2]
+    out = case.output()
+    emulate_co(image, symbol=kernel.name, grid=case.grid, args=(*case.inputs, out, *case.scalars))
+    assert compare(out, case.expected)["passed"]
+
+
+def assemble_probe(mc, tmp_path, target, asm):
+    """Use LLVM instruction bytes with the three-pointer VADD launch layout."""
+    obj = tmp_path / "probe.o"
+    subprocess.run([mc, "-triple=amdgcn-amd-amdhsa", f"-mcpu={target}", "-filetype=obj",
+                    "-o", obj], input=asm, text=True, check=True)
+    code = sections(obj.read_bytes())[".text"][2]
+    kernel = compile(build_vadd(target=target, wgsize=64))
+    image = bytearray(kernel.emit_co())
+    _, start, text = sections(image)[".text"]
+    padding = len(text) - len(code) - 4
+    assert padding >= 0 and padding % 4 == 0
+    image[start:start+len(text)] = code + bytes.fromhex("000080bf") * (padding//4) + text[-4:]
+    return kernel, image
+
+
+def test_wave_mask_branches_and_packed_global_access(llvm, tmp_path):
+    import numpy as np
+    from mica.emu import emulate_co
+
+    mc, _, _ = llvm
+    # Use an independent assembler and a native descriptor with three buffers.
+    asm = """
+    s_load_dwordx2 s[4:5], s[0:1], 0
+    s_load_dwordx2 s[6:7], s[0:1], 16
+    s_waitcnt lgkmcnt(0)
+    s_mov_b64 s[8:9], exec
+    v_cmpx_gt_u32_e64 vcc, 0, v0
+    s_cbranch_execz .Lempty
+    s_nop 1
+.Lempty:
+    s_cbranch_vccz .Lzero
+    s_nop 2
+.Lzero:
+    s_mov_b64 exec, s[8:9]
+    v_cmpx_gt_u32_e64 vcc, 4, v0
+    s_cbranch_execnz .Lactive
+    s_nop 3
+.Lactive:
+    s_cbranch_vccnz .Lread
+    s_nop 4
+.Lread:
+    v_lshlrev_b32 v1, 4, v0
+    global_load_dwordx4 v[4:7], v1, s[4:5] offset:16 nt
+    s_waitcnt vmcnt(0)
+    v_cvt_scalef32_pk_bf16_fp8 v2, v7, 1.0 op_sel:[1,0,0]
+    v_dot2_f32_bf16 v2, v2, v2, 0
+    v_cvt_pk_bf16_f32 v2, v2, v2
+    v_lshlrev_b32 v1, 1, v0
+    global_store_short v1, v2, s[6:7]
+    s_mov_b64 exec, s[8:9]
+    """
+    kernel, image = assemble_probe(mc, tmp_path, "gfx950", asm)
+    x = np.zeros((5, 16), dtype=np.uint8)
+    x[1:, 14] = [0x38, 0x40, 0x44, 0x48]
+    x[1:, 15] = 0x38
+    y = np.full(5, 0xffff, dtype=np.uint16)
+    report = emulate_co(bytes(image), symbol=kernel.name, grid=(1, 1, 1),
+                        args=(x, x, y, 4), trace=True)
+    np.testing.assert_array_equal(y, [0x4000, 0x40a0, 0x4120, 0x4188, 0xffff])
+    assert report["stores"] == 4 and report["loads"] == 16
+    events = report["trace"]["events"]
+    branches = [e for e in events if e["instruction"].startswith("s_cbranch_")]
+    assert len(branches) == 4 and all(e["next_pc"] == e["pc"] + 8 for e in branches)
+    assert events[-1]["exec"] == "0xffffffffffffffff"
+    assert events[-1]["vcc"] == "0x000000000000000f"
+
+
+def test_scalar_buffer_load_wait_and_bounds(llvm, tmp_path):
+    import numpy as np
+    from mica.emu import emulate_co
+
+    mc, _, _ = llvm
+    asm = """
+    s_load_dwordx2 s[4:5], s[0:1], 0
+    s_mov_b32 s6, 12
+    s_mov_b32 s7, 0x20000
+    s_waitcnt lgkmcnt(0)
+    s_buffer_load_dwordx4 s[8:11], s[4:7], 0
+    s_waitcnt lgkmcnt(0)
+    v_mov_b32 v1, s10
+    v_mov_b32 v2, s11
+    """
+    kernel, image = assemble_probe(mc, tmp_path, "gfx942", asm)
+    x = np.array([8, 10, 12], dtype=np.uint32)
+    launch = dict(symbol=kernel.name, grid=(1, 1, 1), args=(x, x, x, 3), trace=True)
+    events = emulate_co(bytes(image), **launch)["trace"]["events"]
+    assert events[4]["changes"]["s10"] == ["pending", 12]
+    assert events[5]["changes"]["s11"] == ["ready", 0]
+    assert events[6]["changes"]["v1"] == ["ready", 12]
+    assert events[7]["changes"]["v2"] == ["ready", 0]
+    _, kd, _ = sections(image)[".rodata"]
+    image[kd+8:kd+12] = bytes(4)
+    with pytest.raises(ValueError, match="unsupported launch ABI"):
+        emulate_co(bytes(image), **launch)
+    image[8] = 4
+    with pytest.raises(ValueError, match="incomplete V4 argument layout"):
+        emulate_co(bytes(image), **launch)
+
+
+def test_3d_grid_launch_and_trace_group_z(llvm, tmp_path):
+    import numpy as np
+    from mica.emu import TraceConfig, emulate_co
+
+    mc, _, _ = llvm
+    asm = """
+    s_load_dwordx2 s[6:7], s[0:1], 16
+    s_waitcnt lgkmcnt(0)
+    v_mov_b32 v1, s4
+    v_lshlrev_b32 v2, 2, v1
+    global_store_dword v2, v1, s[6:7]
+    s_waitcnt vmcnt(0)
+    """
+    kernel, image = assemble_probe(mc, tmp_path, "gfx950", asm)
+    x = np.zeros(4, dtype=np.uint32)
+    out = np.full(4, 99, dtype=np.uint32)
+    # XY-only descriptor must reject grid Z > 1.
+    with pytest.raises(ValueError, match="grid Z requires workgroup ID Z"):
+        emulate_co(bytes(image), symbol=kernel.name, grid=(1, 1, 2), args=(x, x, out, 4))
+    # Enable workgroup_ids = [x, y, z] (rsrc2 = 0x384).
+    _, kd, _ = sections(image)[".rodata"]
+    image[kd + 52 : kd + 56] = (0x384).to_bytes(4, "little")
+    report = emulate_co(
+        bytes(image),
+        symbol=kernel.name,
+        grid=(1, 1, 3),
+        args=(x, x, out, 4),
+        trace=TraceConfig(group=(0, 0), group_z=2, wave=0, lane=0),
+    )
+    assert out.tolist() == [0, 1, 2, 99]
+    events = report["trace"]["events"]
+    assert events and all(e["group_z"] == 2 for e in events)
+
+
+def test_smem_global_load_gpr_idx_neg_fma_and_short_d16(llvm, tmp_path):
+    import numpy as np
+    from mica.emu import emulate_co
+
+    mc, _, _ = llvm
+    asm = """
+    s_mov_b64 exec, 1
+    s_load_dwordx2 s[4:5], s[0:1], 0
+    s_load_dwordx2 s[10:11], s[0:1], 16
+    s_waitcnt lgkmcnt(0)
+    s_load_dword s8, s[4:5], 0
+    s_waitcnt lgkmcnt(0)
+    s_or_b32 s5, s5, 0x40000
+    s_mov_b32 s6, 16
+    s_mov_b32 s7, 0x20000
+    v_mov_b32 v4, 0xaaaa0000
+    buffer_load_short_d16 v4, v0, s[4:7], 0 offen
+    s_waitcnt vmcnt(0) expcnt(0)
+    v_mov_b32 v1, 2.0
+    v_fma_f32 v6, -v1, 4.0, 1.0
+    s_mov_b32 s9, 1
+    s_set_gpr_idx_on s9, 8
+    v_writelane_b32 v6, s8, 0
+    s_set_gpr_idx_off
+    v_readlane_b32 s12, v7, 0
+    v_mov_b32 v8, s12
+    global_store_dword v0, v4, s[10:11]
+    global_store_dword v0, v8, s[10:11] offset:4
+    global_store_dword v0, v6, s[10:11] offset:8
+    """
+    kernel, image = assemble_probe(mc, tmp_path, "gfx950", asm)
+    src = np.array([0x1234, 0x5678, 0, 0], dtype=np.uint16)
+    out = np.zeros(4, dtype=np.uint32)
+    emulate_co(bytes(image), symbol=kernel.name, grid=(1, 1, 1), args=(src, src, out, 4))
+    assert out[0] == 0xaaaa_1234
+    assert out[1] == 0x5678_1234
+    assert out[2] == int(np.float32(-7.0).view(np.uint32))
+
+
 def test_offload_bundle_roundtrip_and_coverage():
     import struct
     from mica import instruction_coverage, roundtrip_co
@@ -245,3 +433,30 @@ def test_offload_bundle_roundtrip_and_coverage():
     assert rt.target == "gfx950"
     cov = instruction_coverage(bundle, target="gfx942")
     assert cov and all(exact == total for exact, total in cov.values())
+
+
+def test_setpc_requires_instruction_boundary():
+    import numpy as np
+    from mica import reencode_text
+    from mica.emu import emulate_co
+
+    kernel = compile(build_vadd(target="gfx942"))
+    base = roundtrip_co(kernel.emit_co())
+
+    def run(delta):
+        text = reencode_text(f"""// gfx942
+.text
+s_getpc_b64 s[4:5]
+s_add_u32 s4, s4, {delta}
+s_setpc_b64 s[4:5]
+s_mov_b32 s6, 0x10000
+s_endpgm
+""")
+        padded = text + bytes.fromhex("00009fbf") * ((len(base.text)-len(text))//4)
+        image = base.rebuilt[:base.offset] + padded + base.rebuilt[base.offset+len(padded):]
+        args = (*(np.zeros(1,np.float32) for _ in range(3)), 1)
+        return emulate_co(image, symbol=kernel.name, grid=(1,1,1), args=args, trace=True)
+
+    assert [e["pc"] for e in run(16)["trace"]["events"]] == [0, 4, 8, 20]
+    with pytest.raises(ValueError, match="invalid setpc target"):
+        run(12)

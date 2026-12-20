@@ -13,7 +13,7 @@ use syn::{
     BinOp, Expr,
 };
 
-const MODULES: &[&str] = &["lib", "audit", "compiler", "isa", "verifier"];
+const MODULES: &[&str] = &["lib", "audit", "compiler", "emu", "isa", "verifier"];
 const MAX_MODULE_LINES: usize = 400;
 const MAX_BODY_LINES: usize = 40;
 

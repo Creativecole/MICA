@@ -1,0 +1,1837 @@
+mod global;
+mod matrix;
+mod vector;
+use super::{Report, KERNARG};
+use mica_isa::{asm::RegFile, ParsedInstruction, ParsedMod, ParsedOperand as Op};
+use std::collections::{BTreeMap, VecDeque};
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Word {
+    Undefined,
+    Pending(u32),
+    PendingUnpublished(u32),
+    Ready(u32),
+    Unpublished(u32),
+}
+impl Word {
+    fn read(self) -> Result<u32, String> {
+        match self {
+            Self::Ready(v) => Ok(v),
+            Self::Pending(_) | Self::PendingUnpublished(_) => Err("read before s_waitcnt".into()),
+            Self::Unpublished(byte) => Err(format!("unpublished LDS address {byte}")),
+            Self::Undefined => Err("undefined register".into()),
+        }
+    }
+    fn read_or_poison(self) -> Result<Result<u32, u32>, String> {
+        match self {
+            Self::Ready(v) => Ok(Ok(v)),
+            Self::Unpublished(byte) => Ok(Err(byte)),
+            Self::Pending(_) | Self::PendingUnpublished(_) => Err("read before s_waitcnt".into()),
+            Self::Undefined => Err("undefined register".into()),
+        }
+    }
+    fn write(&mut self, next: Self) -> Result<(), String> {
+        if matches!(self, Self::Pending(_) | Self::PendingUnpublished(_)) {
+            return Err("overwrite before s_waitcnt".into());
+        }
+        *self = next;
+        Ok(())
+    }
+    fn retire(&mut self) {
+        *self = match *self {
+            Self::Pending(v) => Self::Ready(v),
+            Self::PendingUnpublished(byte) => Self::Unpublished(byte),
+            other => other,
+        };
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LdsWord {
+    Value(u32),
+    Unpublished(u32),
+}
+
+fn reg(op: &Op, file: RegFile, width: u16) -> Result<usize, String> {
+    if let Op::Reg {
+        file: f,
+        start,
+        count,
+    } = op
+    {
+        let limit = if file == RegFile::S { 102 } else { 256 };
+        if *f == file && *count == width && *start <= limit - width {
+            return Ok(*start as usize);
+        }
+    }
+    Err(format!("invalid register {op:?}"))
+}
+
+fn flush(v: f32) -> f32 {
+    if v.is_subnormal() {
+        0.0f32.copysign(v)
+    } else {
+        v
+    }
+}
+
+const CANONICAL_NAN: u32 = 0xffc0_0000;
+
+fn is_snan(v: f32) -> bool {
+    v.is_nan() && (v.to_bits() & 0x0040_0000) == 0
+}
+
+fn quiet_nan(v: f32) -> u32 {
+    v.to_bits() | 0x0040_0000
+}
+
+pub(super) fn f32_binop(x: f32, y: f32, out: f32) -> u32 {
+    if !out.is_nan() {
+        flush(out).to_bits()
+    } else if x.is_nan() {
+        quiet_nan(x)
+    } else if y.is_nan() {
+        quiet_nan(y)
+    } else {
+        CANONICAL_NAN
+    }
+}
+
+pub(super) fn f32_fma(x: f32, y: f32, z: f32) -> u32 {
+    let out = x.mul_add(y, z);
+    if !out.is_nan() {
+        flush(out).to_bits()
+    } else if x.is_nan() {
+        quiet_nan(x)
+    } else if y.is_nan() {
+        quiet_nan(y)
+    } else if z.is_nan() {
+        quiet_nan(z)
+    } else {
+        CANONICAL_NAN
+    }
+}
+
+pub(super) fn f32_minmax(x: f32, y: f32, is_max: bool) -> u32 {
+    if is_snan(x) {
+        quiet_nan(x)
+    } else if is_snan(y) {
+        quiet_nan(y)
+    } else if x.is_nan() && y.is_nan() {
+        quiet_nan(x)
+    } else if x.is_nan() {
+        flush(y).to_bits()
+    } else if y.is_nan() {
+        flush(x).to_bits()
+    } else {
+        flush(if is_max { x.max(y) } else { x.min(y) }).to_bits()
+    }
+}
+
+enum VmOp {
+    Load(std::ops::Range<usize>, u64, RegFile),
+    Store,
+    ToLds(Vec<(usize, LdsWord)>),
+}
+
+pub(super) struct Wave {
+    target: mica_isa::Target,
+    a: Vec<[Word; 64]>,
+    m0: Word,
+    s: [Word; 102],
+    v: Vec<[Word; 64]>,
+    lanes: usize,
+    exec: u64,
+    vcc: [Word; 2],
+    scc: Option<bool>,
+    gpr_idx: Option<(u8, u8)>,
+    vm: VecDeque<VmOp>,
+    ds_reads: VecDeque<(std::ops::Range<usize>, u64, RegFile)>,
+    ds_writes: Vec<(usize, LdsWord)>,
+    local: BTreeMap<usize, LdsWord>,
+    pub(super) hazards: mica_passes::hazards::DynamicHazards,
+    pub(super) index: usize,
+    pub(super) budget: usize,
+}
+
+impl Wave {
+    pub(super) fn new(
+        target: mica_isa::Target,
+        group: u32,
+        y: Option<u32>,
+        z: Option<u32>,
+        base: usize,
+        lanes: usize,
+        agprs: usize,
+    ) -> Self {
+        let mut s = [Word::Undefined; 102];
+        s[0] = Word::Ready(KERNARG as u32);
+        s[1] = Word::Ready((KERNARG >> 32) as u32);
+        s[2] = Word::Ready(group);
+        if let Some(y) = y {
+            s[3] = Word::Ready(y);
+        }
+        if let Some(z) = z {
+            s[4] = Word::Ready(z);
+        }
+        let mut v = vec![[Word::Undefined; 64]; 256];
+        for (lane, value) in v[0].iter_mut().take(lanes).enumerate() {
+            *value = Word::Ready((base + lane) as u32);
+        }
+        Self {
+            target,
+            s,
+            v,
+            a: vec![[Word::Undefined; 64]; agprs],
+            m0: Word::Undefined,
+            lanes,
+            exec: u64::MAX >> (64 - lanes),
+            vcc: [Word::Undefined; 2],
+            scc: None,
+            gpr_idx: None,
+            vm: VecDeque::new(),
+            ds_reads: VecDeque::new(),
+            ds_writes: Vec::new(),
+            local: BTreeMap::new(),
+            hazards: Default::default(),
+            index: 0,
+            budget: 1_000_000,
+        }
+    }
+
+    pub(super) fn snapshot(&self, lane: usize) -> Vec<Word> {
+        self.s
+            .iter()
+            .copied()
+            .chain(self.v.iter().chain(&self.a).map(|r| r[lane]))
+            .chain([self.m0])
+            .collect()
+    }
+
+    pub(super) fn finish_event(&self, before: Vec<Word>, event: &mut super::trace::Event) {
+        event.scc = self.scc;
+        event.exec = format!("0x{:016x}", self.exec);
+        event.vcc = match self.vcc {
+            [Word::Ready(lo), Word::Ready(hi)] => {
+                Some(format!("0x{:016x}", u64::from(lo) | (u64::from(hi) << 32)))
+            }
+            _ => None,
+        };
+        event.vm_pending = self.vm.len();
+        for (i, (old, new)) in before
+            .into_iter()
+            .zip(self.snapshot(event.lane))
+            .enumerate()
+        {
+            if old == new {
+                continue;
+            }
+            let name = if i < self.s.len() {
+                format!("s{i}")
+            } else if i < self.s.len() + self.v.len() {
+                format!("v{}", i - self.s.len())
+            } else if i < self.s.len() + self.v.len() + self.a.len() {
+                format!("a{}", i - self.s.len() - self.v.len())
+            } else {
+                "m0".to_owned()
+            };
+            let pair = match new {
+                Word::Ready(v) => ("ready", v),
+                Word::Pending(v) | Word::PendingUnpublished(v) => ("pending", v),
+                Word::Unpublished(v) => ("unpublished", v),
+                Word::Undefined => continue,
+            };
+            event.changes.insert(name, pair);
+        }
+    }
+
+    fn scalar(&self, op: &Op) -> Result<u32, String> {
+        match op {
+            Op::Int(x) => Ok(*x as u32),
+            Op::Float(x) => x
+                .parse::<f32>()
+                .map(f32::to_bits)
+                .map_err(|e| e.to_string()),
+            Op::Named(n) if n == "vcc_lo" => self.vcc[0].read(),
+            Op::Named(n) if n == "vcc_hi" => self.vcc[1].read(),
+            Op::Named(n) if n == "exec_lo" => Ok(self.exec as u32),
+            Op::Named(n) if n == "exec_hi" => Ok((self.exec >> 32) as u32),
+            Op::Named(n) if n == "m0" => self.m0.read(),
+            Op::Named(n) if n == "scc" => Ok(u32::from(self.scc.ok_or("undefined SCC")?)),
+            _ => self.s[reg(op, RegFile::S, 1)?].read(),
+        }
+    }
+
+    fn value(&self, op: &Op, lane: usize) -> Result<u32, String> {
+        match op {
+            Op::Reg {
+                file: RegFile::V, ..
+            } => self.v[reg(op, RegFile::V, 1)?][lane].read(),
+            Op::Float(x) => x
+                .parse::<f32>()
+                .map(f32::to_bits)
+                .map_err(|e| e.to_string()),
+            _ => self.scalar(op),
+        }
+    }
+
+    fn value_or_poison(&self, op: &Op, lane: usize) -> Result<Result<u32, u32>, String> {
+        match op {
+            Op::Reg {
+                file: RegFile::V, ..
+            } => self.v[reg(op, RegFile::V, 1)?][lane].read_or_poison(),
+            _ => self.value(op, lane).map(Ok),
+        }
+    }
+
+    fn f32_src(&self, i: &ParsedInstruction, idx: usize, lane: usize) -> Result<f32, String> {
+        let mut v = flush(f32::from_bits(self.value(&i.operands[idx], lane)?));
+        if i.op_abs & (1 << idx) != 0 {
+            v = v.abs();
+        }
+        if i.op_neg & (1 << idx) != 0 {
+            v = -v;
+        }
+        Ok(v)
+    }
+
+    fn pair(&self, r: usize) -> Result<u64, String> {
+        Ok(u64::from(self.s[r].read()?) | (u64::from(self.s[r + 1].read()?) << 32))
+    }
+
+    fn vector_range(&self, operand: &Op, width: u16) -> Result<(RegFile, usize), String> {
+        if matches!(
+            operand,
+            Op::Reg {
+                file: RegFile::A,
+                ..
+            }
+        ) {
+            Ok((RegFile::A, self.acc_index(operand, width)?))
+        } else {
+            Ok((RegFile::V, reg(operand, RegFile::V, width)?))
+        }
+    }
+
+    fn vectors(&mut self, file: RegFile) -> &mut [[Word; 64]] {
+        if file == RegFile::A {
+            &mut self.a
+        } else {
+            &mut self.v
+        }
+    }
+
+    // Waits retire the lanes active at issue, even after EXEC changes.
+    fn retire(&mut self, range: std::ops::Range<usize>, mask: u64, file: RegFile) {
+        for values in &mut self.vectors(file)[range] {
+            for (lane, word) in values.iter_mut().enumerate() {
+                if mask & (1 << lane) != 0 {
+                    word.retire()
+                }
+            }
+        }
+    }
+
+    fn buffer(
+        &mut self,
+        op: &str,
+        i: &ParsedInstruction,
+        lds_words: usize,
+        buffers: &mut [Vec<u8>],
+        report: &mut Report,
+    ) -> Result<(), String> {
+        let (load, width, elem_bytes): (bool, u16, usize) = match op {
+            "buffer_load_dword" => (true, 1, 4),
+            "buffer_load_dwordx2" => (true, 2, 4),
+            "buffer_load_dwordx4" => (true, 4, 4),
+            "buffer_load_short_d16" => (true, 1, 2),
+            "buffer_store_dword" => (false, 1, 4),
+            "buffer_store_dwordx2" => (false, 2, 4),
+            "buffer_store_dwordx4" => (false, 4, 4),
+            _ => return Err("unsupported MUBUF instruction".into()),
+        };
+        let dma = i.has_lds_mod();
+        if dma && op != "buffer_load_dword" {
+            return Err("unsupported VM-to-LDS instruction".into());
+        }
+        let (data, voff, rsrc, soff) = match (dma, i.operands.as_slice()) {
+            (false, [d, v, r, s]) => (Some(self.vector_range(d, width)?), v, r, s),
+            (true, [v, r, s]) if load => (None, v, r, s),
+            _ => return Err("invalid MUBUF operands".into()),
+        };
+        if !i.mods.contains(&ParsedMod::Flag("offen".into()))
+            || !i.mods.iter().all(|m| match m {
+                ParsedMod::Flag(f) => matches!(f.as_str(), "offen" | "nt" | "lds"),
+                ParsedMod::KeyValue { key, .. } => key == "offset",
+                _ => false,
+            })
+        {
+            return Err("unsupported MUBUF modifiers".into());
+        }
+        let r = reg(rsrc, RegFile::S, 4)?;
+        let base_lo = self.s[r].read()?;
+        let base_hi = self.s[r + 1].read()?;
+        let size = self.s[r + 2].read()?;
+        if self.s[r + 3].read()? != 0x20000 || base_hi >> 30 != 0 {
+            return Err("unsupported MUBUF descriptor".into());
+        }
+        // Hardware ignores V# stride bits [29:16] when idxen=0.
+        let index = u64::from(base_hi & 0xffff)
+            .checked_sub(2)
+            .ok_or("invalid buffer pointer")?;
+        let mem = buffers.get_mut(index as usize).ok_or("unmapped buffer")?;
+
+        let voff = reg(voff, RegFile::V, 1)?;
+        let scalar = self.scalar(soff)?;
+        let imm = u32::try_from(i.offset_mod().unwrap_or(0)).map_err(|_| "invalid offset")?;
+        let mut writes = Vec::new();
+        let mut start = 0;
+        if dma {
+            if imm != 0 {
+                return Err("unsupported immediate on VM-to-LDS".into());
+            }
+            let byte = self.m0.read()? as usize;
+            start = byte / 4;
+            if byte % 4 != 0 || start + self.lanes > lds_words {
+                return Err(format!("invalid M0 LDS destination {byte}"));
+            }
+            writes.reserve(self.lanes);
+        }
+        for lane in self.active() {
+            let off = self.v[voff][lane]
+                .read()?
+                .checked_add(imm)
+                .and_then(|n| n.checked_add(scalar))
+                .ok_or("offset overflow")?;
+            if let Some(event) = report.event() {
+                if event.lane == lane {
+                    event.global = Some(super::trace::Global {
+                        buffer: index,
+                        byte_offset: u64::from(base_lo) + u64::from(off),
+                        suppressed: off >= size,
+                    });
+                }
+            }
+            if elem_bytes == 2 {
+                let (file, d) = data.expect("short_d16 has dst VGPR");
+                let hi16 = match self.vectors(file)[d][lane] {
+                    Word::Ready(old) => old & 0xffff_0000,
+                    _ => 0,
+                };
+                if off >= size {
+                    report.suppressed += 1;
+                    self.vectors(file)[d][lane].write(Word::Pending(hi16))?;
+                    continue;
+                }
+                let addr = (base_lo as usize) + off as usize;
+                if size - off < 2 || addr % 2 != 0 {
+                    return Err(format!("lane {lane}: partial or unaligned short"));
+                }
+                let src = mem.get(addr..addr + 2).ok_or_else(|| {
+                    format!("lane {lane}: buffer {index} out of bounds at {addr}")
+                })?;
+                let val = u16::from_le_bytes(src.try_into().unwrap());
+                self.vectors(file)[d][lane].write(Word::Pending(hi16 | u32::from(val)))?;
+                report.loads += 1;
+                continue;
+            }
+            for j in 0..usize::from(width) {
+                let cur = off.checked_add(4 * j as u32).ok_or("offset overflow")?;
+                if cur >= size {
+                    report.suppressed += 1;
+                    if dma {
+                        writes.push((start + lane, LdsWord::Value(0)))
+                    } else if let Some((file, d)) = data.filter(|_| load) {
+                        self.vectors(file)[d + j][lane].write(Word::Pending(0))?;
+                    }
+                    continue;
+                }
+                let addr = (base_lo as usize) + cur as usize;
+                if size - cur < 4 || addr % 4 != 0 {
+                    return Err(format!("lane {lane}: partial or unaligned dword"));
+                }
+                let dst = mem.get_mut(addr..addr + 4).ok_or_else(|| {
+                    format!("lane {lane}: buffer {index} out of bounds at {addr}")
+                })?;
+                if load {
+                    let bits = u32::from_le_bytes(dst.try_into().unwrap());
+                    if let Some((file, d)) = data {
+                        self.vectors(file)[d + j][lane].write(Word::Pending(bits))?
+                    } else {
+                        writes.push((start + lane, LdsWord::Value(bits)))
+                    }
+                    report.loads += 1;
+                } else if let Some((file, d)) = data {
+                    dst.copy_from_slice(&self.vectors(file)[d + j][lane].read()?.to_le_bytes());
+                    report.stores += 1;
+                }
+            }
+        }
+        if dma {
+            let offsets: [u32; 64] = std::array::from_fn(|l| ((start + l) * 4) as u32);
+            report.record_lds(
+                "buffer_load_dword_lds",
+                &offsets[..self.lanes],
+                1,
+                self.exec,
+            );
+        }
+        self.vm.push_back(match data {
+            None => VmOp::ToLds(writes),
+            Some((file, d)) if load => VmOp::Load(d..d + usize::from(width), self.exec, file),
+            Some(_) => VmOp::Store,
+        });
+        Ok(())
+    }
+
+    pub(super) fn publish(&mut self, lds: &mut [Option<u32>]) {
+        for (index, value) in std::mem::take(&mut self.local) {
+            lds[index] = match value {
+                LdsWord::Value(v) => Some(v),
+                LdsWord::Unpublished(_) => None,
+            };
+        }
+    }
+
+    fn ds(
+        &mut self,
+        op: &str,
+        i: &ParsedInstruction,
+        lds: &[Option<u32>],
+        report: &mut Report,
+    ) -> Result<(), String> {
+        use RegFile::V;
+        if !i
+            .mods
+            .iter()
+            .all(|m| matches!(m, ParsedMod::KeyValue { key, .. } if key == "offset"))
+        {
+            return Err("unsupported DS modifiers".into());
+        }
+        let offset = u32::try_from(i.offset_mod().unwrap_or(0)).map_err(|_| "invalid DS offset")?;
+        let (dst, addr, src) = match (op, i.operands.as_slice()) {
+            ("ds_write_b32" | "ds_write_b64" | "ds_write_b128", [a, s]) => (None, a, Some(s)),
+            ("ds_read_b32" | "ds_read_b64" | "ds_read_b128", [d, a]) => (Some(d), a, None),
+            ("ds_bpermute_b32", [d, a, s]) => (Some(d), a, Some(s)),
+            _ => return Err("unsupported DS instruction".into()),
+        };
+        let addr = reg(addr, V, 1)?;
+
+        // Snapshot all lane inputs before overwriting an aliased source VGPR.
+        let width = match op {
+            "ds_read_b64" | "ds_write_b64" => 2,
+            "ds_read_b128" | "ds_write_b128" => 4,
+            _ => 1,
+        };
+        let src = src
+            .map(|s| self.vector_range(s, width as u16))
+            .transpose()?;
+        let mut offsets = [0; 64];
+        let mut result = [[LdsWord::Value(0); 4]; 64];
+        for lane in self.active() {
+            let value = &mut result[lane];
+            let byte = self.v[addr][lane].read()?.wrapping_add(offset);
+            if let (Some(_), Some((file, s))) = (dst, src) {
+                let peer = ((byte >> 2) & 63) as usize;
+                if peer < self.lanes && self.exec & (1 << peer) != 0 {
+                    value[0] = LdsWord::Value(self.vectors(file)[s][peer].read()?);
+                }
+                continue;
+            }
+            offsets[lane] = byte;
+            let index = (byte / 4) as usize;
+            if byte % 4 != 0 || index + width > lds.len() {
+                return Err(format!("lane {lane}: invalid LDS address {byte}"));
+            }
+            if let Some((file, s)) = src {
+                for j in 0..width {
+                    let val = match self.vectors(file)[s + j][lane].read_or_poison()? {
+                        Ok(v) => LdsWord::Value(v),
+                        Err(orig) => LdsWord::Unpublished(orig),
+                    };
+                    self.ds_writes.push((index + j, val));
+                }
+            } else {
+                for (j, word) in value.iter_mut().take(width).enumerate() {
+                    *word = match self.local.get(&(index + j)).copied() {
+                        Some(w) => w,
+                        None => match lds[index + j] {
+                            Some(v) => LdsWord::Value(v),
+                            None => LdsWord::Unpublished(byte + (j as u32) * 4),
+                        },
+                    };
+                }
+            }
+        }
+        if op != "ds_bpermute_b32" {
+            report.record_lds(op, &offsets[..self.lanes], width, self.exec);
+        }
+        if let Some(d) = dst {
+            let (file, d) = self.vector_range(d, width as u16)?;
+            for lane in self.active() {
+                let words = &result[lane];
+                for (j, &word) in words.iter().take(width).enumerate() {
+                    let pending = match word {
+                        LdsWord::Value(bits) => Word::Pending(bits),
+                        LdsWord::Unpublished(b) => Word::PendingUnpublished(b),
+                    };
+                    self.vectors(file)[d + j][lane].write(pending)?;
+                }
+            }
+            self.ds_reads.push_back((d..d + width, self.exec, file));
+        }
+        Ok(())
+    }
+
+    pub(super) fn taken(&self, op: &str) -> Result<bool, String> {
+        match op {
+            "s_branch" => Ok(true),
+            "s_cbranch_execz" | "s_cbranch_execnz" => {
+                Ok((self.exec == 0) == (op == "s_cbranch_execz"))
+            }
+            "s_cbranch_vccz" | "s_cbranch_vccnz" => {
+                Ok((self.read_vcc()? == 0) == (op == "s_cbranch_vccz"))
+            }
+            "s_cbranch_scc0" | "s_cbranch_scc1" => {
+                Ok(self.scc.ok_or("undefined SCC")? == (op == "s_cbranch_scc1"))
+            }
+            _ => Err("unsupported branch".into()),
+        }
+    }
+
+    pub(super) fn step(
+        &mut self,
+        i: &ParsedInstruction,
+        args: &[u8],
+        lds: &[Option<u32>],
+        buffers: &mut [Vec<u8>],
+        report: &mut Report,
+    ) -> Result<(), String> {
+        use RegFile::{S, V};
+        let op = i
+            .mnemonic
+            .strip_suffix("_e64")
+            .or_else(|| i.mnemonic.strip_suffix("_e32"))
+            .unwrap_or(i.mnemonic.as_str());
+        if self.gpr_idx.is_none() && i.op_abs == 0 && i.op_neg == 0 {
+            if let Some(base) = op.strip_suffix("_sdwa") {
+                return self.sdwa(base, i);
+            }
+            if op.starts_with("v_mfma_scale_") && i.op_sext == 0 {
+                return self.scaled(i);
+            }
+        }
+        if i.op_sext != 0 {
+            return Err("unsupported sext modifier".into());
+        }
+        if self.gpr_idx.is_some() && !matches!(op, "s_set_gpr_idx_off" | "v_writelane_b32") {
+            return Err("unsupported GPR indexing on instruction".into());
+        }
+        if op.starts_with("global_") {
+            if i.op_abs != 0 || i.op_neg != 0 {
+                return Err("unsupported source modifier".into());
+            }
+            return self.global(i, buffers, report);
+        }
+        if matches!(
+            op,
+            "v_add_f32_dpp" | "v_max_f32_dpp" | "v_mul_f32_dpp" | "v_mov_b32_dpp" | "v_or_b32_dpp"
+        ) {
+            return self.dpp(op, i);
+        }
+        if matches!(
+            op,
+            "v_mad_u32_u24"
+                | "v_cndmask_b32"
+                | "v_cvt_scalef32_pk_bf16_fp8"
+                | "v_dot2_f32_bf16"
+                | "v_cvt_pk_bf16_f32"
+                | "v_cvt_pk_fp8_f32"
+                | "v_cvt_pkrtz_f16_f32"
+                | "v_add3_u32"
+                | "v_lshl_add_u32"
+                | "v_bfe_u32"
+                | "v_perm_b32"
+        ) {
+            return self.packed(op, i);
+        }
+        if matches!(
+            op,
+            "buffer_load_dword"
+                | "buffer_load_dwordx2"
+                | "buffer_load_dwordx4"
+                | "buffer_load_short_d16"
+                | "buffer_store_dword"
+                | "buffer_store_dwordx2"
+                | "buffer_store_dwordx4"
+        ) {
+            if i.op_abs != 0 || i.op_neg != 0 {
+                return Err("unsupported source modifier".into());
+            }
+            return self.buffer(op, i, lds.len(), buffers, report);
+        }
+        if op.starts_with("ds_") {
+            if i.op_abs != 0 || i.op_neg != 0 {
+                return Err("unsupported source modifier".into());
+            }
+            return self.ds(op, i, lds, report);
+        }
+        if op != "s_waitcnt" && !i.mods.is_empty() {
+            return Err("unsupported modifier".into());
+        }
+        if op.starts_with("v_cmp_") || op.starts_with("v_cmpx_") {
+            return self.compare(op, i);
+        }
+        let allow_fp_mods = matches!(
+            op,
+            "v_exp_f32"
+                | "v_rcp_f32"
+                | "v_rsq_f32"
+                | "v_log_f32"
+                | "v_cvt_u32_f32"
+                | "v_cvt_i32_f32"
+                | "v_cvt_f32_f16"
+                | "v_add_f32"
+                | "v_sub_f32"
+                | "v_mul_f32"
+                | "v_max_f32"
+                | "v_min_f32"
+                | "v_fma_f32"
+                | "v_fmac_f32"
+                | "v_max3_f32"
+        );
+        if !allow_fp_mods && (i.op_abs != 0 || i.op_neg != 0) {
+            return Err("unsupported source modifier".into());
+        }
+        match (op, i.operands.as_slice()) {
+            ("s_endpgm", []) | ("s_nop", [Op::Int(_)]) => {}
+            ("s_set_gpr_idx_on", [src, Op::Int(mode)]) => {
+                if *mode != 8 {
+                    return Err("unsupported GPR index mode".into());
+                }
+                self.gpr_idx = Some(((self.scalar(src)? & 0xff) as u8, 8));
+            }
+            ("s_set_gpr_idx_off", []) => {
+                self.gpr_idx = None;
+            }
+            ("s_waitcnt", _) => {
+                let (vm, lgkm, exp) = i.wait_counts();
+                if matches!(exp, Some(n) if n > 0) {
+                    return Err("unsupported export wait".into());
+                }
+                if let Some(n) = lgkm {
+                    if n == 0 {
+                        self.s.iter_mut().for_each(Word::retire);
+                        self.local.extend(self.ds_writes.drain(..));
+                    } else if !self.ds_writes.is_empty()
+                        || self
+                            .s
+                            .iter()
+                            .any(|w| matches!(w, Word::Pending(_) | Word::PendingUnpublished(_)))
+                    {
+                        return Err("partial LGKM wait requires DS reads only".into());
+                    }
+                    // Each DS read issues once, including two-dword destinations.
+                    while self.ds_reads.len() > usize::from(n) {
+                        if let Some((range, mask, file)) = self.ds_reads.pop_front() {
+                            self.retire(range, mask, file)
+                        }
+                    }
+                }
+                if let Some(n) = vm {
+                    while self.vm.len() > usize::from(n) {
+                        match self.vm.pop_front() {
+                            Some(VmOp::Load(range, mask, file)) => self.retire(range, mask, file),
+                            Some(VmOp::ToLds(words)) => self.local.extend(words),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            ("s_barrier", []) => {
+                if !self.ds_writes.is_empty()
+                    || self.vm.iter().any(|op| matches!(op, VmOp::ToLds(..)))
+                {
+                    return Err("pending LDS write at barrier".into());
+                }
+            }
+            ("s_buffer_load_dwordx4" | "s_buffer_load_dwordx16", [dst, rsrc, off]) => {
+                let n: u16 = if op == "s_buffer_load_dwordx16" {
+                    16
+                } else {
+                    4
+                };
+                let d = reg(dst, S, n)?;
+                let r = reg(rsrc, S, 4)?;
+                let base_lo = self.s[r].read()?;
+                let base_hi = self.s[r + 1].read()?;
+                let size = self.s[r + 2].read()? as usize;
+                if self.s[r + 3].read()? != 0x20000 || base_hi >> 30 != 0 {
+                    return Err("unsupported scalar buffer descriptor".into());
+                }
+                let index = u64::from(base_hi & 0xffff)
+                    .checked_sub(2)
+                    .ok_or("invalid scalar buffer pointer")?;
+                let mem = buffers
+                    .get(index as usize)
+                    .ok_or("unmapped scalar buffer")?;
+                let offset = self.scalar(off)? as usize;
+                if (base_lo as usize + offset) % 4 != 0 {
+                    return Err("unaligned scalar buffer load".into());
+                }
+                for j in 0..usize::from(n) {
+                    let pos = offset + 4 * j;
+                    let value = if pos >= size {
+                        0
+                    } else {
+                        if size - pos < 4 {
+                            return Err("partial scalar dword".into());
+                        }
+                        let start = base_lo as usize + pos;
+                        let data = mem
+                            .get(start..start + 4)
+                            .ok_or("scalar buffer out of bounds")?;
+                        report.loads += 1;
+                        u32::from_le_bytes(data.try_into().unwrap())
+                    };
+                    self.s[d + j].write(Word::Pending(value))?;
+                }
+            }
+            ("s_load_dword" | "s_load_dwordx2" | "s_load_dwordx4", [dst, base, off]) => {
+                let n: u16 = match op {
+                    "s_load_dword" => 1,
+                    "s_load_dwordx2" => 2,
+                    _ => 4,
+                };
+                let d = reg(dst, S, n)?;
+                let ptr = self.pair(reg(base, S, 2)?)?;
+                let eff = ptr
+                    .checked_add(self.scalar(off)? as u64)
+                    .ok_or("SMEM address overflow")?;
+                if (KERNARG..(2 << 32)).contains(&eff) {
+                    let pos = eff - KERNARG;
+                    if pos > args.len() as u64 || pos % 4 != 0 {
+                        return Err("invalid kernarg offset".into());
+                    }
+                    for j in 0..usize::from(n) {
+                        let at = pos as usize + j * 4;
+                        let bytes = args.get(at..at + 4).ok_or("kernarg out of bounds")?;
+                        self.s[d + j]
+                            .write(Word::Pending(u32::from_le_bytes(bytes.try_into().unwrap())))?;
+                    }
+                } else if eff >= (2 << 32) {
+                    let index = ((eff >> 32) - 2) as usize;
+                    let start = eff as u32 as usize;
+                    if start % 4 != 0 {
+                        return Err("unaligned SMEM global load".into());
+                    }
+                    let mem = buffers.get(index).ok_or("unmapped SMEM buffer")?;
+                    for j in 0..usize::from(n) {
+                        let at = start + j * 4;
+                        let bytes = mem
+                            .get(at..at + 4)
+                            .ok_or("SMEM global load out of bounds")?;
+                        self.s[d + j]
+                            .write(Word::Pending(u32::from_le_bytes(bytes.try_into().unwrap())))?;
+                        report.loads += 1;
+                    }
+                } else {
+                    return Err("invalid SMEM pointer".into());
+                }
+            }
+            ("s_mov_b64", [dst, a]) => self.mov64(dst, a)?,
+            ("s_ff1_i32_b64", [dst, src]) => {
+                let bits = self.read_sgpr64(src)?;
+                let res = if bits == 0 {
+                    u32::MAX
+                } else {
+                    bits.trailing_zeros()
+                };
+                self.s[reg(dst, S, 1)?].write(Word::Ready(res))?;
+            }
+            ("s_bfm_b64", [dst, a, b]) => {
+                let w = self.scalar(a)? & 63;
+                let off = self.scalar(b)? & 63;
+                let mask = ((1u64 << w) - 1).wrapping_shl(off);
+                self.write_sgpr64(dst, mask)?;
+            }
+            (
+                "s_and_b64" | "s_or_b64" | "s_xor_b64" | "s_andn2_b64" | "s_orn2_b64",
+                [dst, a, b],
+            ) => {
+                let (x, y) = (self.read_sgpr64(a)?, self.read_sgpr64(b)?);
+                let res = match op {
+                    "s_and_b64" => x & y,
+                    "s_or_b64" => x | y,
+                    "s_xor_b64" => x ^ y,
+                    "s_andn2_b64" => x & !y,
+                    _ => x | !y,
+                };
+                self.scc = Some(res != 0);
+                self.write_sgpr64(dst, res)?;
+            }
+            ("s_and_saveexec_b64" | "s_andn2_saveexec_b64", [dst, src]) => {
+                let old = self.exec;
+                let x = self.read_sgpr64(src)?;
+                self.exec = if op == "s_and_saveexec_b64" {
+                    x & old
+                } else {
+                    x & !old
+                };
+                self.scc = Some(self.exec != 0);
+                self.write_sgpr64(dst, old)?;
+            }
+            ("s_cselect_b32", [dst, a, b]) => {
+                let x = if self.scc.ok_or("undefined SCC")? {
+                    self.scalar(a)?
+                } else {
+                    self.scalar(b)?
+                };
+                self.s[reg(dst, S, 1)?].write(Word::Ready(x))?;
+            }
+            ("s_cselect_b64", [dst, a, b]) => {
+                let x = if self.scc.ok_or("undefined SCC")? {
+                    self.read_sgpr64(a)?
+                } else {
+                    self.read_sgpr64(b)?
+                };
+                self.write_sgpr64(dst, x)?;
+            }
+            (
+                "s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmp_lt_u32" | "s_cmp_le_u32" | "s_cmp_gt_u32"
+                | "s_cmp_ge_u32" | "s_cmp_eq_i32" | "s_cmp_lg_i32" | "s_cmp_lt_i32"
+                | "s_cmp_le_i32" | "s_cmp_gt_i32" | "s_cmp_ge_i32",
+                [a, b],
+            ) => {
+                let (a, b) = (self.scalar(a)?, self.scalar(b)?);
+                let res = match op {
+                    "s_cmp_eq_u32" | "s_cmp_eq_i32" => a == b,
+                    "s_cmp_lg_u32" | "s_cmp_lg_i32" => a != b,
+                    "s_cmp_lt_u32" => a < b,
+                    "s_cmp_le_u32" => a <= b,
+                    "s_cmp_gt_u32" => a > b,
+                    "s_cmp_ge_u32" => a >= b,
+                    "s_cmp_lt_i32" => (a as i32) < (b as i32),
+                    "s_cmp_le_i32" => (a as i32) <= (b as i32),
+                    "s_cmp_gt_i32" => (a as i32) > (b as i32),
+                    _ => (a as i32) >= (b as i32),
+                };
+                self.scc = Some(res);
+            }
+            ("s_addk_i32", [dst, Op::Int(imm)]) => {
+                let (sum, overflow) =
+                    (self.scalar(dst)? as i32).overflowing_add(*imm as i16 as i32);
+                self.s[reg(dst, S, 1)?].write(Word::Ready(sum as u32))?;
+                self.scc = Some(overflow);
+            }
+            ("s_mov_b32", [dst, a]) => {
+                let x = self.scalar(a)?;
+                if matches!(dst, Op::Named(name) if name == "m0") {
+                    self.m0 = Word::Ready(x)
+                } else if matches!(dst, Op::Named(n) if n == "exec_lo") {
+                    self.exec = (self.exec & 0xffffffff00000000) | u64::from(x)
+                } else if matches!(dst, Op::Named(n) if n == "exec_hi") {
+                    self.exec = (self.exec & 0xffffffff) | (u64::from(x) << 32)
+                } else if matches!(dst, Op::Named(n) if n == "vcc_lo") {
+                    self.vcc[0].write(Word::Ready(x))?;
+                } else if matches!(dst, Op::Named(n) if n == "vcc_hi") {
+                    self.vcc[1].write(Word::Ready(x))?;
+                } else {
+                    self.s[reg(dst, S, 1)?].write(Word::Ready(x))?;
+                }
+            }
+            (
+                "s_lshl_b32" | "s_lshr_b32" | "s_ashr_i32" | "s_mul_i32" | "s_mul_hi_u32"
+                | "s_add_u32" | "s_addc_u32" | "s_add_i32" | "s_sub_i32" | "s_and_b32" | "s_or_b32"
+                | "s_xor_b32" | "s_sub_u32" | "s_min_i32" | "s_max_i32" | "s_min_u32" | "s_max_u32"
+                | "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32",
+                [dst, a, b],
+            ) => {
+                let (a, b) = (self.scalar(a)?, self.scalar(b)?);
+                let x = match op {
+                    "s_and_b32" => {
+                        self.scc = Some(a & b != 0);
+                        a & b
+                    }
+                    "s_or_b32" => {
+                        self.scc = Some(a | b != 0);
+                        a | b
+                    }
+                    "s_xor_b32" => {
+                        self.scc = Some(a ^ b != 0);
+                        a ^ b
+                    }
+                    "s_mul_i32" => a.wrapping_mul(b),
+                    "s_mul_hi_u32" => ((u64::from(a) * u64::from(b)) >> 32) as u32,
+                    "s_lshl_b32" => {
+                        let x = a.wrapping_shl(b);
+                        self.scc = Some(x != 0);
+                        x
+                    }
+                    "s_lshr_b32" => {
+                        let x = a.wrapping_shr(b);
+                        self.scc = Some(x != 0);
+                        x
+                    }
+                    "s_ashr_i32" => {
+                        let x = (a as i32).wrapping_shr(b) as u32;
+                        self.scc = Some(x != 0);
+                        x
+                    }
+                    "s_sub_u32" => {
+                        let (x, borrow) = a.overflowing_sub(b);
+                        self.scc = Some(borrow);
+                        x
+                    }
+                    "s_add_i32" => {
+                        let (x, ovf) = (a as i32).overflowing_add(b as i32);
+                        self.scc = Some(ovf);
+                        x as u32
+                    }
+                    "s_sub_i32" => {
+                        let (x, ovf) = (a as i32).overflowing_sub(b as i32);
+                        self.scc = Some(ovf);
+                        x as u32
+                    }
+                    "s_min_i32" => {
+                        let (ai, bi) = (a as i32, b as i32);
+                        self.scc = Some(ai < bi);
+                        ai.min(bi) as u32
+                    }
+                    "s_max_i32" => {
+                        let (ai, bi) = (a as i32, b as i32);
+                        self.scc = Some(ai > bi);
+                        ai.max(bi) as u32
+                    }
+                    "s_min_u32" => {
+                        self.scc = Some(a < b);
+                        a.min(b)
+                    }
+                    "s_max_u32" => {
+                        self.scc = Some(a > b);
+                        a.max(b)
+                    }
+                    "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32"
+                    | "s_lshl4_add_u32" => {
+                        let shift = op.as_bytes()[6] - b'0';
+                        let sum = (u64::from(a) << shift) + u64::from(b);
+                        self.scc = Some(sum >> 32 != 0);
+                        sum as u32
+                    }
+                    _ => {
+                        let carry = op == "s_addc_u32" && self.scc.ok_or("undefined SCC")?;
+                        let sum = u64::from(a) + u64::from(b) + u64::from(carry);
+                        self.scc = Some(sum >> 32 != 0);
+                        sum as u32
+                    }
+                };
+                if matches!(dst,Op::Named(n) if n=="m0") {
+                    self.m0.write(Word::Ready(x))?;
+                } else {
+                    self.s[reg(dst, S, 1)?].write(Word::Ready(x))?;
+                }
+            }
+            ("v_readfirstlane_b32", [dst, src]) => {
+                let first = self.active().next().unwrap_or(0);
+                let x = self.value(src, first)?;
+                self.s[reg(dst, S, 1)?].write(Word::Ready(x))?;
+            }
+            ("v_readlane_b32", [dst, src, lane_op]) => {
+                let lane = (self.scalar(lane_op)? & 63) as usize;
+                let x = self.value(src, lane)?;
+                self.s[reg(dst, S, 1)?].write(Word::Ready(x))?;
+            }
+            ("v_writelane_b32", [dst, src, lane_op]) => {
+                let base_d = reg(dst, V, 1)?;
+                let eff_d = match self.gpr_idx {
+                    Some((idx, 8)) => base_d + usize::from(idx),
+                    None => base_d,
+                    _ => return Err("unsupported GPR index mode".into()),
+                };
+                if eff_d >= 256 {
+                    return Err("indexed VGPR out of range".into());
+                }
+                let x = self.scalar(src)?;
+                let lane = (self.scalar(lane_op)? & 63) as usize;
+                self.v[eff_d][lane].write(Word::Ready(x))?;
+            }
+            ("v_accvgpr_write" | "v_accvgpr_write_b32", [dst, src]) => {
+                let d = self.acc_index(dst, 1)?;
+                for lane in self.active() {
+                    self.a[d][lane] = Word::Ready(self.value(src, lane)?)
+                }
+            }
+            ("v_accvgpr_read" | "v_accvgpr_read_b32", [dst, src]) => {
+                let d = reg(dst, V, 1)?;
+                let a = self.acc_index(src, 1)?;
+                for lane in self.active() {
+                    self.v[d][lane].write(Word::Ready(self.a[a][lane].read()?))?
+                }
+            }
+            ("v_mfma_f32_16x16x32_bf16" | "v_mfma_f32_16x16x32_f16", [d, a, b, c])
+                if self.target == mica_isa::Target::Gfx950 =>
+            {
+                self.mfma::<16, 32, 4>(
+                    d,
+                    a,
+                    b,
+                    c,
+                    if op.ends_with("_bf16") {
+                        matrix::bf16
+                    } else {
+                        matrix::fp16
+                    },
+                )?
+            }
+            ("v_mfma_f32_32x32x16_bf16" | "v_mfma_f32_32x32x16_f16", [d, a, b, c])
+                if self.target == mica_isa::Target::Gfx950 =>
+            {
+                self.mfma::<32, 16, 4>(
+                    d,
+                    a,
+                    b,
+                    c,
+                    if op.ends_with("_bf16") {
+                        matrix::bf16
+                    } else {
+                        matrix::fp16
+                    },
+                )?
+            }
+            ("v_mfma_f32_32x32x8_bf16", [d, a, b, c]) => {
+                self.mfma::<32, 8, 2>(d, a, b, c, matrix::bf16)?
+            }
+            ("v_mfma_f32_32x32x8_f16", [d, a, b, c]) => {
+                self.mfma::<32, 8, 2>(d, a, b, c, matrix::fp16)?
+            }
+            ("v_mfma_f32_32x32x16_fp8_fp8", [d, a, b, c]) => {
+                let decode = match self.target {
+                    mica_isa::Target::Gfx942 => matrix::fnuz,
+                    mica_isa::Target::Gfx950 => matrix::ocp,
+                };
+                self.mfma::<32, 16, 2>(d, a, b, c, decode)?;
+            }
+            ("v_mfma_f32_16x16x16_bf16", [d, a, b, c]) => {
+                self.mfma::<16, 16, 2>(d, a, b, c, matrix::bf16)?
+            }
+            ("v_mfma_f32_16x16x16_f16", [d, a, b, c]) => {
+                self.mfma::<16, 16, 2>(d, a, b, c, matrix::fp16)?
+            }
+            ("v_mfma_f32_16x16x32_fp8_fp8", [d, a, b, c]) => {
+                let decode = match self.target {
+                    mica_isa::Target::Gfx942 => matrix::fnuz,
+                    mica_isa::Target::Gfx950 => matrix::ocp,
+                };
+                self.mfma::<16, 32, 2>(d, a, b, c, decode)?;
+            }
+            ("v_mov_b32", [dst, a]) => {
+                let d = reg(dst, V, 1)?;
+                for lane in self.active() {
+                    let x = self.value(a, lane)?;
+                    self.v[d][lane].write(Word::Ready(x))?;
+                }
+            }
+            (
+                "v_exp_f32" | "v_rcp_f32" | "v_rsq_f32" | "v_log_f32" | "v_cvt_u32_f32"
+                | "v_cvt_i32_f32",
+                [dst, _],
+            ) => {
+                let d = reg(dst, V, 1)?;
+                for lane in self.active() {
+                    let x = self.f32_src(i, 1, lane)?;
+                    let bits = match op {
+                        "v_exp_f32" => flush(x.exp2()).to_bits(),
+                        "v_rcp_f32" => flush(1.0f32 / x).to_bits(),
+                        "v_rsq_f32" => flush(1.0f32 / x.sqrt()).to_bits(),
+                        "v_log_f32" => flush(x.log2()).to_bits(),
+                        "v_cvt_u32_f32" => {
+                            if x.is_nan() || x <= 0.0 {
+                                0
+                            } else if x >= 4294967296.0 {
+                                u32::MAX
+                            } else {
+                                x as u32
+                            }
+                        }
+                        _ => {
+                            if x.is_nan() {
+                                0
+                            } else if x <= i32::MIN as f32 {
+                                i32::MIN as u32
+                            } else if x >= 2147483648.0 {
+                                i32::MAX as u32
+                            } else {
+                                x as i32 as u32
+                            }
+                        }
+                    };
+                    self.v[d][lane].write(Word::Ready(bits))?;
+                }
+            }
+            ("v_cvt_f32_f16", [dst, a]) => {
+                let d = reg(dst, V, 1)?;
+                for lane in self.active() {
+                    let mut x = matrix::fp16(self.value(a, lane)? & 0xffff);
+                    if i.op_abs & (1 << 1) != 0 {
+                        x = x.abs();
+                    }
+                    if i.op_neg & (1 << 1) != 0 {
+                        x = -x;
+                    }
+                    self.v[d][lane].write(Word::Ready(x.to_bits()))?;
+                }
+            }
+            ("v_add_co_u32", [dst, a, b]) => {
+                let d = reg(dst, V, 1)?;
+                let mut carry = 0u64;
+                for lane in self.active() {
+                    let sum = u64::from(self.value(a, lane)?) + u64::from(self.value(b, lane)?);
+                    if sum >> 32 != 0 {
+                        carry |= 1u64 << lane;
+                    }
+                    self.v[d][lane].write(Word::Ready(sum as u32))?;
+                }
+                self.write_vcc(carry)?;
+            }
+            ("v_add_co_u32", [dst, sdst, a, b]) => {
+                let d = reg(dst, V, 1)?;
+                let mut carry = 0u64;
+                for lane in self.active() {
+                    let sum = u64::from(self.value(a, lane)?) + u64::from(self.value(b, lane)?);
+                    if sum >> 32 != 0 {
+                        carry |= 1u64 << lane;
+                    }
+                    self.v[d][lane].write(Word::Ready(sum as u32))?;
+                }
+                self.write_sgpr64(sdst, carry)?;
+            }
+            ("v_addc_co_u32", [dst, a, b]) => {
+                let d = reg(dst, V, 1)?;
+                let carry_in = self.read_vcc()?;
+                let mut carry = 0u64;
+                for lane in self.active() {
+                    let c = (carry_in >> lane) & 1;
+                    let sum = u64::from(self.value(a, lane)?) + u64::from(self.value(b, lane)?) + c;
+                    if sum >> 32 != 0 {
+                        carry |= 1u64 << lane;
+                    }
+                    self.v[d][lane].write(Word::Ready(sum as u32))?;
+                }
+                self.write_vcc(carry)?;
+            }
+            ("v_addc_co_u32", [dst, sdst, a, b, cin]) => {
+                let d = reg(dst, V, 1)?;
+                let carry_in = self.read_sgpr64(cin)?;
+                let mut carry = 0u64;
+                for lane in self.active() {
+                    let c = (carry_in >> lane) & 1;
+                    let sum = u64::from(self.value(a, lane)?) + u64::from(self.value(b, lane)?) + c;
+                    if sum >> 32 != 0 {
+                        carry |= 1u64 << lane;
+                    }
+                    self.v[d][lane].write(Word::Ready(sum as u32))?;
+                }
+                self.write_sgpr64(sdst, carry)?;
+            }
+            ("v_cvt_f32_u32" | "v_cvt_f32_i32", [dst, a]) => {
+                let d = reg(dst, V, 1)?;
+                for lane in self.active() {
+                    let raw = self.value(a, lane)?;
+                    let x = if op == "v_cvt_f32_u32" {
+                        raw as f32
+                    } else {
+                        raw as i32 as f32
+                    };
+                    self.v[d][lane].write(Word::Ready(x.to_bits()))?;
+                }
+            }
+            ("v_fma_f32" | "v_max3_f32", [dst, _, _, _]) => {
+                let d = reg(dst, V, 1)?;
+                for lane in self.active() {
+                    let x = self.f32_src(i, 1, lane)?;
+                    let y = self.f32_src(i, 2, lane)?;
+                    let z = self.f32_src(i, 3, lane)?;
+                    let bits = if op == "v_fma_f32" {
+                        f32_fma(x, y, z)
+                    } else {
+                        let m = f32::from_bits(f32_minmax(x, y, true));
+                        f32_minmax(m, z, true)
+                    };
+                    self.v[d][lane].write(Word::Ready(bits))?;
+                }
+            }
+            ("v_fmac_f32", [dst, _, _]) => {
+                let d = reg(dst, V, 1)?;
+                for lane in self.active() {
+                    let x = self.f32_src(i, 1, lane)?;
+                    let y = self.f32_src(i, 2, lane)?;
+                    let z = flush(f32::from_bits(self.v[d][lane].read()?));
+                    self.v[d][lane].write(Word::Ready(f32_fma(x, y, z)))?;
+                }
+            }
+            ("v_add_f32", [dst, a, b]) => {
+                let d = reg(dst, V, 1)?;
+                for lane in self.active() {
+                    let ap = self.value_or_poison(a, lane)?;
+                    let bp = self.value_or_poison(b, lane)?;
+                    let next = match (ap, bp) {
+                        (Err(byte), _) | (_, Err(byte)) => Word::Unpublished(byte),
+                        (Ok(ab), Ok(bb)) => {
+                            let mut x = flush(f32::from_bits(ab));
+                            if i.op_abs & (1 << 1) != 0 {
+                                x = x.abs();
+                            }
+                            if i.op_neg & (1 << 1) != 0 {
+                                x = -x;
+                            }
+                            let mut y = flush(f32::from_bits(bb));
+                            if i.op_abs & (1 << 2) != 0 {
+                                y = y.abs();
+                            }
+                            if i.op_neg & (1 << 2) != 0 {
+                                y = -y;
+                            }
+                            Word::Ready(f32_binop(x, y, x + y))
+                        }
+                    };
+                    self.v[d][lane].write(next)?;
+                }
+            }
+            ("v_sub_f32" | "v_mul_f32" | "v_max_f32" | "v_min_f32", [dst, _, _]) => {
+                let d = reg(dst, V, 1)?;
+                for lane in self.active() {
+                    let x = self.f32_src(i, 1, lane)?;
+                    let y = self.f32_src(i, 2, lane)?;
+                    let bits = match op {
+                        "v_sub_f32" => f32_binop(x, y, x - y),
+                        "v_mul_f32" => f32_binop(x, y, x * y),
+                        "v_max_f32" => f32_minmax(x, y, true),
+                        _ => f32_minmax(x, y, false),
+                    };
+                    self.v[d][lane].write(Word::Ready(bits))?;
+                }
+            }
+            (
+                "v_add_u32" | "v_lshlrev_b32" | "v_xor_b32" | "v_or_b32" | "v_mul_u32_u24"
+                | "v_sub_u32" | "v_subrev_u32" | "v_and_b32" | "v_lshrrev_b32" | "v_mul_i32_i24"
+                | "v_mul_lo_u32" | "v_mul_hi_u32",
+                [dst, a, b],
+            ) => {
+                let d = reg(dst, V, 1)?;
+                for lane in self.active() {
+                    let (a, b) = (self.value(a, lane)?, self.value(b, lane)?);
+                    let x = match op {
+                        "v_add_u32" => a.wrapping_add(b),
+                        "v_sub_u32" => a.wrapping_sub(b),
+                        "v_subrev_u32" => b.wrapping_sub(a),
+                        "v_mul_u32_u24" => (a & 0xffffff).wrapping_mul(b & 0xffffff),
+                        "v_lshlrev_b32" => b.wrapping_shl(a),
+                        "v_xor_b32" => a ^ b,
+                        "v_or_b32" => a | b,
+                        "v_and_b32" => a & b,
+                        "v_lshrrev_b32" => b.wrapping_shr(a),
+                        "v_mul_lo_u32" => a.wrapping_mul(b),
+                        "v_mul_hi_u32" => ((u64::from(a) * u64::from(b)) >> 32) as u32,
+                        _ => {
+                            let signed = |v: u32| ((v << 8) as i32) >> 8;
+                            signed(a).wrapping_mul(signed(b)) as u32
+                        }
+                    };
+                    self.v[d][lane].write(Word::Ready(x))?;
+                }
+            }
+            _ => return Err("unsupported instruction or operands".into()),
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mica_isa::{parse_asm, AsmItem};
+
+    fn issue(w: &mut Wave, code: &str) -> Result<(), String> {
+        let mut report = Report::default();
+        for item in parse_asm(code).unwrap() {
+            if let AsmItem::Instruction(ins) = item {
+                w.step(&ins, &[], &[], &mut [], &mut report)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mx_sdwa_and_pending_destinations() {
+        let mut w = Wave::new(mica_isa::Target::Gfx950, 0, None, None, 0, 64, 16);
+        for row in w.v.iter_mut().take(4) {
+            row.fill(Word::Ready(0x22222222));
+        }
+        w.v[4].fill(Word::Ready(128));
+        w.v[5].fill(Word::Ready(127));
+        issue(
+            &mut w,
+            "v_mfma_scale_f32_32x32x64_f8f6f4 a[0:15], v[0:3], v[0:3], 0, v4, v5 cbsz:4 blgp:4",
+        )
+        .unwrap();
+        assert_eq!(w.a[15][63].read().unwrap(), 128f32.to_bits());
+        w.v[9][0] = Word::Pending(1);
+        assert!(
+            issue(&mut w, "v_mfma_f32_32x32x8_bf16 v[8:23], v[0:1], v[2:3], 0")
+                .unwrap_err()
+                .contains("overwrite")
+        );
+        w.s[2] = Word::Ready(2);
+        w.v[1][0] = Word::Ready(0xffff);
+        issue(&mut w,"v_mul_i32_i24_sdwa v5, sext(v1), s2 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:WORD_0 src1_sel:DWORD").unwrap();
+        assert_eq!(w.v[5][0].read().unwrap(), u32::MAX - 1);
+    }
+
+    #[test]
+    fn exec_restore_preserves_inactive_registers_and_pending_lanes() {
+        let mut w = Wave::new(mica_isa::Target::Gfx950, 0, None, None, 0, 64, 0);
+        issue(
+            &mut w,
+            "v_mov_b32 v1, 9
+s_mov_b64 s[6:7], exec
+v_cmpx_gt_u32 vcc, 4, v0
+v_mov_b32 v1, 3",
+        )
+        .unwrap();
+        assert_eq!(w.exec, 15);
+        assert_eq!(w.v[1][3].read().unwrap(), 3);
+        assert_eq!(w.v[1][4].read().unwrap(), 9);
+        w.v[2][0] = Word::Pending(7);
+        w.v[2][63] = Word::Pending(8);
+        w.vm.push_back(VmOp::Load(2..3, w.exec, RegFile::V));
+        w.vm.push_back(VmOp::Load(2..3, 1 << 63, RegFile::V));
+        issue(
+            &mut w,
+            "s_mov_b64 exec, s[6:7]
+s_waitcnt vmcnt(1)",
+        )
+        .unwrap();
+        assert_eq!(w.exec, u64::MAX);
+        assert_eq!(w.v[2][0].read().unwrap(), 7);
+        assert!(w.v[2][63].read().is_err());
+        issue(&mut w, "s_waitcnt vmcnt(0)").unwrap();
+        assert_eq!(w.v[2][63].read().unwrap(), 8);
+    }
+
+    #[test]
+    fn separate_accumulator_source_and_destination() {
+        let mut w = Wave::new(mica_isa::Target::Gfx942, 0, None, None, 0, 64, 8);
+        for r in 0..2 {
+            w.v[r].fill(Word::Ready(0x3f80_3f80));
+            w.v[2 + r].fill(Word::Ready(0xc000_c000));
+        }
+        for (r, acc) in w.a.iter_mut().take(4).enumerate() {
+            acc.fill(Word::Ready((r as f32).to_bits()));
+        }
+        issue(
+            &mut w,
+            "v_mfma_f32_16x16x16_bf16 a[4:7], v[0:1], v[2:3], a[0:3]",
+        )
+        .unwrap();
+        for r in 0..4 {
+            for lane in 0..64 {
+                assert_eq!(w.a[r][lane].read().unwrap(), (r as f32).to_bits());
+                assert_eq!(
+                    w.a[4 + r][lane].read().unwrap(),
+                    (r as f32 - 32.0).to_bits()
+                );
+            }
+        }
+        assert!(issue(&mut w, "v_accvgpr_read v0, a8")
+            .unwrap_err()
+            .contains("outside descriptor"));
+    }
+
+    #[test]
+    fn carry_borrow_and_high_product() {
+        let mut w = Wave::new(mica_isa::Target::Gfx942, 0, None, None, 0, 64, 0);
+        assert!(w.taken("s_cbranch_scc1").is_err());
+        assert!(w.taken("s_branch").unwrap());
+        issue(&mut w, "s_add_u32 s4, -1, 1\ns_mul_hi_u32 s5, -1, -1").unwrap();
+        assert_eq!(w.s[4].read().unwrap(), 0);
+        assert_eq!(w.s[5].read().unwrap(), 0xfffffffe);
+        assert!(w.taken("s_cbranch_scc1").unwrap());
+        issue(&mut w, "s_addc_u32 s6, -1, 0\ns_addc_u32 s7, 3, 4").unwrap();
+        assert_eq!(w.s[6].read().unwrap(), 0);
+        assert_eq!(w.s[7].read().unwrap(), 8);
+        assert!(w.taken("s_cbranch_scc0").unwrap());
+        issue(&mut w, "s_sub_u32 s4, 1, 1").unwrap();
+        assert!(w.taken("s_cbranch_scc0").unwrap());
+        issue(&mut w, "s_sub_u32 s4, s4, 1").unwrap();
+        assert!(w.taken("s_cbranch_scc1").unwrap());
+        assert_eq!(w.s[4].read().unwrap(), u32::MAX);
+    }
+
+    #[test]
+    fn vcc_halves_scalar_masks_and_gpr_indexing() {
+        let mut w = Wave::new(mica_isa::Target::Gfx942, 0, None, None, 0, 64, 0);
+        issue(
+            &mut w,
+            "s_mov_b32 vcc_lo, 0x10
+s_mov_b32 vcc_hi, 0
+s_ff1_i32_b64 s4, vcc
+s_bfm_b64 s[6:7], 4, 2
+s_cmp_eq_u32 s4, 4
+s_cselect_b32 s8, 42, 99
+v_mov_b32 v1, 7
+v_mov_b32 v2, 8
+s_mov_b32 s9, 1
+s_set_gpr_idx_on s9, 8
+v_writelane_b32 v1, s8, 5
+s_set_gpr_idx_off
+v_readlane_b32 s10, v2, 5",
+        )
+        .unwrap();
+        assert_eq!(w.read_vcc().unwrap(), 0x10);
+        assert_eq!(w.s[4].read().unwrap(), 4);
+        assert_eq!(w.pair(6).unwrap(), 0x3c);
+        assert_eq!(w.s[8].read().unwrap(), 42);
+        assert_eq!(w.s[10].read().unwrap(), 42);
+        assert_eq!(w.v[2][0].read().unwrap(), 8);
+        assert_eq!(w.v[1][5].read().unwrap(), 7);
+        issue(&mut w, "s_set_gpr_idx_on s9, 8").unwrap();
+        assert!(issue(&mut w, "v_mov_b32 v1, 0")
+            .unwrap_err()
+            .contains("unsupported GPR indexing"));
+    }
+
+    #[test]
+    fn dpp_quad_perm_ror_bound_ctrl_and_fp_mods() {
+        let mut w = Wave::new(mica_isa::Target::Gfx942, 0, None, None, 0, 64, 0);
+        for lane in 0..64 {
+            w.v[1][lane] = Word::Ready((lane as f32).to_bits());
+            w.v[2][lane] = Word::Ready(2.0f32.to_bits());
+            w.v[3][lane] = Word::Ready((-3.0f32).to_bits());
+            w.v[4][lane] = Word::Ready(1.0f32.to_bits());
+        }
+        issue(
+            &mut w,
+            "v_add_f32_dpp v5, v1, v1 dpp_ctrl:0xb1 row_mask:0xf bank_mask:0xf
+v_add_f32_dpp v6, v1, v1 dpp_ctrl:0x124 row_mask:0xf bank_mask:0xf
+v_mov_b32_dpp v7, v1 dpp_ctrl:0x111 row_mask:0xf bank_mask:0xf bound_ctrl:1
+v_fma_f32 v8, -v2, |v3|, v4",
+        )
+        .unwrap();
+        assert_eq!(f32::from_bits(w.v[5][0].read().unwrap()), 1.0);
+        assert_eq!(f32::from_bits(w.v[5][1].read().unwrap()), 1.0);
+        assert_eq!(f32::from_bits(w.v[6][0].read().unwrap()), 12.0);
+        assert_eq!(w.v[7][0].read().unwrap(), 0);
+        assert_eq!(f32::from_bits(w.v[7][1].read().unwrap()), 0.0);
+        assert_eq!(f32::from_bits(w.v[8][0].read().unwrap()), -5.0);
+    }
+
+    #[test]
+    fn buffer_short_d16_preserves_high_bits_and_suppresses_oob() {
+        let mut w = Wave::new(mica_isa::Target::Gfx950, 0, None, None, 0, 64, 0);
+        let mut report = Report::default();
+        let mut buffers = vec![vec![0x34u8, 0x12u8, 0x78u8, 0x56u8]];
+        let ptr = 2u64 << 32;
+        w.s[4] = Word::Ready(ptr as u32);
+        w.s[5] = Word::Ready(((ptr >> 32) as u32) | 0x40000);
+        w.s[6] = Word::Ready(4);
+        w.s[7] = Word::Ready(0x20000);
+        w.v[1].fill(Word::Ready(0xaaaa_bbbb));
+        w.v[2].fill(Word::Ready(4));
+        w.v[2][0] = Word::Ready(0);
+        w.v[2][1] = Word::Ready(2);
+        let code = "buffer_load_short_d16 v1, v2, s[4:7], 0 offen\ns_waitcnt vmcnt(0) expcnt(0)";
+        for item in parse_asm(code).unwrap() {
+            if let AsmItem::Instruction(ins) = item {
+                w.step(&ins, &[], &[], &mut buffers, &mut report).unwrap();
+            }
+        }
+        assert_eq!(w.v[1][0].read().unwrap(), 0xaaaa_1234);
+        assert_eq!(w.v[1][1].read().unwrap(), 0xaaaa_5678);
+        assert_eq!(w.v[1][2].read().unwrap(), 0xaaaa_0000);
+        assert_eq!(report.loads, 2);
+        assert_eq!(report.suppressed, 62);
+    }
+
+    #[test]
+    fn ds128_pending_and_publication() {
+        let mut w = Wave::new(mica_isa::Target::Gfx942, 0, None, None, 0, 64, 4);
+        let mut report = Report::default();
+        report.lds.banks = 32;
+        let mut lds = [None; 256];
+        for lane in 0..64 {
+            w.v[0][lane] = Word::Ready(16 * lane as u32);
+            for j in 0..4 {
+                w.v[4 + j][lane] = Word::Ready((4 * lane + j) as u32);
+            }
+        }
+        let ds = |code: &str| {
+            let AsmItem::Instruction(ins) = parse_asm(code).unwrap().remove(0) else {
+                unreachable!()
+            };
+            ins
+        };
+        w.step(
+            &ds("ds_write_b128 v0, v[4:7]"),
+            &[],
+            &lds,
+            &mut [],
+            &mut report,
+        )
+        .unwrap();
+        assert!(issue(&mut w, "s_barrier")
+            .unwrap_err()
+            .contains("pending LDS"));
+        issue(&mut w, "s_waitcnt lgkmcnt(0)\ns_barrier").unwrap();
+        w.publish(&mut lds);
+        assert!(lds.iter().enumerate().all(|(j, v)| *v == Some(j as u32)));
+        w.step(
+            &ds("ds_read_b128 a[0:3], v0"),
+            &[],
+            &lds,
+            &mut [],
+            &mut report,
+        )
+        .unwrap();
+        assert!(w.a[3][63].read().unwrap_err().contains("s_waitcnt"));
+        issue(&mut w, "s_waitcnt lgkmcnt(0)").unwrap();
+        assert_eq!(w.a[3][63].read().unwrap(), 255);
+    }
+
+    #[test]
+    fn unpublished_lds_poison_propagates_and_errors_on_store() {
+        let mut w = Wave::new(mica_isa::Target::Gfx950, 0, None, None, 0, 64, 0);
+        let mut report = Report::default();
+        report.lds.banks = 64;
+        let lds = vec![None; 16];
+        let mut buffers = vec![vec![0u8; 4]];
+        let ptr = 2u64 << 32;
+        w.s[4] = Word::Ready(ptr as u32);
+        w.s[5] = Word::Ready((ptr >> 32) as u32);
+        w.s[6] = Word::Ready(4);
+        w.s[7] = Word::Ready(0x20000);
+        w.v[1].fill(Word::Ready(0));
+        w.v[2].fill(Word::Ready(1.0f32.to_bits()));
+        let code = "ds_read_b32 v3, v1\ns_waitcnt lgkmcnt(0)\nv_add_f32 v3, v3, v2";
+        for item in parse_asm(code).unwrap() {
+            if let AsmItem::Instruction(ins) = item {
+                w.step(&ins, &[], &lds, &mut buffers, &mut report).unwrap();
+            }
+        }
+        let store = parse_asm("buffer_store_dword v3, v1, s[4:7], 0 offen")
+            .unwrap()
+            .pop()
+            .unwrap();
+        let AsmItem::Instruction(store_ins) = store else {
+            unreachable!()
+        };
+        assert!(w
+            .step(&store_ins, &[], &lds, &mut buffers, &mut report)
+            .unwrap_err()
+            .contains("unpublished LDS address 0"));
+        // When lane offset is OOB, hardware suppresses the store and does not read the poison.
+        w.v[1].fill(Word::Ready(0x7fff_fff0));
+        w.step(&store_ins, &[], &lds, &mut buffers, &mut report)
+            .unwrap();
+    }
+
+    #[test]
+    fn f32_canonical_nan_and_snan_minmax() {
+        let p_inf = f32::INFINITY;
+        let n_inf = f32::NEG_INFINITY;
+        let qnan = f32::from_bits(0x7fc0_0042);
+        let snan = f32::from_bits(0x7f80_0001);
+        let quieted_snan = 0x7fc0_0001;
+
+        assert_eq!(f32_binop(p_inf, n_inf, p_inf + n_inf), CANONICAL_NAN);
+        assert_eq!(f32_binop(p_inf, p_inf, p_inf - p_inf), CANONICAL_NAN);
+        assert_eq!(f32_binop(0.0, p_inf, 0.0 * p_inf), CANONICAL_NAN);
+        assert_eq!(f32_binop(n_inf, 0.0, n_inf * 0.0), CANONICAL_NAN);
+        assert_eq!(f32_fma(0.0, p_inf, 1.0), CANONICAL_NAN);
+
+        assert_eq!(f32_binop(qnan, 1.0, qnan + 1.0), qnan.to_bits());
+        assert_eq!(f32_binop(1.0, snan, 1.0 + snan), quieted_snan);
+        assert_eq!(f32_fma(1.0, 2.0, snan), quieted_snan);
+
+        for is_max in [false, true] {
+            assert_eq!(f32_minmax(snan, 0.0, is_max), quieted_snan);
+            assert_eq!(f32_minmax(0.0, snan, is_max), quieted_snan);
+            assert_eq!(f32_minmax(qnan, 3.0, is_max), 3.0f32.to_bits());
+            assert_eq!(f32_minmax(3.0, qnan, is_max), 3.0f32.to_bits());
+            assert_eq!(f32_minmax(qnan, snan, is_max), quieted_snan);
+        }
+    }
+
+    #[test]
+    fn global_off_64bit_vgpr_address_and_carry_add() {
+        let mut w = Wave::new(mica_isa::Target::Gfx942, 0, None, None, 0, 64, 0);
+        let mut report = Report::default();
+        let buf0_words: Vec<u32> = (0..16).map(|i| 0x1000 + i).collect();
+        let buf1_words: Vec<u32> = (0..16).map(|i| 0x2000 + i).collect();
+        let mut buffers = vec![
+            buf0_words
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+            buf1_words
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        ];
+
+        // Partial exec mask: inactive lanes must stay 0 in vcc and explicit sdst.
+        w.exec = 0x0f;
+        w.v[1].fill(Word::Ready(u32::MAX));
+        w.v[2].fill(Word::Ready(1));
+        w.v[3].fill(Word::Ready(1));
+        w.v[4].fill(Word::Ready(2));
+        issue(
+            &mut w,
+            "v_add_co_u32 v5, v1, v2
+v_addc_co_u32 v6, v3, v4
+v_add_co_u32_e64 v7, s[10:11], v1, v2
+v_addc_co_u32_e64 v8, s[12:13], v3, v4, s[10:11]",
+        )
+        .unwrap();
+        assert_eq!(w.v[5][0].read().unwrap(), 0);
+        assert_eq!(w.v[6][0].read().unwrap(), 4);
+        assert_eq!(w.v[7][0].read().unwrap(), 0);
+        assert_eq!(w.v[8][0].read().unwrap(), 4);
+        assert_eq!(w.read_vcc().unwrap(), 0);
+        assert_eq!(w.pair(10).unwrap(), 0x0f);
+        assert_eq!(w.pair(12).unwrap(), 0);
+
+        // Construct 64-bit address crossing 32-bit boundary: lane 0 -> buf1+0, lane 1 -> buf0+16.
+        w.exec = 0x03;
+        w.v[10][0] = Word::Ready(0xffff_fff0);
+        w.v[11][0] = Word::Ready(2);
+        w.v[12][0] = Word::Ready(0x10);
+        w.v[10][1] = Word::Ready(0x10);
+        w.v[11][1] = Word::Ready(2);
+        w.v[12][1] = Word::Ready(0);
+        let code = "v_add_co_u32 v20, v10, v12
+v_addc_co_u32 v21, v11, 0
+global_load_dword v22, v[20:21], off offset:4
+global_load_dwordx4 v[24:27], v[20:21], off
+s_waitcnt vmcnt(0)
+v_add_u32 v22, v22, 0x55
+global_store_dword v[20:21], v22, off
+s_waitcnt vmcnt(0)";
+        for item in parse_asm(code).unwrap() {
+            if let AsmItem::Instruction(ins) = item {
+                w.step(&ins, &[], &[], &mut buffers, &mut report).unwrap();
+            }
+        }
+        assert_eq!(w.v[22][0].read().unwrap(), 0x2001 + 0x55);
+        assert_eq!(w.v[22][1].read().unwrap(), 0x1005 + 0x55);
+        assert_eq!(w.v[24][0].read().unwrap(), 0x2000);
+        assert_eq!(w.v[27][0].read().unwrap(), 0x2003);
+        assert_eq!(w.v[24][1].read().unwrap(), 0x1004);
+        assert_eq!(w.v[27][1].read().unwrap(), 0x1007);
+        assert_eq!(
+            u32::from_le_bytes(buffers[1][0..4].try_into().unwrap()),
+            0x2056
+        );
+        assert_eq!(
+            u32::from_le_bytes(buffers[0][16..20].try_into().unwrap()),
+            0x105a
+        );
+    }
+
+    #[test]
+    fn cvt_f32_f16_and_pk_fp8_fnuz_and_ocp() {
+        let f16_cases = [
+            (0x0001u32, 0x3380_0000u32),
+            (0x7bff, 0x477f_e000),
+            (0xfc00, 0xff80_0000),
+            (0x7e00, 0x7fc0_0000),
+            (0x7c01, 0x7fc0_2000),
+            (0xfe01, 0xffc0_2000),
+            (0x1234_3c00, 0x3f80_0000),
+        ];
+        let mut w = Wave::new(mica_isa::Target::Gfx942, 0, None, None, 0, 64, 0);
+        w.exec = (1u64 << f16_cases.len()) - 1;
+        for (lane, &(inp, _)) in f16_cases.iter().enumerate() {
+            w.v[1][lane] = Word::Ready(inp);
+        }
+        issue(&mut w, "v_cvt_f32_f16 v2, v1").unwrap();
+        for (lane, &(_, want)) in f16_cases.iter().enumerate() {
+            assert_eq!(w.v[2][lane].read().unwrap(), want, "f16 lane {lane}");
+        }
+
+        let cases: &[(u32, u8, u8)] = &[
+            (0x0000_0000, 0x00, 0x00), // +0.0
+            (0x8000_0000, 0x00, 0x80), // -0.0
+            (0x7fc0_0000, 0x80, 0xff), // +qNaN
+            (0x7f80_0001, 0x80, 0xff), // +sNaN
+            (0x7f80_0000, 0x80, 0x7f), // +Inf
+            (0xff80_0000, 0x80, 0xff), // -Inf
+            (240.0f32.to_bits(), 0x7f, 0x77),
+            (247.0f32.to_bits(), 0x7f, 0x77),
+            (248.0f32.to_bits(), 0x80, 0x78),
+            (448.0f32.to_bits(), 0x80, 0x7e),
+            (464.0f32.to_bits(), 0x80, 0x7e),
+            (464.0f32.next_up().to_bits(), 0x80, 0x7f),
+            (480.0f32.to_bits(), 0x80, 0x7f),
+            (1.0625f32.to_bits(), 0x40, 0x38),
+            (1.1875f32.to_bits(), 0x42, 0x3a),
+            ((1.0f32 / 16384.0).to_bits(), 0x00, 0x00),
+            ((-1.0f32 / 16384.0).to_bits(), 0x00, 0x80),
+        ];
+
+        for target in [mica_isa::Target::Gfx942, mica_isa::Target::Gfx950] {
+            let mut w = Wave::new(target, 0, None, None, 0, 64, 0);
+            w.exec = (1u64 << cases.len()) - 1;
+            for (lane, &(bits, _, _)) in cases.iter().enumerate() {
+                w.v[1][lane] = Word::Ready(bits);
+                w.v[2][lane] = Word::Ready(1.0f32.to_bits());
+                w.v[3][lane] = Word::Ready(0xdead_beef);
+            }
+            // Write into Word::Undefined v4 (low) and existing v3 (low + high).
+            issue(
+                &mut w,
+                "v_cvt_pk_fp8_f32 v4, v1, v2
+v_cvt_pk_fp8_f32 v3, v1, v2
+v_cvt_pk_fp8_f32 v3, v1, v2 op_sel:[0,0,1]",
+            )
+            .unwrap();
+            let one_byte = if target == mica_isa::Target::Gfx942 {
+                0x40u32
+            } else {
+                0x38u32
+            };
+            for (lane, &(_, fnuz_want, ocp_want)) in cases.iter().enumerate() {
+                let b0 = u32::from(if target == mica_isa::Target::Gfx942 {
+                    fnuz_want
+                } else {
+                    ocp_want
+                });
+                let pair = b0 | (one_byte << 8);
+                assert_eq!(
+                    w.v[4][lane].read().unwrap(),
+                    pair,
+                    "{target:?} undef lane {lane}"
+                );
+                assert_eq!(
+                    w.v[3][lane].read().unwrap(),
+                    pair | (pair << 16),
+                    "{target:?} hi/lo lane {lane}"
+                );
+            }
+            w.v[5].fill(Word::Ready(0xdead_beef));
+            issue(&mut w, "v_cvt_pk_fp8_f32 v5, v1, v2 op_sel:[0,0,1]").unwrap();
+            for (lane, &(_, fnuz_want, ocp_want)) in cases.iter().enumerate() {
+                let b0 = u32::from(if target == mica_isa::Target::Gfx942 {
+                    fnuz_want
+                } else {
+                    ocp_want
+                });
+                let pair = b0 | (one_byte << 8);
+                assert_eq!(
+                    w.v[5][lane].read().unwrap(),
+                    0xbeef | (pair << 16),
+                    "{target:?} preserve lo lane {lane}"
+                );
+            }
+        }
+    }
+}

@@ -6,10 +6,11 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from mica import _native
 from mica.dsl import KernelDef
+from mica.emu import TraceConfig, emulate_co
 
 
 class CompileError(Exception):
@@ -46,6 +47,12 @@ class CompiledKernel:
     def emit_co(self) -> bytes:
         """Emits a self-contained AMDGPU ELF64 `.co` code object via the native Rust codec."""
         return bytes(_native.emit_code_object_bytes(self._artifact_json))
+
+    def emulate(
+        self, *, grid: tuple[int, int, int], args: Sequence[Any], trace: TraceConfig | bool = False
+    ) -> dict[str, Any]:
+        """Execute the emitted machine code on the CPU and return wave and memory counts."""
+        return emulate_co(self.emit_co(), symbol=self.name, grid=grid, args=args, trace=trace)
 
     def emit_llvm(self) -> bytes:
         """Assemble and link with an AMDGPU-enabled LLVM toolchain on PATH."""
