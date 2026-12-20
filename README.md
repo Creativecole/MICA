@@ -94,19 +94,38 @@ for build, grid, step in (
 The interpreter uses MICA's fixed 1-D local size and X, XY or XYZ workgroup IDs
 on gfx942 and gfx950. Each wave executes up to one million instructions,
 including scalar branches. VM waits retire accesses in issue order.
-Global stores take effect immediately. A zero LGKM wait completes scalar
+By default global stores take effect immediately. A zero LGKM wait completes scalar
 loads, lane gathers and LDS operations. Each workgroup publishes completed
 LDS writes across waves when all waves reach a barrier. The report counts
 barrier generations per workgroup and instructions per wave.
 
-FP32 add and multiply use host arithmetic with subnormal inputs and results
-flushed to signed zero. NaN payloads and hardware timing are unverified.
-Nonzero LGKM waits support queues of DS reads only. A 64-bit read retires
-both VGPRs together. The unmodified 16×16 MFMA forms use two VGPRs per input
-and four AGPRs per accumulator per lane. They perform 16 (BF16, FP16) or
-32 (FP8) sequential FP32 fused multiply-adds per output in increasing K order.
-Hardware may group and round products differently. MFMA requires a fully
-active wave. The emulator does not provide exhaustive race detection.
+Pass `check_async=True` to `kernel.emulate` or `emulate_co` to run a second
+schedule on private buffers. It reverses workgroup and wave order and holds
+global stores until VM retirement or program exit. It also checks overlapping
+DS and VM-to-LDS accesses and scalar reads against VM stores within a wave.
+A conflict or different final buffer byte raises `ValueError` before Python
+copies results back. Counters and traces describe the first run. The check
+samples two schedules and cannot exclude all races. Partial LGKM waits
+support DS reads only.
+
+```sh
+uv run python -m tools.run_emu_diff --target gfx942 --check-async -o replay.json
+uv run python -m tools.run_aiter_kernels --cache-dir target/aiter --check-async --seed 29 -o aiter-replay.json
+```
+
+The kernel descriptor selects FP32 input and output denormal handling
+independently. FP32 addition, subtraction, multiplication, FMA and integer
+conversion to FP32 support the four rounding directions. The default
+descriptor flushes FP32 subnormals to signed zero and rounds to nearest,
+ties to even. Half and double mode fields must retain their default settings.
+Unsupported directed rounding on matrix and transcendental ops raises an error.
+
+The full-wave MFMA model groups eight FP16 or BF16 products or sixteen
+FP8 or BF8 products. On gfx942 it aligns the subtotal with the accumulator.
+On gfx950 it rounds each group with the accumulator at the product scale.
+The gfx950 F8F6F4 forms add eight-product subtotals to FP32 accumulators.
+An independent NumPy reference checks BF16 GEMM. Agreement with a CPU model
+does not establish the rounding behavior of physical hardware.
 
 GEMM v2 defaults to BF16. Pass the same `dtype` to `build_gemm_v2_lds_mfma`
 and `gemm_v2_grid` for other formats. Each K iteration reads 64 bytes per row.
@@ -216,9 +235,10 @@ was measured.
 The original gfx942 MHC Seam v4s fails strict emulation at +0xa58 on a
 pending load. The second experiment replaces nine raw 0xcf7f waits with
 vmcnt(0) in memory. Seed 7 with two tokens matched NumPy for both BF16 outputs and the FP32 statistics. This modified image
-is excluded from the original binary count. The functional gfx950 scaled
-MFMA model supports scale byte zero and accumulates in FP32. Hardware
-rounding and other scale selectors remain unverified.
+is excluded from the original binary count. The gfx950 emulator accepts scaled and unscaled
+16×16×128 and 32×32×64 MX forms, including mixed FP8, BF8, FP6 and FP4
+widths. Scaled forms select the two E8M0 bytes independently with
+`op_sel` and `op_sel_hi`. Hardware validation remains open.
 
 ### Run AITER kernels on CPU
 
@@ -268,7 +288,7 @@ or comparisons. `bwd_hd256_odo_bf16_group.co` bounds rows only against
 values. CPU FP32 transcendentals (`v_exp_f32`, `v_rcp_f32`, `v_rsq_f32`,
 `v_log_f32`) use host arithmetic and do not validate hardware rounding on
 arbitrary inputs. Larger AITER GEMM, FMHA, FMOE and MLA kernels still need
-additional execution semantics (such as scaled MFMA, SDWA and indirect jumps).
+additional instruction and modifier coverage.
 
 ## Verify a bit-for-bit round trip
 
