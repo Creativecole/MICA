@@ -1,16 +1,38 @@
 # MI300X profiling
 
-Run from the checkout in a ROCm PyTorch environment with MICA installed.
-The runner requires a MI300X, hipcc, rocBLAS development headers and libraries,
-rocprofv3, and access to performance counters. The hardware path is untested.
+The runner validates gfx942 binaries before timing them on MI300X. CPU
+preflight needs the MICA extension and NumPy. Hardware validation also
+needs ROCm PyTorch. Timing and counter collection require hipcc, rocBLAS
+development headers and libraries, rocprofv3 and performance counter access.
+The hardware path remains unverified.
+
+Run the following from the checkout. Omit `--aiter-cache target/aiter` to
+run only native MICA cases. The optional cache must already contain the
+pinned files under `hsa/gfx942`.
 
 ```sh
-uv run --no-sync python -m tools.mi300x --output target/mi300x
+uv run --no-sync python -m tools.mi300x --preflight --aiter-cache target/aiter
+uv run --no-sync python -m tools.mi300x --validate-only --aiter-cache target/aiter
+uv run --no-sync python -m tools.mi300x --output target/mi300x --aiter-cache target/aiter
 ```
 
-Each run creates a directory containing the following outputs.
+Each invocation creates its own run directory. The first command runs
+only the CPU checks. The second adds hardware validation. The third also
+times each method and collects counters after validation succeeds.
 
-- `diff.json` records six CPU vs hardware cases from `tools.run_emu_diff --hardware`.
+- `preflight.json` records the CPU audit, image hashes, NumPy comparisons
+  and output hashes for native kernels. It includes each scheduled variant
+  whose bytes differ from the original. All CPU launches use asynchronous
+  replay. The hardware status is `NOT_RUN`.
+- `diff.json` records MI300X comparisons. Native outputs must match CPU
+  bits including the guard region and inputs must stay unchanged. The five
+  pinned AITER images cover seven MHC, TopK and PagedAttention cases.
+  Each original and wait-optimized pair must produce identical buffers on
+  the same backend. Each run checks the family-specific NumPy tolerances,
+  inputs and guards. Cross-backend bit equality for AITER is recorded
+  separately because floating-point approximations can vary. Only the
+  pinned gfx942 images use this runner's 16-byte argument slots and
+  256-thread launch configuration.
 - `timing.json` records unprofiled GPU event medians for decode (1,4096,4096)
   and GEMM v1, v2, v3 plain and v3 XOR (1024,1024,1024). Each shape runs
   MICA, rocBLAS GEMM Ex and PyTorch mm on the same small integer inputs.
