@@ -7,6 +7,7 @@ pub mod checks;
 mod flow;
 pub mod hazards;
 pub mod regalloc;
+pub mod rewrite;
 pub mod schedule;
 pub mod waitcnt;
 

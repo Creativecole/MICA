@@ -105,3 +105,38 @@ def main(argv: list[str]) -> int:
         print(f"PASS {result.target} .text: {len(result.text)} bytes identical, "
               f"{result.instructions} instructions. Non-code ELF bytes preserved.")
     return 0
+
+
+def compact_waits(image: bytes) -> bytes:
+    """Fold consecutive explicit waits in a single-entry ELF and verify the result."""
+    return _native.compact_waits(image)
+
+
+@dataclass(frozen=True)
+class WaitOptResult:
+    """Rewritten ELF bytes and static optimization counts from `optimize_waits`."""
+
+    rebuilt: bytes
+    before_instrs: int
+    after_instrs: int
+    before_waits: int
+    after_waits: int
+    waits_eliminated: int
+    waits_merged: int
+    instructions_sunk: int
+
+
+def optimize_waits(image: bytes) -> WaitOptResult:
+    """Eliminate redundant waits, sink waits inside basic blocks, and merge adjacent waits."""
+    rebuilt, stats_json = _native.optimize_waits(bytes(image))
+    stats = json.loads(stats_json)
+    return WaitOptResult(
+        rebuilt=rebuilt,
+        before_instrs=stats["before_instrs"],
+        after_instrs=stats["after_instrs"],
+        before_waits=stats["before_waits"],
+        after_waits=stats["after_waits"],
+        waits_eliminated=stats["waits_eliminated"],
+        waits_merged=stats["waits_merged"],
+        instructions_sunk=stats["instructions_sunk"],
+    )

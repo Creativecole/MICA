@@ -11,7 +11,10 @@ from mica.dsl import Args, Builder, KernelDef, LdsRegion, Val, cdiv
 from mica.layout import BankConflictReport, Layout, Swizzle, SwizzledLayout, analyze_lds_banks
 from mica.roundtrip import (
     RoundtripResult,
+    WaitOptResult,
+    compact_waits,
     instruction_coverage,
+    optimize_waits,
     reencode_text,
     roundtrip_co,
 )
@@ -50,7 +53,10 @@ __all__ = [
     "LdsRegion",
     "RooflinePoint",
     "RoundtripResult",
+    "WaitOptResult",
     "instruction_coverage",
+    "compact_waits",
+    "optimize_waits",
     "reencode_text",
     "roundtrip_co",
     "Swizzle",

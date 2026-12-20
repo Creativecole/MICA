@@ -435,6 +435,28 @@ def test_offload_bundle_roundtrip_and_coverage():
     assert cov and all(exact == total for exact, total in cov.values())
 
 
+def test_compact_wait_regions():
+    from mica import compact_waits, reencode_text
+
+    image = compile(build_vadd(target="gfx942")).emit_co()
+    base = roundtrip_co(image)
+
+    def fixture(body):
+        code = reencode_text("// gfx942\n.text\n" + body + "\ns_endpgm\n")
+        padded = code + bytes.fromhex("00009fbf") * ((len(base.text) - len(code)) // 4)
+        return image[:base.offset] + padded + image[base.offset + len(padded):]
+
+    pair = fixture("s_waitcnt vmcnt(3)\ns_waitcnt vmcnt(1)")
+    after = compact_waits(pair)
+    assert compact_waits(after) == after
+    assert roundtrip_co(after).instructions == 2
+    assert "vmcnt(1)" in roundtrip_co(after).assembly
+    split = fixture("s_cbranch_scc0 .L8\ns_waitcnt vmcnt(3)\n.L8:\ns_waitcnt vmcnt(1)")
+    assert compact_waits(split) == split
+    with pytest.raises(ValueError, match="unsupported control flow"):
+        compact_waits(fixture("s_setpc_b64 vcc"))
+
+
 def test_setpc_requires_instruction_boundary():
     import numpy as np
     from mica import reencode_text

@@ -49,6 +49,18 @@ fn assemble_external(
 }
 
 #[pyfunction]
+fn compact_waits<'py>(py: Python<'py>, image: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+    let bytes = mica_codegen::roundtrip::compact_waits(image).map_err(to_py_err)?;
+    Ok(PyBytes::new(py, &bytes))
+}
+
+#[pyfunction]
+fn optimize_waits<'py>(py: Python<'py>, image: &[u8]) -> PyResult<(Bound<'py, PyBytes>, String)> {
+    let art = mica_codegen::roundtrip::optimize_waits(image).map_err(to_py_err)?;
+    Ok((PyBytes::new(py, &art.image), to_json(&art.stats)?))
+}
+
+#[pyfunction]
 fn reencode_text<'py>(py: Python<'py>, listing: &str) -> PyResult<Bound<'py, PyBytes>> {
     let bytes = mica_codegen::roundtrip::reencode_text(listing).map_err(to_py_err)?;
     Ok(PyBytes::new(py, &bytes))
@@ -86,6 +98,8 @@ fn instruction_coverage(
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(instruction_coverage, m)?)?;
+    m.add_function(wrap_pyfunction!(compact_waits, m)?)?;
+    m.add_function(wrap_pyfunction!(optimize_waits, m)?)?;
     m.add_function(wrap_pyfunction!(reencode_text, m)?)?;
     m.add_function(wrap_pyfunction!(roundtrip_co, m)?)?;
     m.add_function(wrap_pyfunction!(assemble_external, m)?)?;

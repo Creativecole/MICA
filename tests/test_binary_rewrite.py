@@ -1,0 +1,329 @@
+"""Tests for binary wait rewriting (`optimize_waits` and `compact_waits`)."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from kernels.decode_gemv import build_decode_gemv, decode_grid
+from kernels.gemm_v1_naive import build_gemm_v1_naive, gemm_grid
+from kernels.gemm_v2_lds_mfma import build_gemm_v2_lds_mfma, gemm_v2_grid
+from kernels.gemm_v3_swizzle_db import build_gemm_v3_swizzle_db, gemm_v3_grid
+from kernels.vadd import build_vadd, vadd_grid
+from mica import audit_code_object, compact_waits, compile, optimize_waits, reencode_text, roundtrip_co
+from mica.emu import bf16_bits, emulate_co
+
+
+def _splice_text(template_co: bytes, body: str, target: str) -> bytes:
+    """Replace template .text with assembled `body` padded with `s_code_end`."""
+    rt = roundtrip_co(template_co)
+    code = reencode_text(f"// {target}\n.text\n{body}\n")
+    assert len(code) <= len(rt.text), f"body ({len(code)}) exceeds template .text ({len(rt.text)})"
+    padded = code + b"\x00\x00\x9f\xbf" * ((len(rt.text) - len(code)) // 4)
+    return template_co[: rt.offset] + padded + template_co[rt.offset + len(rt.text) :]
+
+
+def _template(target: str) -> bytes:
+    return compile(build_gemm_v2_lds_mfma(target=target)).emit_co()
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+@pytest.mark.parametrize("read,write", [
+    ("ds_read_b32 v1, v0", "buffer_load_dword v2, s[4:7], 0 offen lds"),
+    ("s_buffer_load_dwordx4 s[8:11], s[4:7], 0x0", "buffer_store_dword v1, v0, s[4:7], 0 offen"),
+])
+def test_wait_preserves_read_before_possible_aliasing_write(target, read, write):
+    body = f"{read}\ns_waitcnt lgkmcnt(0)\n{write}\ns_waitcnt vmcnt(0)\ns_barrier\ns_endpgm"
+    image = _splice_text(_template(target), body, target)
+    asm = roundtrip_co(optimize_waits(image).rebuilt).assembly
+    assert asm.index(read) < asm.index("lgkmcnt(0)") < asm.index(write)
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_partial_wait_after_branch_preserves_possible_lds_alias(target):
+    # Only the fallthrough path issues a second read before the partial wait.
+    body = """ds_read_b32 v1, v0
+        s_cbranch_scc1 .L14
+        ds_read_b32 v3, v0
+.L14:
+        s_waitcnt lgkmcnt(1)
+        buffer_load_dword v2, s[4:7], 0 offen lds
+        s_waitcnt vmcnt(0) lgkmcnt(0)
+        s_barrier
+        s_endpgm"""
+    image = _splice_text(_template(target), body, target)
+    asm = roundtrip_co(optimize_waits(image).rebuilt).assembly
+    assert asm.index("lgkmcnt(1)") < asm.index("buffer_load_dword")
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+@pytest.mark.parametrize("store,counter", [
+    ("buffer_store_dword v1, v0, s[4:7], 0 offen", "vmcnt"),
+    ("ds_write_b32 v0, v1", "lgkmcnt"),
+])
+def test_wait_counts_repeated_loop_issues(target, store, counter):
+    body = f"""s_mov_b32 s8, 3
+.L4:
+        {store}
+        s_sub_u32 s8, s8, 1
+        s_cmp_lg_u32 s8, 0
+        s_cbranch_scc1 .L4
+        s_waitcnt {counter}(1)
+        s_barrier
+        s_waitcnt {counter}(0)
+        s_barrier
+        s_waitcnt {counter}(1)
+        s_endpgm"""
+    image = _splice_text(_template(target), body, target)
+    asm = roundtrip_co(optimize_waits(image).rebuilt).assembly
+    assert asm.count(f"{counter}(1)") == 1
+    assert asm.index(f"{counter}(1)") < asm.index("s_barrier") < asm.index(f"{counter}(0)")
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_sinks_wait_past_independent_alu_and_cross_queue_op(target: str) -> None:
+    tpl = _template(target)
+    body = """\
+        buffer_load_dword v1, v0, s[4:7], 0 offen
+        s_waitcnt vmcnt(0)
+        v_add_f32 v3, v2, v2
+        ds_read_b32 v4, v0
+        v_add_f32 v5, v1, v3
+        s_waitcnt lgkmcnt(0)
+        v_add_f32 v6, v4, v5
+        s_endpgm
+    """
+    img = _splice_text(tpl, body, target)
+    opt = optimize_waits(img)
+    assert len(opt.rebuilt) == len(img)
+    assert opt.instructions_sunk >= 2
+    asm = roundtrip_co(opt.rebuilt).assembly
+    lines = [l.split("//")[0].strip() for l in asm.splitlines() if l.strip()]
+    vm_idx = next(i for i, l in enumerate(lines) if "vmcnt(0)" in l)
+    ds_idx = next(i for i, l in enumerate(lines) if l.startswith("ds_read_b32"))
+    use_idx = next(i for i, l in enumerate(lines) if l.startswith("v_add_f32 v5"))
+    assert ds_idx < vm_idx < use_idx
+    assert not [f for r in audit_code_object(opt.rebuilt) for f in r["findings"] if f["severity"] == "Error"]
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_stops_sinking_at_raw_waw_dma_store_and_barrier(target: str) -> None:
+    tpl = _template(target)
+
+    waw_img = _splice_text(
+        tpl,
+        """\
+        buffer_load_dword v1, v0, s[4:7], 0 offen
+        s_waitcnt vmcnt(0)
+        v_mov_b32 v1, v2
+        s_endpgm
+        """,
+        target,
+    )
+    assert optimize_waits(waw_img).instructions_sunk == 0
+
+    dma_img = _splice_text(
+        tpl,
+        """\
+        buffer_load_dword v0, s[4:7], 0 offen lds
+        s_waitcnt vmcnt(0)
+        v_add_f32 v2, v2, v2
+        ds_read_b32 v3, v1
+        s_waitcnt lgkmcnt(0)
+        v_add_f32 v4, v3, v2
+        s_endpgm
+        """,
+        target,
+    )
+    dma_opt = optimize_waits(dma_img)
+    dma_lines = [l.split("//")[0].strip() for l in roundtrip_co(dma_opt.rebuilt).assembly.splitlines()]
+    assert dma_lines.index("s_waitcnt vmcnt(0)") < next(
+        i for i, l in enumerate(dma_lines) if l.startswith("ds_read_b32")
+    )
+
+    store_img = _splice_text(
+        tpl,
+        """\
+        buffer_store_dword v1, v0, s[4:7], 0 offen
+        s_waitcnt vmcnt(0)
+        v_add_f32 v3, v2, v2
+        buffer_load_dword v4, v0, s[4:7], 0 offen
+        s_waitcnt vmcnt(0)
+        v_add_f32 v5, v4, v3
+        s_endpgm
+        """,
+        target,
+    )
+    st_opt = optimize_waits(store_img)
+    st_lines = [l.split("//")[0].strip() for l in roundtrip_co(st_opt.rebuilt).assembly.splitlines()]
+    first_vm = next(i for i, l in enumerate(st_lines) if "vmcnt(0)" in l)
+    load_idx = next(i for i, l in enumerate(st_lines) if l.startswith("buffer_load_dword v4"))
+    assert first_vm < load_idx
+
+    bar_img = _splice_text(
+        tpl,
+        """\
+        buffer_load_dword v1, v0, s[4:7], 0 offen
+        s_waitcnt vmcnt(0)
+        s_barrier
+        v_add_f32 v3, v1, v2
+        s_endpgm
+        """,
+        target,
+    )
+    bar_opt = optimize_waits(bar_img)
+    bar_lines = [l.split("//")[0].strip() for l in roundtrip_co(bar_opt.rebuilt).assembly.splitlines()]
+    assert bar_lines.index("s_waitcnt vmcnt(0)") < bar_lines.index("s_barrier")
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_backtracks_when_move_or_delete_would_create_hazard(target: str) -> None:
+    tpl = _template(target)
+    cases = [
+        # SALU_WRITE_M0_TO_LDS_DMA: s_waitcnt lgkmcnt(0) acts as the 1-state spacer.
+        """\
+        s_load_dword s1, s[0:1], 0x0
+        s_mov_b32 m0, s4
+        s_waitcnt lgkmcnt(0)
+        buffer_load_dword v0, s[8:11], 0 offen lds
+        s_waitcnt vmcnt(0)
+        v_add_f32 v2, v1, v1
+        s_endpgm
+        """,
+        # VALU_WRITE_VGPR_TO_DPP: 2-state spacer must not collapse.
+        """\
+        v_mov_b32 v1, v0
+        s_waitcnt vmcnt(0)
+        s_nop 0
+        v_mov_b32_dpp v2, v1 dpp_ctrl:0xb1 row_mask:0xf bank_mask:0xf
+        s_endpgm
+        """,
+        # VALU_WRITE_VGPR_TO_MFMA: 2-state spacer must not collapse.
+        """\
+        v_mov_b32 v1, v0
+        s_waitcnt vmcnt(0)
+        s_nop 0
+        v_mfma_f32_16x16x16_bf16 a[0:3], v[0:1], v[0:1], 0
+        s_endpgm
+        """,
+        # MFMA_RAW_TO_VALU: wait cannot be removed if it contributes to MFMA wait states.
+        """\
+        s_nop 15
+        v_mfma_f32_16x16x16_bf16 a[0:3], v[0:1], v[0:1], 0
+        s_nop 5
+        s_waitcnt vmcnt(0)
+        s_nop 0
+        v_accvgpr_read v2, a0
+        s_endpgm
+        """,
+    ]
+    for body in cases:
+        img = _splice_text(tpl, body, target)
+        opt = optimize_waits(img)
+        errors = [
+            f for r in audit_code_object(opt.rebuilt) for f in r["findings"] if f["severity"] == "Error"
+        ]
+        assert not errors, errors
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_eliminates_redundant_waits_merges_adjacent_and_preserves_fences(target: str) -> None:
+    tpl = _template(target)
+    img = _splice_text(
+        tpl,
+        """\
+        s_waitcnt vmcnt(0)
+        buffer_load_dword v1, v0, s[4:7], 0 offen
+        buffer_load_dword v2, v0, s[8:11], 0 offen
+        s_waitcnt vmcnt(1)
+        s_waitcnt vmcnt(0)
+        v_add_f32 v3, v1, v2
+        s_waitcnt 0xcf7f
+        s_waitcnt expcnt(0)
+        s_endpgm
+        """,
+        target,
+    )
+    opt = optimize_waits(img)
+    asm = roundtrip_co(opt.rebuilt).assembly
+    assert opt.waits_eliminated == 1
+    assert opt.waits_merged == 1
+    assert "s_waitcnt 0xcf7f" in asm
+    assert "s_waitcnt expcnt(0)" in asm
+    assert asm.count("vmcnt(0)") == 1
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+@pytest.mark.parametrize("name", ["vadd", "gemm_v1", "decode_gemv", "gemm_v2", "gemm_v3"])
+def test_optimize_waits_all_mica_kernels_bitwise_equivalent(target: str, name: str) -> None:
+    rng = np.random.default_rng(19)
+    if name == "vadd":
+        n = 257
+        x = rng.integers(-8, 9, n).astype(np.float32) / 4
+        y = rng.integers(-8, 9, n).astype(np.float32) / 4
+        kdef, grid, inputs, scalars, shape = build_vadd(target=target), vadd_grid(n), (x, y), (n,), (n,)
+    elif name == "gemm_v1":
+        m, n, k = 5, 259, 9
+        a = rng.integers(-4, 5, (m, k)).astype(np.float32) / 2
+        b = rng.integers(-4, 5, (k, n)).astype(np.float32) / 2
+        kdef, grid, inputs, scalars, shape = (
+            build_gemm_v1_naive(target=target),
+            gemm_grid(m, n, k),
+            (a, b),
+            (m, n, k, 4 * k, 4 * n),
+            (m, n),
+        )
+    elif name == "decode_gemv":
+        m, n, k = 2, 3, 259
+        x = rng.integers(-4, 5, (m, k)).astype(np.float32)
+        w = rng.integers(-4, 5, (n, k)).astype(np.float32)
+        kdef, grid, inputs, scalars, shape = (
+            build_decode_gemv(target=target, eager_wait=True),
+            decode_grid(m, n, k),
+            (x, w),
+            (n, 4 * k),
+            (m, n),
+        )
+    elif name == "gemm_v2":
+        m, n, k = 128, 128, 128
+        a = rng.integers(-4, 5, (m, k)).astype(np.float32) / 4
+        b = rng.integers(-4, 5, (n, k)).astype(np.float32) / 4
+        kdef, grid, inputs, scalars, shape = (
+            build_gemm_v2_lds_mfma(target=target),
+            gemm_v2_grid(m, n, k),
+            (bf16_bits(a), bf16_bits(b)),
+            (m, n, k // 32, 2 * k),
+            (m, n),
+        )
+    else:
+        m, n, k = 128, 128, 128
+        a = rng.integers(-4, 5, (m, k)).astype(np.float32) / 4
+        b = rng.integers(-4, 5, (n, k)).astype(np.float32) / 4
+        kdef, grid, inputs, scalars, shape = (
+            build_gemm_v3_swizzle_db(target=target),
+            gemm_v3_grid(m, n, k),
+            (bf16_bits(a), bf16_bits(b)),
+            (m, n, k // 128, 2 * k),
+            (m, n),
+        )
+
+    orig = compile(kdef).emit_co()
+    opt = optimize_waits(orig)
+    assert len(opt.rebuilt) == len(orig)
+    rt = roundtrip_co(opt.rebuilt)
+    assert rt.rebuilt == opt.rebuilt
+    errors = [
+        f for r in audit_code_object(opt.rebuilt, target_hint=target) for f in r["findings"] if f["severity"] == "Error"
+    ]
+    assert not errors, errors
+
+    out_a = np.full(shape, np.nan, dtype=np.float32)
+    out_b = np.full(shape, np.nan, dtype=np.float32)
+    emulate_co(orig, symbol=kdef.name, grid=grid, args=(*(v.copy() for v in inputs), out_a, *scalars))
+    emulate_co(opt.rebuilt, symbol=kdef.name, grid=grid, args=(*(v.copy() for v in inputs), out_b, *scalars))
+    assert np.array_equal(out_a.view(np.uint32), out_b.view(np.uint32))
+
+    # compact_waits must also preserve size and roundtrip cleanly.
+    compacted = compact_waits(orig)
+    assert len(compacted) == len(orig)
+    assert roundtrip_co(compacted).rebuilt == compacted
