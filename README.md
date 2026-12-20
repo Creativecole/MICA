@@ -179,6 +179,20 @@ MICA_GPU=gfx942 MICA_NATIVE=1 python -m pytest tests/test_vadd.py tests/test_gem
 
 Use `gfx950` on a matching device. The tests check the architecture of device 0. All GPU cases skip when `MICA_GPU` is unset.
 
+## Formal verification
+
+Optional formal verification checks layout and XOR swizzle properties in Lean 4, compiled kernel address arithmetic in Z3 BitVec, and physical register assignments in the independent Rust crate `mica-verify`. Standard compilation and auditing do not require Lean or Z3.
+
+```sh
+uv sync --locked --extra dev --extra verify
+(cd formal/lean && lake build)
+uv run mica verify --all --json -o formal/artifacts/full_report.json
+uv run python -m tools.check_proof_policy --report formal/artifacts/full_report.json
+uv run python -m tools.run_formal_mutants
+```
+
+Exit code `0` indicates all requested obligations returned `PROVED` or `CHECKED`; `1` indicates a counterexample, violation, or tampered certificate; `2` indicates unavailable tools, solver timeout/unknown, or unsupported constructs. See [docs/FORMAL_VERIFICATION.md](docs/FORMAL_VERIFICATION.md) for scope, trusted assumptions, and caveats.
+
 ## Explore the examples
 
 ```sh
@@ -196,9 +210,10 @@ The sweep prints static instruction counts, estimated occupancy, modeled LDS rea
 | [mica-isa](crates/mica-isa) | AMD ISA tables, decoder, selected native encodings and target specifications |
 | [mica-ir](crates/mica-ir) and [mica-passes](crates/mica-passes) | Control flow, register allocation, wait lowering and hazard checks |
 | [mica-codegen](crates/mica-codegen) | Assembly, AMDHSA metadata, ELF emission and LLVM driver |
-| [mica-audit](crates/mica-audit) and [mica-py](crates/mica-py) | Binary analysis and PyO3 bindings |
+| [mica-audit](crates/mica-audit), [mica-verify](crates/mica-verify) and [mica-py](crates/mica-py) | Binary analysis, independent register allocation validation and PyO3 bindings |
+| [formal](formal) | Lean 4 theorems, specification lock, axiom audit and negative counterexample corpus |
 
-See the [architecture](docs/ARCHITECTURE.md) and [profiling plan](docs/ROOFLINE_GUIDE.md).
+See the [architecture](docs/ARCHITECTURE.md), [formal verification](docs/FORMAL_VERIFICATION.md), [verification threat model](docs/VERIFICATION_THREAT_MODEL.md) and [profiling plan](docs/ROOFLINE_GUIDE.md).
 
 ## Acknowledgments
 

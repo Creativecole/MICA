@@ -394,9 +394,13 @@ def main(argv: list[str] | None = None) -> int:
         from mica.roundtrip import main as run_roundtrip
 
         return run_roundtrip(argv)
+    if argv and argv[0] == "verify":
+        from mica.verify_cli import main as run_verify
+
+        return run_verify(argv)
 
     parser = argparse.ArgumentParser(
-        epilog="Other commands: mica disasm FILE [-o FILE.s], mica reencode FILE.s -o FILE.bin, mica roundtrip FILE [--json] [-o FILE.co]",
+        epilog="Other commands: mica verify [--all|--lean|--layout|--address|--regalloc|--kernel K|--check-cert F], mica disasm FILE [-o FILE.s], mica reencode FILE.s -o FILE.bin, mica roundtrip FILE [--json] [-o FILE.co]",
         description="Static auditor for CDNA3/CDNA4 .co binaries, .s assemblies, directories, and FlyDSL inline-asm"
     )
     parser.add_argument(

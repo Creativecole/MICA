@@ -20,6 +20,9 @@ dev = [
     "pytest>=8.0",
     "numpy>=1.26",
 ]
+verify = [
+    "z3-solver==4.16.0.0",
+]
 
 [tool.uv]
 cache-keys = [

@@ -9,9 +9,9 @@ is bank-conflict-free across CDNA 3 (32 banks) or CDNA 4 (64 banks).
 from __future__ import annotations
 
 from collections import Counter
-from itertools import product
 from dataclasses import dataclass
-from typing import Iterable, Sequence
+from itertools import product
+from typing import Any, Iterable, Sequence
 
 
 @dataclass(frozen=True)
@@ -56,7 +56,28 @@ class Layout:
 
     def cosize(self) -> int:
         """Minimum linear span required in backing memory."""
+        if any(d < 0 for d in self.stride):
+            raise ValueError("cosize requires non-negative strides")
         return 1 + sum((s - 1) * d for s, d in zip(self.shape, self.stride))
+
+    def is_injective(self) -> bool:
+        """Returns True iff distinct valid coordinates map to distinct linear element offsets.
+
+        Distinguishes injective writable tensor layouts from broadcast or overlapping views
+        (such as zero-stride axes with extent > 1 or interleaved colliding strides).
+        """
+        if any(extent > 1 and step == 0 for step, extent in zip(self.stride, self.shape)):
+            return False
+        if all(step >= 0 for step in self.stride):
+            span = 1
+            for step, extent in sorted(zip(self.stride, self.shape)):
+                if extent > 1 and step < span:
+                    offsets = {self(*c) for c in product(*map(range, self.shape))}
+                    return len(offsets) == self.size()
+                span += (extent - 1) * step
+            return True
+        offsets = {self(*c) for c in product(*map(range, self.shape))}
+        return len(offsets) == self.size()
 
     def __call__(self, *coords: int) -> int:
         """Evaluates the linear element offset for logical coordinates."""
@@ -72,6 +93,8 @@ class Layout:
         """Returns a 2D row-major layout with `pad_elems` padding appended to each row."""
         if len(self.shape) != 2:
             raise ValueError("padded() applies to 2D layouts")
+        if pad_elems < 0:
+            raise ValueError("pad_elems must be non-negative")
         rows, cols = self.shape
         return Layout((rows, cols), (cols + pad_elems, 1))
 
@@ -79,6 +102,8 @@ class Layout:
         """Splits a 2D layout into (outer_tile_grid, inner_tile_layout)."""
         if len(self.shape) != 2:
             raise ValueError("tile() applies to 2D layouts")
+        if tile_m <= 0 or tile_n <= 0:
+            raise ValueError("tile dimensions must be positive")
         m, n = self.shape
         if m % tile_m != 0 or n % tile_n != 0:
             raise ValueError(f"shape {(m, n)} is not divisible by tile {(tile_m, tile_n)}")
@@ -108,10 +133,38 @@ class Swizzle:
             raise ValueError("XOR would erase address bits")
 
     def __call__(self, offset: int) -> int:
+        if offset < 0:
+            raise ValueError("swizzle offset must be non-negative")
         if self.bits == 0:
             return offset
         mask = (1 << self.bits) - 1
         return offset ^ (((offset >> self.shift) & mask) << self.base)
+
+    def is_involution(self) -> bool:
+        """Returns True iff `S(S(x)) == x` for all addresses (disjoint bit windows or `bits == 0`)."""
+        return self.bits == 0 or abs(self.base - self.shift) >= self.bits
+
+    def inverse(self, offset: int) -> int:
+        """Exact two-sided inverse for every valid swizzle, including overlapping bit windows.
+
+        Because `T(x) = ((x >> shift) & ((1 << bits) - 1)) << base` is GF(2)-linear and
+        nilpotent with `T^(bits + 1) = 0` whenever `base != shift`, iterating
+        `(I ^ T)^(-1)(y) = y ^ T(y) ^ T^2(y) ^ ... ^ T^bits(y)` recovers the unique
+        preimage in at most `bits` steps.
+        """
+        if offset < 0:
+            raise ValueError("swizzle offset must be non-negative")
+        if self.bits == 0:
+            return offset
+        mask = (1 << self.bits) - 1
+        acc = offset
+        term = offset
+        for _ in range(self.bits):
+            term = ((term >> self.shift) & mask) << self.base
+            if term == 0:
+                break
+            acc ^= term
+        return acc
 
 
 @dataclass(frozen=True)
@@ -132,17 +185,16 @@ class SwizzledLayout:
             raise ValueError("negative strides require a shifted origin")
         # XOR with a nonzero bit displacement is invertible. Check the
         # underlying affine layout separately for aliased coordinates.
-        span = 1
-        for step, extent in sorted(zip(self.layout.stride, self.layout.shape)):
-            if extent > 1 and step < span:
-                offsets = {self.layout(*c) for c in product(*map(range, self.layout.shape))}
-                if len(offsets) != self.layout.size():
-                    raise ValueError("layout aliases elements")
-                break
-            span += (extent - 1) * step
+        if not self.layout.is_injective():
+            raise ValueError("layout aliases elements")
 
-    def byte_offset(self, *coords: int) -> int:
+    def byte_offset(self, *coords: int, check_bounds: bool = False) -> int:
         """Returns the swizzled byte offset for logical coordinates."""
+        if check_bounds:
+            if len(coords) != len(self.layout.shape):
+                raise ValueError(f"expected {len(self.layout.shape)} coords, got {len(coords)}")
+            if any(c < 0 or c >= s for c, s in zip(coords, self.layout.shape)):
+                raise ValueError(f"coords {coords} out of bounds for shape {self.layout.shape}")
         raw = self.layout(*coords) * self.elem_bytes
         return self.swizzle(raw)
 
@@ -151,6 +203,45 @@ class SwizzledLayout:
         if not self.swizzle.bits:
             return self.layout.cosize() * self.elem_bytes
         return max(self.byte_offset(*c) for c in product(*map(range, self.layout.shape))) + self.elem_bytes
+
+    def to_certificate_spec(
+        self,
+        sample_coords: Sequence[Sequence[int]] | None = None,
+    ) -> dict[str, Any]:
+        """Serializes this layout and swizzle to the JSON input spec for `mica-layout-check`."""
+        if sample_coords is None:
+            pts: list[list[int]] = []
+            for pt in (
+                [0 for _ in self.layout.shape],
+                [s // 2 for s in self.layout.shape],
+                [s - 1 for s in self.layout.shape],
+            ):
+                if pt not in pts:
+                    pts.append(pt)
+        else:
+            pts = [list(c) for c in sample_coords]
+            for pt in pts:
+                if len(pt) != len(self.layout.shape):
+                    raise ValueError(f"expected {len(self.layout.shape)} coords, got {len(pt)}")
+                if any(c < 0 or c >= s for c, s in zip(pt, self.layout.shape)):
+                    raise ValueError(f"sample coord {pt} out of bounds for shape {self.layout.shape}")
+        return {
+            "mode": "swizzled_layout",
+            "shape": list(self.layout.shape),
+            "stride": list(self.layout.stride),
+            "bits": self.swizzle.bits,
+            "base": self.swizzle.base,
+            "shift": self.swizzle.shift,
+            "elem_bytes": self.elem_bytes,
+            "expected_bytes_required": self.bytes_required(),
+            "sample_coords": [
+                {
+                    "coords": pt,
+                    "expected_byte_offset": self.byte_offset(*pt),
+                }
+                for pt in pts
+            ],
+        }
 
 
 @dataclass(frozen=True)
@@ -188,10 +279,19 @@ def analyze_lds_banks(
     lanes hitting *distinct* dwords in the same bank cause an N-way bank conflict.
     """
     offs = list(byte_offsets)
+    if banks <= 0:
+        raise ValueError("banks must be positive")
+    if phase_lanes <= 0:
+        raise ValueError("phase_lanes must be positive")
     if not offs:
         raise ValueError("byte_offsets must be non-empty")
     if access_bytes % 4 != 0 or access_bytes <= 0:
         raise ValueError("access_bytes must be a positive multiple of 4")
+    for byte_addr in offs:
+        if byte_addr < 0:
+            raise ValueError("byte_offsets must be non-negative")
+        if byte_addr % 4 != 0:
+            raise ValueError("byte_offsets must be 4-byte aligned")
 
     dwords_per_lane = access_bytes // 4
     effective_phase = max(1, phase_lanes // dwords_per_lane)

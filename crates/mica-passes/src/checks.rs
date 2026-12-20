@@ -216,19 +216,41 @@ fn reg(op: &ParsedOperand) -> Option<(AsmRegFile, u16)> {
     }
 }
 
-// A high half only protects the corresponding product when the carry
-// consumes that very definition. Refuse to infer a pair across branches.
+// A high half only protects the corresponding product when an unsigned `s_add_u32`
+// consumes that exact low product and feeds `s_addc_u32` with the matching `s_mul_hi_u32`.
+// Refuse to infer a pair across branches or through signed carry (`s_add_i32`) / signed high-half.
 fn paired(code: &[ParsedInstruction], mul: usize, add: usize) -> bool {
-    let Some(carry) = code.get(add + 1).filter(|i| i.mnemonic == "s_addc_u32") else {
+    let Some(carry) = code
+        .get(add + 1)
+        .filter(|i| mica_isa::op::normalize_mnemonic(&i.mnemonic) == "s_addc_u32")
+    else {
         return false;
     };
-    let low = &code[mul];
-    if low.operands.len() != 3 || low.mnemonic != "s_mul_i32" {
+    if mica_isa::op::normalize_mnemonic(&code[add].mnemonic) != "s_add_u32" {
         return false;
     }
-    if !matches!((code[add].operands.first().and_then(reg),carry.operands.first().and_then(reg)),
-        (Some((AsmRegFile::S,lo)),Some((AsmRegFile::S,hi))) if lo.checked_add(1)==Some(hi))
+    let low = &code[mul];
+    if low.operands.len() != 3 || mica_isa::op::normalize_mnemonic(&low.mnemonic) != "s_mul_i32" {
+        return false;
+    }
+    let Some(low_dst) = low.operands.first().and_then(reg) else {
+        return false;
+    };
+    if !code[add]
+        .operands
+        .iter()
+        .skip(1)
+        .any(|o| reg(o) == Some(low_dst))
     {
+        return false;
+    }
+    if !matches!(
+        (
+            code[add].operands.first().and_then(reg),
+            carry.operands.first().and_then(reg)
+        ),
+        (Some((AsmRegFile::S, lo)), Some((AsmRegFile::S, hi))) if lo.checked_add(1) == Some(hi)
+    ) {
         return false;
     }
     let mut high = None;
@@ -243,15 +265,17 @@ fn paired(code: &[ParsedInstruction], mul: usize, add: usize) -> bool {
                 high = None;
             }
             if inputs_live
-                && matches!(ins.mnemonic.as_str(), "s_mul_hi_u32" | "s_mul_hi_i32")
-                && ins.operands[1..] == low.operands[1..]
+                && mica_isa::op::normalize_mnemonic(&ins.mnemonic) == "s_mul_hi_u32"
+                && ins.operands.len() == 3
+                && (ins.operands[1..] == low.operands[1..]
+                    || (ins.operands[1] == low.operands[2] && ins.operands[2] == low.operands[1]))
             {
                 high = Some(dst);
             }
             if low.operands[1..].iter().any(|o| reg(o) == Some(dst)) {
                 inputs_live = false;
             }
-            if i > 0 && i + mul < add && reg(&low.operands[0]) == Some(dst) {
+            if i > 0 && i + mul < add && Some(dst) == Some(low_dst) {
                 return false;
             }
         }
@@ -342,12 +366,14 @@ pub fn audit_asm_static(asm_text: &str, target: Target, opts: StaticAuditOptions
                 spec.class,
                 OpClass::VmemLoad | OpClass::VmemStore | OpClass::VmemLdsDma
             );
-            let add = matches!(
-                mica_isa::op::normalize_mnemonic(&ins.mnemonic),
-                "s_add_u32" | "v_add_u32" | "s_add_i32"
+            let norm = mica_isa::op::normalize_mnemonic(&ins.mnemonic);
+            let add = matches!(norm, "s_add_u32" | "v_add_u32" | "s_add_i32");
+            let shift = matches!(
+                norm,
+                "s_lshl_b32" | "v_lshlrev_b32" | "v_add_lshl_u32" | "v_lshl_or_b32"
             );
             let mut propagate = None;
-            if memory || add {
+            if memory || add || shift {
                 let skip = if matches!(spec.class, OpClass::VmemLdsDma)
                     || ins.mnemonic.starts_with("global_store")
                     || ins.mnemonic.starts_with("flat_store")
@@ -363,13 +389,14 @@ pub fn audit_asm_static(asm_text: &str, target: Target, opts: StaticAuditOptions
                     if add && paired(&instrs, mul, idx) {
                         continue;
                     }
-                    if add {
+                    if add || shift {
                         propagate = Some(mul);
                     }
                     if memory
-                        || instrs
-                            .get(idx + 1)
-                            .is_some_and(|i| i.mnemonic == "s_addc_u32")
+                        || (add
+                            && instrs.get(idx + 1).is_some_and(|i| {
+                                mica_isa::op::normalize_mnemonic(&i.mnemonic) == "s_addc_u32"
+                            }))
                     {
                         let src = &instrs[mul];
                         diags.push(Diag {
@@ -432,5 +459,77 @@ mod tests {
         "#;
         let diags_ok = audit_asm_static(fixed, Target::Gfx942, StaticAuditOptions::default());
         assert!(diags_ok.is_empty());
+    }
+
+    #[test]
+    fn rejects_signed_add_and_signed_mul_hi_with_unsigned_addc() {
+        // `s_add_i32` sets SCC to signed overflow, NOT unsigned carry for `s_addc_u32`.
+        let bad_signed_add = r#"
+            s_mul_i32 s61, s5, s72
+            s_mul_hi_u32 s62, s5, s72
+            s_add_i32 s24, s61, s24
+            s_addc_u32 s25, s62, s25
+            s_endpgm
+        "#;
+        let diags = audit_asm_static(
+            bad_signed_add,
+            Target::Gfx942,
+            StaticAuditOptions::default(),
+        );
+        assert!(
+            diags.iter().any(|d| d.kind == DiagKind::AddrOverflow32),
+            "s_add_i32 + s_addc_u32 must be flagged as AddrOverflow32"
+        );
+
+        // `s_mul_hi_i32` produces signed high bits, mismatched with unsigned `s_add_u32`/`s_addc_u32`.
+        let bad_signed_hi = r#"
+            s_mul_i32 s61, s5, s72
+            s_mul_hi_i32 s62, s5, s72
+            s_add_u32 s24, s61, s24
+            s_addc_u32 s25, s62, s25
+            s_endpgm
+        "#;
+        let diags_hi =
+            audit_asm_static(bad_signed_hi, Target::Gfx942, StaticAuditOptions::default());
+        assert!(
+            diags_hi.iter().any(|d| d.kind == DiagKind::AddrOverflow32),
+            "s_mul_hi_i32 must not satisfy unsigned 64-bit address pair check"
+        );
+    }
+
+    #[test]
+    fn propagates_mul32_taint_through_shifts_and_requires_direct_low_use() {
+        // Shifted 32-bit multiply feeding a memory offset must retain taint.
+        let shifted_vec = r#"
+            v_mul_lo_u32 v3, v1, v2
+            v_lshlrev_b32 v4, 2, v3
+            buffer_load_dword v5, v4, s[8:11], 0 offen
+            s_endpgm
+        "#;
+        let diags = audit_asm_static(shifted_vec, Target::Gfx942, StaticAuditOptions::default());
+        assert!(
+            diags.iter().any(|d| d.kind == DiagKind::AddrOverflow32),
+            "v_lshlrev_b32 must propagate mul32 taint into buffer_load"
+        );
+
+        // Scalar shift after s_mul_i32 means s_add_u32 no longer consumes low product directly,
+        // so pairing with unshifted s_mul_hi_u32 must be rejected.
+        let shifted_scalar = r#"
+            s_mul_i32 s61, s5, s72
+            s_mul_hi_u32 s62, s5, s72
+            s_lshl_b32 s63, s61, 2
+            s_add_u32 s24, s63, s24
+            s_addc_u32 s25, s62, s25
+            s_endpgm
+        "#;
+        let diags_s = audit_asm_static(
+            shifted_scalar,
+            Target::Gfx942,
+            StaticAuditOptions::default(),
+        );
+        assert!(
+            diags_s.iter().any(|d| d.kind == DiagKind::AddrOverflow32),
+            "s_lshl_b32 must propagate taint and prevent false pairing when low product is not consumed"
+        );
     }
 }

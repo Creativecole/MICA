@@ -6,6 +6,7 @@ members = [
     "crates/mica-passes",
     "crates/mica-codegen",
     "crates/mica-audit",
+    "crates/mica-verify",
     "crates/mica-py",
     "tools/binding-check",
 ]
@@ -22,9 +23,11 @@ mica-ir = { path = "crates/mica-ir", version = "0.1.0" }
 mica-passes = { path = "crates/mica-passes", version = "0.1.0" }
 mica-codegen = { path = "crates/mica-codegen", version = "0.1.0" }
 mica-audit = { path = "crates/mica-audit", version = "0.1.0" }
+mica-verify = { path = "crates/mica-verify", version = "0.1.0" }
 pyo3 = { version = "0.24", features = ["abi3-py312"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 
 [workspace.lints.rust]
 missing_docs = "warn"

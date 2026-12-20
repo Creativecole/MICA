@@ -26,6 +26,8 @@ use serde::{Deserialize, Serialize};
 pub struct CompileOptions {
     /// Automatically insert minimal `s_nop` wait-state padding for CDNA hazards.
     pub insert_hazards: bool,
+    /// Run the independent register-allocation translation validator immediately after `regalloc`.
+    pub verify_regalloc: bool,
     /// Run the independent assembly wait verifier over the rendered `.s` output.
     pub verify_waits: bool,
     /// Static warning/error audit options.
@@ -36,6 +38,7 @@ impl Default for CompileOptions {
     fn default() -> Self {
         Self {
             insert_hazards: true,
+            verify_regalloc: true,
             verify_waits: true,
             audit: StaticAuditOptions::default(),
         }
@@ -84,12 +87,56 @@ pub struct CompileArtifact {
     pub asm: String,
     /// Final physical IR program (for native ELF code-object emission).
     pub physical_program: Program,
+    /// Pre-regalloc virtual IR program (after wait lowering, prior to register allocation),
+    /// retained so independent validators can audit the compiled translation triple.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_regalloc_program: Option<Program>,
     /// Resource, residency, and pass-timing manifest.
     pub manifest: KernelManifest,
     /// Non-fatal diagnostics (warnings/info). Fatal errors fail compilation immediately.
     pub diagnostics: Vec<Diag>,
     /// Concise human-readable compilation summary.
     pub summary: String,
+}
+
+/// Converts a compiler [`AllocationReport`] into an untrusted [`mica_verify::RegAllocClaim`].
+pub fn regalloc_claim_from_report(report: &AllocationReport) -> mica_verify::RegAllocClaim {
+    mica_verify::RegAllocClaim {
+        assignments: report.assignments.clone(),
+        vgpr_allocated: report.vgpr.allocated_dwords,
+        sgpr_allocated: report.sgpr.allocated_dwords,
+        agpr_allocated: report.agpr.allocated_dwords,
+        vgpr_peak_live: Some(report.vgpr.peak_live_dwords),
+        sgpr_peak_live: Some(report.sgpr.peak_live_dwords),
+        agpr_peak_live: Some(report.agpr.peak_live_dwords),
+    }
+}
+
+/// Independently validates the register allocation triple stored inside a compiled
+/// [`CompileArtifact`] (allowing inserted pure `s_nop` hazard padding in `physical_program`).
+pub fn validate_compiled_regalloc(
+    artifact: &CompileArtifact,
+) -> Result<mica_verify::RegAllocValidationReport, String> {
+    let virtual_prog = artifact.pre_regalloc_program.as_ref().ok_or_else(|| {
+        "CompileArtifact does not contain `pre_regalloc_program` for register allocation validation"
+            .to_owned()
+    })?;
+    let claim = regalloc_claim_from_report(&artifact.manifest.allocation);
+    Ok(mica_verify::validate_regalloc(
+        virtual_prog,
+        &artifact.physical_program,
+        &claim,
+        true,
+    ))
+}
+
+/// Deserializes a [`CompileArtifact`] from JSON and validates its register allocation triple.
+pub fn validate_compiled_regalloc_json(
+    artifact_json: &str,
+) -> Result<mica_verify::RegAllocValidationReport, String> {
+    let artifact: CompileArtifact = serde_json::from_str(artifact_json)
+        .map_err(|e| format!("invalid CompileArtifact JSON: {e}"))?;
+    validate_compiled_regalloc(&artifact)
 }
 
 /// Compiles `program` through the deterministic CDNA pipeline.
@@ -138,6 +185,38 @@ pub fn compile_program(
     })?;
     let (placed_prog, alloc_rep) = allocate_registers(&snap1).map_err(|d| vec![d])?;
     pass_times.insert("regalloc".to_owned(), ms(t2));
+
+    // 3b. Independent register-allocation translation validation gate.
+    let t_val = Instant::now();
+    if opts.verify_regalloc {
+        let claim = regalloc_claim_from_report(&alloc_rep);
+        let val_rep = mica_verify::validate_regalloc(&snap1.program, &placed_prog, &claim, false);
+        if !val_rep.violations.is_empty() {
+            let errs: Vec<Diag> = val_rep
+                .violations
+                .into_iter()
+                .map(|v| Diag {
+                    severity: Severity::Error,
+                    kind: DiagKind::DataflowError,
+                    instr_index: v.instr_index,
+                    byte_offset: None,
+                    line: v
+                        .instr_index
+                        .and_then(|idx| snap1.program.instrs.get(idx))
+                        .and_then(|ins| ins.source_line.map(|l| l as usize)),
+                    instr_text: v
+                        .instr_index
+                        .and_then(|idx| placed_prog.instrs.get(idx))
+                        .map(|ins| ins.render(&placed_prog.values).trim().to_owned())
+                        .unwrap_or_default(),
+                    message: format!("regalloc validation [{}]: {}", v.code, v.message),
+                })
+                .collect();
+            return Err(errs);
+        }
+    }
+    pass_times.insert("verify_regalloc".to_owned(), ms(t_val));
+    let pre_regalloc_program = snap1.program;
 
     // 4. Insert minimal CDNA hardware hazard padding (never reordering instructions).
     let t3 = Instant::now();
@@ -269,6 +348,7 @@ pub fn compile_program(
     Ok(CompileArtifact {
         asm,
         physical_program: final_prog,
+        pre_regalloc_program: Some(pre_regalloc_program),
         manifest,
         diagnostics: diags,
         summary,
@@ -388,4 +468,77 @@ fn render_amdhsa_asm(prog: &Program, vgprs: u32, agprs: u32, sgprs: u32) -> Stri
 
 fn ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mica_ir::{Instr, Operand, RegFile, ValId, ValueDef};
+
+    #[test]
+    fn compile_populates_pre_regalloc_and_validates_compiled_artifact() {
+        let prog = Program {
+            name: "verify_pipe".into(),
+            target: Target::Gfx942,
+            wgsize: 64,
+            lds_bytes: 0,
+            args: vec![],
+            values: vec![
+                ValueDef {
+                    id: ValId(0),
+                    name: "tid".into(),
+                    file: RegFile::V,
+                    dwords: 1,
+                    align: 1,
+                    pinned: Some(0),
+                    entry_live: true,
+                },
+                ValueDef {
+                    id: ValId(1),
+                    name: "tmp".into(),
+                    file: RegFile::V,
+                    dwords: 1,
+                    align: 1,
+                    pinned: None,
+                    entry_live: false,
+                },
+            ],
+            instrs: vec![
+                Instr::op(
+                    "v_add_u32",
+                    vec![Operand::Virt(ValId(1))],
+                    vec![Operand::Virt(ValId(0)), Operand::Int(1)],
+                    vec![],
+                ),
+                Instr::op("s_endpgm", vec![], vec![], vec![]),
+            ],
+            user_sgpr_count: 2,
+            workgroup_ids: [false, false, false],
+        };
+        let mut artifact = compile_program(&prog, CompileOptions::default()).expect("compile ok");
+        assert!(artifact.pre_regalloc_program.is_some());
+        assert!(artifact
+            .manifest
+            .pass_times_ms
+            .contains_key("verify_regalloc"));
+
+        let json = serde_json::to_string(&artifact).unwrap();
+        let rep = validate_compiled_regalloc_json(&json).unwrap();
+        assert_eq!(rep.status, "CHECKED");
+        assert!(rep.violations.is_empty());
+
+        // Mutating a physical operand in the artifact must be caught.
+        artifact.physical_program.instrs[0].dsts[0] = Operand::Phys {
+            file: RegFile::V,
+            start: 42,
+            count: 1,
+        };
+        let bad_json = serde_json::to_string(&artifact).unwrap();
+        let bad_rep = validate_compiled_regalloc_json(&bad_json).unwrap();
+        assert_eq!(bad_rep.status, "FAILED");
+        assert!(bad_rep
+            .violations
+            .iter()
+            .any(|v| v.code == "OPERAND_REWRITE_MISMATCH"));
+    }
 }

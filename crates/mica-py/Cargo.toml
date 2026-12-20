@@ -16,6 +16,7 @@ mica-ir.workspace = true
 mica-passes.workspace = true
 mica-codegen.workspace = true
 mica-audit.workspace = true
+mica-verify.workspace = true
 pyo3 = { workspace = true, features = ["generate-import-lib"] }
 serde.workspace = true
 serde_json.workspace = true

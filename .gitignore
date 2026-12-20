@@ -11,3 +11,5 @@ dist/
 build/
 *.egg-info/
 .DS_Store
+formal/lean/.lake/
+formal/artifacts/

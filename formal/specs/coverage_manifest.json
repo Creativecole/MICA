@@ -1,0 +1,65 @@
+{
+  "spec_version": "mica.formal.v1",
+  "required_targets": [
+    "gfx942",
+    "gfx950"
+  ],
+  "required_kernels": [
+    "vadd",
+    "gemm_v1",
+    "gemm_v2",
+    "gemm_v3",
+    "decode_gemv"
+  ],
+  "required_modules": [
+    "lean_proofs",
+    "layout_certificate_bridge",
+    "smt_address_safety",
+    "regalloc_translation_validation"
+  ],
+  "required_negative_categories": [
+    "addr_4gib_boundary",
+    "addr_last_valid_first_invalid",
+    "addr_unrelated_mul_hi",
+    "addr_mismatched_mul_hi_operands",
+    "addr_clobbered_mul_hi",
+    "addr_wrong_carry_input",
+    "addr_mul24_truncation",
+    "addr_extreme_stride",
+    "addr_partial_workgroup",
+    "addr_illegal_dimensions",
+    "addr_zero_length_buffer",
+    "addr_end_of_access_overflow",
+    "addr_branch_bypass",
+    "regalloc_live_overlap",
+    "regalloc_partial_tuple_overlap",
+    "regalloc_broken_pinned",
+    "regalloc_broken_alignment",
+    "regalloc_exceeds_limit",
+    "regalloc_file_mismatch",
+    "regalloc_missing_assignment",
+    "regalloc_mutated_src_operand",
+    "regalloc_loop_early_reuse",
+    "regalloc_async_load_overwrite",
+    "regalloc_forged_resource_stats"
+  ],
+  "protected_paths": [
+    "formal/specs/",
+    "formal/lean/Mica/",
+    "formal/lean/lean-toolchain",
+    "crates/mica-verify/",
+    "python/mica/verify_address.py",
+    "python/mica/verify_artifact.py",
+    "python/mica/verify_regalloc.py",
+    "python/mica/verify_cli.py",
+    "tools/check_proof_policy.py",
+    "tools/verify_formal.py",
+    "tools/run_formal_mutants.py",
+    "tests/test_formal_layout.py",
+    "tests/test_formal_address.py",
+    "tests/test_formal_regalloc.py",
+    "tests/test_formal_negative.py",
+    ".github/workflows/formal-verification.yml",
+    ".github/workflows/ci.yml"
+  ]
+}
