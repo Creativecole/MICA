@@ -4,7 +4,7 @@ use std::fmt::Write;
 
 use mica_isa::{table_decoder::decode_text_section, Target};
 
-use crate::elf::assemble_text_body;
+use crate::elf::assemble_text_body_for_target;
 
 /// A listing is returned only after re-parsing and re-encoding its instructions.
 pub struct VerifiedText {
@@ -29,7 +29,7 @@ pub fn reencode_text(listing: &str) -> Result<Vec<u8>, String> {
         .and_then(|s| s.trim().strip_prefix("// "))
         .ok_or("expected MICA listing header // gfx942 or // gfx950")?;
     let target = Target::parse(arch)?;
-    let bytes = assemble_text_body(listing)?;
+    let bytes = assemble_text_body_for_target(listing, target)?;
     let checked = verify(&bytes, target, 0)?;
     fn lines(text: &str) -> impl Iterator<Item = &str> {
         text.lines()
@@ -42,9 +42,11 @@ pub fn reencode_text(listing: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Read one AMDGPU ELF and verify its complete .text section.
+/// Read one AMDGPU ELF (or Clang offload bundle) and verify its complete .text section.
 pub fn roundtrip_co(image: &[u8], expected: Option<Target>) -> Result<VerifiedText, String> {
-    let (target, range) = mica_audit::elf::text_range(image).map_err(|e| e.to_string())?;
+    let (elf, base) =
+        mica_audit::select_bundle_slice(image, expected).map_err(|e| e.to_string())?;
+    let (target, range) = mica_audit::elf::text_range(elf).map_err(|e| e.to_string())?;
     if let Some(hint) = expected {
         if hint != target {
             return Err(format!(
@@ -54,7 +56,7 @@ pub fn roundtrip_co(image: &[u8], expected: Option<Target>) -> Result<VerifiedTe
             ));
         }
     }
-    verify(&image[range.clone()], target, range.start)
+    verify(&elf[range.clone()], target, base + range.start)
 }
 
 fn verify(code: &[u8], target: Target, offset: usize) -> Result<VerifiedText, String> {
@@ -92,7 +94,7 @@ fn verify(code: &[u8], target: Target, offset: usize) -> Result<VerifiedText, St
         }
         writeln!(assembly, "\t{} // +{:#x}", word.text, word.offset).unwrap();
     }
-    let encoded = assemble_text_body(&assembly)?;
+    let encoded = assemble_text_body_for_target(&assembly, target)?;
     if encoded != code {
         let pos = encoded
             .iter()
@@ -119,6 +121,72 @@ fn verify(code: &[u8], target: Target, offset: usize) -> Result<VerifiedText, St
         assembly,
         encoded,
     })
+}
+
+/// Static instructions by mnemonic, excluding linker padding. Each pair counts
+/// decoded occurrences and exact local encodings. Whole-object verification
+/// separately validates branch destinations and layout.
+pub fn instruction_coverage(
+    image: &[u8],
+    expected: Option<Target>,
+) -> Result<std::collections::BTreeMap<String, [usize; 2]>, String> {
+    use mica_isa::{encode_instruction_for_target, parse_asm, AsmItem};
+    let (elf, _) = mica_audit::select_bundle_slice(image, expected).map_err(|e| e.to_string())?;
+    let (target, range) = mica_audit::elf::text_range(elf).map_err(|e| e.to_string())?;
+    if let Some(hint) = expected {
+        if hint != target {
+            return Err(format!(
+                "target mismatch: ELF is {}, requested {}",
+                target.name(),
+                hint.name()
+            ));
+        }
+    }
+    let code = &elf[range];
+    let mut counts = std::collections::BTreeMap::new();
+    for word in decode_text_section(code, target).map_err(|e| e.to_string())? {
+        if word.text == "s_code_end" {
+            continue;
+        }
+        let mnemonic = word
+            .text
+            .split_whitespace()
+            .next()
+            .ok_or("empty instruction")?;
+        let entry = counts.entry(mnemonic.to_owned()).or_insert([0, 0]);
+        entry[0] += 1;
+        let Ok(items) = parse_asm(&word.text) else {
+            continue;
+        };
+        let [AsmItem::Instruction(ins)] = items.as_slice() else {
+            continue;
+        };
+        let rel = if mnemonic == "s_branch" || mnemonic.starts_with("s_cbranch_") {
+            let Some(dest) = word
+                .text
+                .split_whitespace()
+                .last()
+                .and_then(|s| s.strip_prefix(".L"))
+                .and_then(|s| i64::from_str_radix(s, 16).ok())
+            else {
+                continue;
+            };
+            let bytes = dest - word.offset as i64 - 4;
+            if bytes % 4 != 0 {
+                continue;
+            }
+            let Ok(dwords) = i16::try_from(bytes / 4) else {
+                continue;
+            };
+            Some(dwords)
+        } else {
+            None
+        };
+        if let Ok(bytes) = encode_instruction_for_target(ins, rel, target) {
+            entry[1] += usize::from(bytes == code[word.offset..word.offset + word.size]);
+        }
+    }
+    Ok(counts)
 }
 
 #[cfg(test)]

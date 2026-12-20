@@ -39,6 +39,12 @@ def reencode_text(listing: str) -> bytes:
     return _native.reencode_text(listing)
 
 
+def instruction_coverage(image: bytes, *, target: str | None = None) -> dict[str, tuple[int, int]]:
+    """Return `{mnemonic: (decoded, exact)}` counts for an ELF or offload bundle."""
+    raw = _native.instruction_coverage(bytes(image), target)
+    return {mnem: (counts[0], counts[1]) for mnem, counts in raw.items()}
+
+
 def _reencode(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="mica reencode", description="Assemble a MICA disasm listing.")
     parser.add_argument("path", type=Path)

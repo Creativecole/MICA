@@ -71,7 +71,18 @@ fn roundtrip_co<'py>(
     ))
 }
 
+#[pyfunction]
+#[pyo3(signature = (image, target=None))]
+fn instruction_coverage(
+    image: &[u8],
+    target: Option<&str>,
+) -> PyResult<std::collections::BTreeMap<String, [usize; 2]>> {
+    let expected = target.map(crate::parse_target).transpose()?;
+    mica_codegen::roundtrip::instruction_coverage(image, expected).map_err(to_py_err)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(instruction_coverage, m)?)?;
     m.add_function(wrap_pyfunction!(reencode_text, m)?)?;
     m.add_function(wrap_pyfunction!(roundtrip_co, m)?)?;
     m.add_function(wrap_pyfunction!(assemble_external, m)?)?;

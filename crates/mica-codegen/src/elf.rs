@@ -13,7 +13,7 @@ use std::process::Command;
 use mica_audit::{encode_msgpack, MpValue};
 use mica_isa::{
     asm::{parse_asm, AsmItem, ParsedInstruction, ParsedOperand},
-    encode_instruction,
+    Target,
 };
 
 use crate::pipeline::CompileArtifact;
@@ -309,7 +309,7 @@ fn assemble_and_link(
     Ok(())
 }
 
-pub(crate) fn assemble_text_body(asm: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn assemble_text_body_for_target(asm: &str, target: Target) -> Result<Vec<u8>, String> {
     let items = parse_asm(asm).map_err(|e| e.to_string())?;
     let mut instrs: Vec<ParsedInstruction> = Vec::new();
     let mut label_to_idx: HashMap<String, usize> = HashMap::new();
@@ -328,7 +328,7 @@ pub(crate) fn assemble_text_body(asm: &str) -> Result<Vec<u8>, String> {
     let mut cur = 0usize;
     for ins in &instrs {
         offsets.push(cur);
-        let probe = encode_instruction(ins, Some(0))
+        let probe = mica_isa::encode_instruction_for_target(ins, Some(0), target)
             .map_err(|e| format!("at +{cur:#x} ({}): {e}", ins.mnemonic))?;
         cur += probe.len();
     }
@@ -356,10 +356,15 @@ pub(crate) fn assemble_text_body(asm: &str) -> Result<Vec<u8>, String> {
         } else {
             None
         };
-        let enc = encode_instruction(ins, rel).map_err(|e| e.to_string())?;
+        let enc =
+            mica_isa::encode_instruction_for_target(ins, rel, target).map_err(|e| e.to_string())?;
         out.extend_from_slice(&enc);
     }
     Ok(out)
+}
+
+pub(crate) fn assemble_text_body(asm: &str) -> Result<Vec<u8>, String> {
+    assemble_text_body_for_target(asm, Target::Gfx950)
 }
 
 fn build_kernel_descriptor(
