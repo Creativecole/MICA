@@ -278,9 +278,21 @@ pub struct WaitOptArtifact {
 
 /// Optimize explicit waits in a single-entry ELF and verify wait/hazard safety.
 pub fn optimize_waits(image: &[u8]) -> Result<WaitOptArtifact, String> {
+    rewrite_image(image, mica_passes::rewrite::optimize_asm_waits)
+}
+
+/// Apply scheduling and wait optimization to a single-entry code object.
+pub fn optimize_binary(image: &[u8]) -> Result<WaitOptArtifact, String> {
+    rewrite_image(image, mica_passes::rewrite::optimize_binary_asm)
+}
+
+fn rewrite_image(
+    image: &[u8],
+    pass: fn(&str, Target) -> Result<mica_passes::rewrite::WaitRewrite, String>,
+) -> Result<WaitOptArtifact, String> {
     mica_audit::elf::single_entry_text(image).map_err(|e| e.0)?;
     let original = roundtrip_co(image, None)?;
-    let rewritten = mica_passes::rewrite::optimize_asm_waits(&original.assembly, original.target)?;
+    let rewritten = pass(&original.assembly, original.target)?;
     let mut code = assemble_text_body_for_target(&rewritten.assembly, original.target)?;
     let padding = original
         .encoded
@@ -303,6 +315,76 @@ pub fn optimize_waits(image: &[u8]) -> Result<WaitOptArtifact, String> {
         image: result,
         stats: rewritten.stats,
     })
+}
+
+/// Combined static analysis report for a verified AMDGPU code object.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct BinaryAnalysis {
+    /// Target architecture name (`"gfx942"` or `"gfx950"`).
+    pub target: &'static str,
+    /// Size of the `.text` section in bytes.
+    pub text_bytes: usize,
+    /// Static instruction mix, stall-cycle proxy, and register pressure metrics.
+    pub metrics: mica_passes::rewrite::metrics::StaticMetrics,
+}
+
+/// Analyze static instruction mix, stall proxy, register pressure, and occupancy.
+pub fn analyze_binary(image: &[u8]) -> Result<BinaryAnalysis, String> {
+    let listing = roundtrip_co(image, None)?;
+    let mut metrics =
+        mica_passes::rewrite::metrics::analyze_asm_metrics(&listing.assembly, listing.target)?;
+    if let Ok(co) = mica_audit::elf::read_code_object(image) {
+        if co.kernels.len() == 1 {
+            if let Some(desc) = &co.kernels[0].descriptor {
+                let wgsize = co.kernels[0].metadata.as_ref().and_then(|m| {
+                    let mica_audit::MpValue::Array(s) = m.get(".reqd_workgroup_size")? else {
+                        return None;
+                    };
+                    let x = s.first()?.as_u64()? as u32;
+                    let y = s.get(1).and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                    let z = s.get(2).and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                    Some(x.saturating_mul(y).saturating_mul(z))
+                });
+                mica_passes::rewrite::pressure::enrich_occupancy(
+                    &mut metrics.pressure,
+                    desc.allocated_unified_vgprs,
+                    desc.vgpr_split,
+                    desc.agpr_count,
+                    desc.allocated_sgprs,
+                    desc.lds_bytes,
+                    wgsize,
+                );
+            }
+        }
+    }
+    Ok(BinaryAnalysis {
+        target: listing.target.name(),
+        text_bytes: listing.encoded.len(),
+        metrics,
+    })
+}
+
+/// Independently verify binary rewrite equivalence over ELF layout, CFG, dependencies, and hazards.
+pub fn verify_binary_equivalence(
+    original: &[u8],
+    candidate: &[u8],
+) -> Result<mica_passes::rewrite::equiv::EquivalenceReport, String> {
+    let before = roundtrip_co(original, None)?;
+    let after = roundtrip_co(candidate, Some(before.target))?;
+    let start = before.offset;
+    let end = before.offset + before.encoded.len();
+    if after.offset != start
+        || after.encoded.len() != before.encoded.len()
+        || original[..start] != candidate[..start]
+        || original[end..] != candidate[end..]
+    {
+        return Err("ELF metadata or section layout changed".into());
+    }
+    mica_passes::rewrite::equiv::verify_asm_equivalence(
+        &before.assembly,
+        &after.assembly,
+        before.target,
+    )
 }
 
 #[cfg(test)]

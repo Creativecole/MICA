@@ -390,6 +390,13 @@ def format_audit_markdown(
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if argv and (
+        argv[0] in ("optimize", "benchmark")
+        or (argv[0] == "verify" and "--equivalence" in argv)
+    ):
+        from mica.binary import main as run_binary
+
+        return run_binary(argv)
     if argv and argv[0] in ("disasm", "roundtrip", "reencode"):
         from mica.roundtrip import main as run_roundtrip
 
@@ -400,7 +407,7 @@ def main(argv: list[str] | None = None) -> int:
         return run_verify(argv)
 
     parser = argparse.ArgumentParser(
-        epilog="Other commands: mica verify [--all|--lean|--layout|--address|--regalloc|--kernel K|--check-cert F], mica disasm FILE [-o FILE.s], mica reencode FILE.s -o FILE.bin, mica roundtrip FILE [--json] [-o FILE.co]",
+        epilog="Other commands: mica optimize FILE -o NEW.co, mica verify --equivalence FILE NEW.co, mica benchmark FILE NEW.co [--case NAME], mica verify [--all|--lean|--layout|--address|--regalloc|--kernel K|--check-cert F], mica disasm FILE [-o FILE.s], mica reencode FILE.s -o FILE.bin, mica roundtrip FILE [--json] [-o FILE.co]",
         description="Static auditor for CDNA3/CDNA4 .co binaries, .s assemblies, directories, and FlyDSL inline-asm"
     )
     parser.add_argument(

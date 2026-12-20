@@ -61,6 +61,25 @@ fn optimize_waits<'py>(py: Python<'py>, image: &[u8]) -> PyResult<(Bound<'py, Py
 }
 
 #[pyfunction]
+fn optimize_binary<'py>(py: Python<'py>, image: &[u8]) -> PyResult<(Bound<'py, PyBytes>, String)> {
+    let art = mica_codegen::roundtrip::optimize_binary(image).map_err(to_py_err)?;
+    Ok((PyBytes::new(py, &art.image), to_json(&art.stats)?))
+}
+
+#[pyfunction]
+fn analyze_binary(image: &[u8]) -> PyResult<String> {
+    let report = mica_codegen::roundtrip::analyze_binary(image).map_err(to_py_err)?;
+    to_json(&report)
+}
+
+#[pyfunction]
+fn verify_binary_equivalence(original: &[u8], candidate: &[u8]) -> PyResult<String> {
+    let report = mica_codegen::roundtrip::verify_binary_equivalence(original, candidate)
+        .map_err(to_py_err)?;
+    to_json(&report)
+}
+
+#[pyfunction]
 fn reencode_text<'py>(py: Python<'py>, listing: &str) -> PyResult<Bound<'py, PyBytes>> {
     let bytes = mica_codegen::roundtrip::reencode_text(listing).map_err(to_py_err)?;
     Ok(PyBytes::new(py, &bytes))
@@ -100,6 +119,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(instruction_coverage, m)?)?;
     m.add_function(wrap_pyfunction!(compact_waits, m)?)?;
     m.add_function(wrap_pyfunction!(optimize_waits, m)?)?;
+    m.add_function(wrap_pyfunction!(optimize_binary, m)?)?;
+    m.add_function(wrap_pyfunction!(analyze_binary, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_binary_equivalence, m)?)?;
     m.add_function(wrap_pyfunction!(reencode_text, m)?)?;
     m.add_function(wrap_pyfunction!(roundtrip_co, m)?)?;
     m.add_function(wrap_pyfunction!(assemble_external, m)?)?;

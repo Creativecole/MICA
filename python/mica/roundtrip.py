@@ -140,3 +140,28 @@ def optimize_waits(image: bytes) -> WaitOptResult:
         waits_merged=stats["waits_merged"],
         instructions_sunk=stats["instructions_sunk"],
     )
+
+
+@dataclass(frozen=True)
+class BinaryOptResult(WaitOptResult):
+    branch_waits_moved: int
+    load_slots_hoisted: int
+    scheduled_ops_moved: int
+    hazard_slots_filled: int
+    waits_relaxed: int
+    alias_queries: int
+    no_alias_proven: int
+    nops_removed: int
+    nops_shrunk: int
+    nop_wait_states_saved: int
+
+
+def optimize_binary(image: bytes) -> BinaryOptResult:
+    """Schedule physical loads, trim/shrink NOPs, and optimize waits in a single-entry ELF."""
+    rebuilt, stats = _native.optimize_binary(bytes(image))
+    return BinaryOptResult(rebuilt=rebuilt, **json.loads(stats))
+
+
+def analyze_binary(image: bytes) -> dict:
+    """Return static instruction mix, stall-cycle proxy, register pressure, and occupancy."""
+    return json.loads(_native.analyze_binary(bytes(image)))
