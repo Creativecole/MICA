@@ -41,6 +41,11 @@ jobs:
           uv pip install --python "$RUNNER_TEMP/smoke/bin/python" dist/*.whl
           "$RUNNER_TEMP/smoke/bin/python" -I -c 'import mica; assert mica.audit_asm("s_endpgm")["decoded_ok"]'
           "$RUNNER_TEMP/smoke/bin/mica" --help
+          uv run python -c 'from pathlib import Path; from kernels.vadd import build_vadd; from mica import compile; Path("smoke_vadd.co").write_bytes(compile(build_vadd()).emit_co())'
+          "$RUNNER_TEMP/smoke/bin/mica" optimize smoke_vadd.co -o smoke_vadd_opt.co
+          "$RUNNER_TEMP/smoke/bin/mica" verify --equivalence smoke_vadd.co smoke_vadd_opt.co
+          "$RUNNER_TEMP/smoke/bin/mica" benchmark smoke_vadd.co smoke_vadd_opt.co --json
+          rm -f smoke_vadd.co smoke_vadd_opt.co
       - uses: mamba-org/setup-micromamba@v2
         with:
           environment-name: mica-llvm
