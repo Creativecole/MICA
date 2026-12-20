@@ -97,6 +97,9 @@ def hardware(case: Case, image: bytes, symbol: str, target: str) -> tuple[np.nda
     with HipModule(image, symbol, case.kernel.wgsize) as module:
         module.launch(case.grid, pack_kernargs(specs, values), stream=stream.cuda_stream)
         stream.synchronize()
+    for source, tensor in zip(case.inputs, tensors[:-1], strict=True):
+        if tensor.cpu().numpy().tobytes() != source.tobytes():
+            raise ValueError(f"{symbol} GPU launch modified an input")
     return tensors[-1].cpu().numpy(), {"name": props.name, "arch": props.gcnArchName, "hip": torch.version.hip}
 
 
