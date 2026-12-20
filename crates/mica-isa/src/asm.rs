@@ -89,6 +89,21 @@ pub enum ParsedMod {
     },
 }
 
+/// Parsed DPP16 control modifiers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DppControl {
+    /// 9-bit `dpp_ctrl` selector (`0x00..=0xff`, `0x101..=0x15f`).
+    pub ctrl: u32,
+    /// 4-bit row mask (`0..=15`).
+    pub row_mask: u32,
+    /// 4-bit bank mask (`0..=15`).
+    pub bank_mask: u32,
+    /// `bound_ctrl:1` returns zero for out-of-bounds lanes.
+    pub bound_ctrl: bool,
+    /// `fi:1` forces inactive lane reads to zero.
+    pub fi: bool,
+}
+
 /// A parsed AMDGCN instruction with exact source metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedInstruction {
@@ -96,6 +111,12 @@ pub struct ParsedInstruction {
     pub mnemonic: String,
     /// Positional operands in source order.
     pub operands: Vec<ParsedOperand>,
+    /// Bitmask of operands with leading `-` modifier (register/named operands only).
+    pub op_neg: u8,
+    /// Bitmask of operands wrapped in `|...|` modifier.
+    pub op_abs: u8,
+    /// Bitmask of operands wrapped in `sext(...)` modifier.
+    pub op_sext: u8,
     /// Trailing modifiers (flags, `key:val`, or wait counts).
     pub mods: Vec<ParsedMod>,
     /// Optional byte offset extracted from `llvm-objdump` (`// 000000001234: ...` or `0x1234 ...`).
@@ -136,6 +157,62 @@ impl ParsedInstruction {
             }
         }
         (vm, lgkm, exp)
+    }
+
+    /// Parse all DPP16 modifiers emitted by the table decoder.
+    pub fn dpp_control(&self) -> Option<DppControl> {
+        let mut ctrl = None;
+        let mut row_mask = None;
+        let mut bank_mask = None;
+        let mut bound_ctrl = false;
+        let mut fi = false;
+        for m in &self.mods {
+            let ParsedMod::KeyValue { key, value } = m else {
+                return None;
+            };
+            let v = parse_int(value)?;
+            match key.as_str() {
+                "dpp_ctrl" => ctrl = Some(v),
+                "row_mask" => row_mask = Some(v),
+                "bank_mask" => bank_mask = Some(v),
+                "bound_ctrl" if v == 0 || v == 1 => bound_ctrl = v == 1,
+                "fi" if v == 0 || v == 1 => fi = v == 1,
+                _ => return None,
+            }
+        }
+        let c = ctrl?;
+        let r = row_mask?;
+        let b = bank_mask?;
+        let valid_ctrl = matches!(
+            c,
+            0x00..=0xff
+                | 0x101..=0x10f
+                | 0x111..=0x11f
+                | 0x121..=0x12f
+                | 0x130
+                | 0x134
+                | 0x138
+                | 0x13c
+                | 0x140..=0x143
+                | 0x150..=0x15f
+        );
+        (valid_ctrl && (0..16).contains(&r) && (0..16).contains(&b)).then_some(DppControl {
+            ctrl: c as u32,
+            row_mask: r as u32,
+            bank_mask: b as u32,
+            bound_ctrl,
+            fi,
+        })
+    }
+
+    /// Decode the full-bank DPP row controls emitted by the table decoder.
+    pub fn dpp_rows(&self) -> Option<(u32, u32)> {
+        let d = self.dpp_control()?;
+        (d.bank_mask == 15
+            && !d.bound_ctrl
+            && !d.fi
+            && matches!(d.ctrl, 0x111..=0x11f | 0x142 | 0x143))
+        .then_some((d.ctrl, d.row_mask))
     }
 
     /// Returns integer `offset:N` value if present.
@@ -346,6 +423,9 @@ fn parse_instruction(
         return Ok(ParsedInstruction {
             mnemonic,
             operands,
+            op_neg: 0,
+            op_abs: 0,
+            op_sext: 0,
             mods,
             byte_offset,
             line,
@@ -353,8 +433,23 @@ fn parse_instruction(
         });
     }
 
+    let mut op_neg = 0u8;
+    let mut op_abs = 0u8;
+    let mut op_sext = 0u8;
+
     if !rest.is_empty() {
-        let comma_groups: Vec<&str> = rest.split(',').collect();
+        // op_sel lists contain commas that do not separate operands.
+        let mut depth = 0usize;
+        let comma_groups: Vec<&str> = rest
+            .split(|c| {
+                match c {
+                    '[' => depth += 1,
+                    ']' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                c == ',' && depth == 0
+            })
+            .collect();
         for (gi, group) in comma_groups.iter().enumerate() {
             let group = group.trim();
             if group.is_empty() {
@@ -362,7 +457,20 @@ fn parse_instruction(
             }
             let is_last = gi + 1 == comma_groups.len();
             if !is_last {
-                operands.push(parse_operand(group, line)?);
+                let (op, neg, abs, sext) = parse_operand_with_mods(group, line)?;
+                let idx = operands.len();
+                if idx < 8 {
+                    if neg {
+                        op_neg |= 1 << idx;
+                    }
+                    if abs {
+                        op_abs |= 1 << idx;
+                    }
+                    if sext {
+                        op_sext |= 1 << idx;
+                    }
+                }
+                operands.push(op);
             } else {
                 // The final comma-separated group may carry trailing whitespace-separated modifiers.
                 let tokens = split_tokens_preserving_brackets(group);
@@ -370,7 +478,20 @@ fn parse_instruction(
                     if let Some(m) = try_parse_mod(tok) {
                         mods.push(m);
                     } else if ti == 0 {
-                        operands.push(parse_operand(tok, line)?);
+                        let (op, neg, abs, sext) = parse_operand_with_mods(tok, line)?;
+                        let idx = operands.len();
+                        if idx < 8 {
+                            if neg {
+                                op_neg |= 1 << idx;
+                            }
+                            if abs {
+                                op_abs |= 1 << idx;
+                            }
+                            if sext {
+                                op_sext |= 1 << idx;
+                            }
+                        }
+                        operands.push(op);
                     } else {
                         // Remaining bare flag modifier (e.g. `offen`, `lds`, `nt`, `glc`, `slc`, `clamp`).
                         mods.push(ParsedMod::Flag(tok.to_ascii_lowercase()));
@@ -383,6 +504,9 @@ fn parse_instruction(
     Ok(ParsedInstruction {
         mnemonic,
         operands,
+        op_neg,
+        op_abs,
+        op_sext,
         mods,
         byte_offset,
         line,
@@ -460,20 +584,61 @@ fn try_parse_mod(tok: &str) -> Option<ParsedMod> {
     None
 }
 
-fn parse_operand(raw: &str, line: usize) -> Result<ParsedOperand, AsmError> {
-    let tok = raw.trim().trim_start_matches('-').trim_matches('|');
-    if tok.is_empty() {
+fn parse_operand_with_mods(
+    raw: &str,
+    line: usize,
+) -> Result<(ParsedOperand, bool, bool, bool), AsmError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return Err(AsmError {
             line,
             message: format!("empty operand in '{raw}'"),
         });
     }
 
-    if let Some(reg) = try_parse_reg(tok) {
-        return Ok(reg);
+    // Numeric literals (including negative integers/floats) must not set op_neg.
+    if let Some(v) = parse_int(trimmed) {
+        return Ok((ParsedOperand::Int(v), false, false, false));
+    }
+    if trimmed.parse::<f64>().is_ok() {
+        return Ok((
+            ParsedOperand::Float(trimmed.to_owned()),
+            false,
+            false,
+            false,
+        ));
     }
 
-    let lower = tok.to_ascii_lowercase();
+    let mut cur = trimmed;
+    let mut neg = false;
+    let mut abs = false;
+    let mut sext = false;
+
+    if let Some(rest) = cur.strip_prefix('-') {
+        neg = true;
+        cur = rest.trim();
+    }
+    if let Some(inner) = cur.strip_prefix("sext(").and_then(|s| s.strip_suffix(')')) {
+        sext = true;
+        cur = inner.trim();
+    }
+    if let Some(inner) = cur.strip_prefix('|').and_then(|s| s.strip_suffix('|')) {
+        abs = true;
+        cur = inner.trim();
+    }
+
+    if cur.is_empty() {
+        return Err(AsmError {
+            line,
+            message: format!("empty operand in '{raw}'"),
+        });
+    }
+
+    if let Some(reg) = try_parse_reg(cur) {
+        return Ok((reg, neg, abs, sext));
+    }
+
+    let lower = cur.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
         "m0" | "vcc"
@@ -488,19 +653,26 @@ fn parse_operand(raw: &str, line: usize) -> Result<ParsedOperand, AsmError> {
             | "flat_scratch"
             | "flat_scratch_lo"
             | "flat_scratch_hi"
+            | "xnack_mask"
+            | "xnack_mask_lo"
+            | "xnack_mask_hi"
+            | "vccz"
+            | "execz"
+            | "lds_direct"
+            | "shared_base"
     ) {
-        return Ok(ParsedOperand::Named(lower));
+        return Ok((ParsedOperand::Named(lower), neg, abs, sext));
     }
 
-    if let Some(v) = parse_int(raw.trim()) {
-        return Ok(ParsedOperand::Int(v));
+    if let Some(v) = parse_int(cur) {
+        return Ok((ParsedOperand::Int(v), neg, abs, sext));
     }
 
-    if raw.trim().parse::<f64>().is_ok() {
-        return Ok(ParsedOperand::Float(raw.trim().to_owned()));
+    if cur.parse::<f64>().is_ok() {
+        return Ok((ParsedOperand::Float(cur.to_owned()), neg, abs, sext));
     }
 
-    Ok(ParsedOperand::Symbol(tok.to_owned()))
+    Ok((ParsedOperand::Symbol(cur.to_owned()), neg, abs, sext))
 }
 
 fn try_parse_reg(tok: &str) -> Option<ParsedOperand> {

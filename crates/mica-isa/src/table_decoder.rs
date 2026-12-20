@@ -27,30 +27,30 @@ struct RawTable {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-struct RawOpEntry {
-    fam: String,
-    op: u16,
-    mnem: String,
-    lit: bool,
-    ops: Vec<RawOperand>,
+pub(crate) struct RawOpEntry {
+    pub(crate) fam: String,
+    pub(crate) op: u16,
+    pub(crate) mnem: String,
+    pub(crate) lit: bool,
+    pub(crate) ops: Vec<RawOperand>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
-struct RawOperand {
-    field: String,
-    dwords: u32,
+pub(crate) struct RawOperand {
+    pub(crate) field: String,
+    pub(crate) dwords: u32,
     #[allow(dead_code)]
-    out: bool,
+    pub(crate) out: bool,
     #[allow(dead_code)]
     #[serde(rename = "in")]
-    input: bool,
-    kind: String,
+    pub(crate) input: bool,
+    pub(crate) kind: String,
     #[allow(dead_code)]
-    fmt: String,
+    pub(crate) fmt: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Family {
+pub(crate) enum Family {
     Sopp,
     Sop1,
     Sopc,
@@ -74,7 +74,7 @@ enum Family {
 }
 
 impl Family {
-    fn from_str_tag(s: &str) -> Option<Self> {
+    pub(crate) fn from_str_tag(s: &str) -> Option<Self> {
         match s {
             "SOPP" => Some(Self::Sopp),
             "SOP1" => Some(Self::Sop1),
@@ -103,6 +103,8 @@ impl Family {
 
 struct TargetTable {
     by_key: HashMap<(Family, u16), RawOpEntry>,
+    by_mnem: HashMap<String, Vec<RawOpEntry>>,
+    e32_mnems: HashSet<String>,
     mnemonics: HashSet<String>,
 }
 
@@ -110,14 +112,28 @@ impl TargetTable {
     fn parse(json: &str) -> Self {
         let raw: RawTable = serde_json::from_str(json).expect("embedded ISA table JSON is valid");
         let mut by_key = HashMap::with_capacity(raw.ops.len());
+        let mut by_mnem: HashMap<String, Vec<RawOpEntry>> = HashMap::with_capacity(raw.ops.len());
+        let mut e32_mnems = HashSet::new();
         let mut mnemonics = HashSet::with_capacity(raw.ops.len());
         for entry in raw.ops {
             mnemonics.insert(entry.mnem.clone());
             if let Some(fam) = Family::from_str_tag(&entry.fam) {
+                if matches!(fam, Family::Vop1 | Family::Vop2 | Family::Vopc) {
+                    e32_mnems.insert(entry.mnem.clone());
+                }
+                by_mnem
+                    .entry(entry.mnem.clone())
+                    .or_default()
+                    .push(entry.clone());
                 by_key.insert((fam, entry.op), entry);
             }
         }
-        Self { by_key, mnemonics }
+        Self {
+            by_key,
+            by_mnem,
+            e32_mnems,
+            mnemonics,
+        }
     }
 
     fn get(&self, fam: Family, op: u16) -> Option<&RawOpEntry> {
@@ -132,6 +148,14 @@ fn table_for(target: Target) -> &'static TargetTable {
         Target::Gfx942 => GFX942.get_or_init(|| TargetTable::parse(GFX942_TABLE_JSON)),
         Target::Gfx950 => GFX950.get_or_init(|| TargetTable::parse(GFX950_TABLE_JSON)),
     }
+}
+
+pub(crate) fn lookup_entries(target: Target, mnem: &str) -> &'static [RawOpEntry] {
+    table_for(target)
+        .by_mnem
+        .get(mnem)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
 }
 
 /// Returns true if `norm_mnemonic` appears in the official AMD CDNA 3 or CDNA 4 ISA tables.
@@ -362,11 +386,15 @@ fn decode_sopc(
                 parts.push(txt);
             }
             "ssrc1" => {
-                let (ns, txt, used) =
-                    decode_ssrc_once(bytes, off, ssrc1, o.dwords, size, lit_consumed)?;
-                size = ns;
-                lit_consumed |= used;
-                parts.push(txt);
+                if o.kind == "OPR_SIMM4" {
+                    parts.push(format!("{ssrc1}"));
+                } else {
+                    let (ns, txt, used) =
+                        decode_ssrc_once(bytes, off, ssrc1, o.dwords, size, lit_consumed)?;
+                    size = ns;
+                    lit_consumed |= used;
+                    parts.push(txt);
+                }
             }
             _ => {}
         }
@@ -440,11 +468,15 @@ fn decode_sop2(
                 parts.push(txt);
             }
             "ssrc1" => {
-                let (ns, txt, used) =
-                    decode_ssrc_once(bytes, off, ssrc1, o.dwords, size, lit_consumed)?;
-                size = ns;
-                lit_consumed |= used;
-                parts.push(txt);
+                if o.kind == "OPR_SIMM4" {
+                    parts.push(format!("{ssrc1}"));
+                } else {
+                    let (ns, txt, used) =
+                        decode_ssrc_once(bytes, off, ssrc1, o.dwords, size, lit_consumed)?;
+                    size = ns;
+                    lit_consumed |= used;
+                    parts.push(txt);
+                }
             }
             _ => {}
         }
@@ -540,24 +572,31 @@ fn decode_vop1(
                     size += 4;
                     mnem.push_str("_dpp");
                     let vsrc0 = dpp & 0xFF;
-                    let ctrl = (dpp >> 8) & 0x1FF;
-                    let row_mask = (dpp >> 28) & 0xF;
-                    let bank_mask = (dpp >> 24) & 0xF;
-                    parts.push(fmt_reg('v', vsrc0, o.dwords));
-                    suffix_mods = format!(
-                        " dpp_ctrl:{ctrl:#x} row_mask:{row_mask:#x} bank_mask:{bank_mask:#x}"
-                    );
+                    let src0_neg = ((dpp >> 20) & 1) != 0;
+                    let src0_abs = ((dpp >> 21) & 1) != 0;
+                    parts.push(fmt_mod_operand(
+                        fmt_reg('v', vsrc0, o.dwords),
+                        src0_neg,
+                        src0_abs,
+                        false,
+                    ));
+                    suffix_mods = fmt_dpp_mods(dpp);
                 } else if src0 == 249 {
                     let sdwa = read_u32(bytes, off + size)?;
                     size += 4;
                     mnem.push_str("_sdwa");
                     let vsrc0 = sdwa & 0xFF;
                     let s0 = ((sdwa >> 23) & 1) != 0;
-                    if s0 {
-                        parts.push(fmt_inline_ssrc(vsrc0 as u8, o.dwords));
+                    let s0_sext = ((sdwa >> 19) & 1) != 0;
+                    let s0_neg = ((sdwa >> 20) & 1) != 0;
+                    let s0_abs = ((sdwa >> 21) & 1) != 0;
+                    let base = if s0 {
+                        fmt_inline_ssrc(vsrc0 as u8, o.dwords)
                     } else {
-                        parts.push(fmt_reg('v', vsrc0, o.dwords));
-                    }
+                        fmt_reg('v', vsrc0, o.dwords)
+                    };
+                    parts.push(fmt_mod_operand(base, s0_neg, s0_abs, s0_sext));
+                    suffix_mods = fmt_sdwa_mods(sdwa, false);
                 } else {
                     let is_acc = o.kind == "OPR_SRC_ACCVGPR";
                     let (ns, txt) = decode_vsrc9(bytes, off, src0, o.dwords, is_acc, size)?;
@@ -586,35 +625,70 @@ fn decode_vopc(
 
     let mut mnem = entry.mnem.clone();
     let mut size = 4usize;
+    let mut suffix_mods = String::new();
     let mut parts = Vec::with_capacity(entry.ops.len() + 1);
-    // Standard AMDGCN syntax includes explicit `vcc` destination on VOPC compares.
-    parts.push("vcc".to_owned());
+    let sdwa_word = if src0 == 249 {
+        let w = read_u32(bytes, off + size)?;
+        size += 4;
+        mnem.push_str("_sdwa");
+        Some(w)
+    } else {
+        None
+    };
+    if let Some(sdwa) = sdwa_word {
+        // SDWAB stores sdst in bits [14:8] (bit 15 selects sdst vs vcc).
+        if ((sdwa >> 15) & 1) != 0 {
+            parts.push(fmt_sdst(((sdwa >> 8) & 0x7F) as u8, 2));
+        } else {
+            parts.push("vcc".to_owned());
+        }
+    } else {
+        // Standard AMDGCN syntax includes explicit `vcc` destination on VOPC compares.
+        parts.push("vcc".to_owned());
+    }
 
     for o in &entry.ops {
         match o.field.as_str() {
             "src0" => {
-                if src0 == 249 {
-                    let sdwa = read_u32(bytes, off + size)?;
-                    size += 4;
-                    mnem.push_str("_sdwa");
+                if let Some(sdwa) = sdwa_word {
                     let vsrc0 = sdwa & 0xFF;
                     let s0 = ((sdwa >> 23) & 1) != 0;
-                    if s0 {
-                        parts.push(fmt_inline_ssrc(vsrc0 as u8, o.dwords));
+                    let s0_sext = ((sdwa >> 19) & 1) != 0;
+                    let s0_neg = ((sdwa >> 20) & 1) != 0;
+                    let s0_abs = ((sdwa >> 21) & 1) != 0;
+                    let base = if s0 {
+                        fmt_inline_ssrc(vsrc0 as u8, o.dwords)
                     } else {
-                        parts.push(fmt_reg('v', vsrc0, o.dwords));
-                    }
+                        fmt_reg('v', vsrc0, o.dwords)
+                    };
+                    parts.push(fmt_mod_operand(base, s0_neg, s0_abs, s0_sext));
+                    suffix_mods = fmt_sdwa_mods(sdwa, true);
                 } else {
                     let (ns, txt) = decode_vsrc9(bytes, off, src0, o.dwords, false, size)?;
                     size = ns;
                     parts.push(txt);
                 }
             }
-            "vsrc1" => parts.push(fmt_reg('v', vsrc1, o.dwords)),
+            "vsrc1" => {
+                if let Some(sdwa) = sdwa_word {
+                    let s1 = ((sdwa >> 31) & 1) != 0;
+                    let s1_sext = ((sdwa >> 27) & 1) != 0;
+                    let s1_neg = ((sdwa >> 28) & 1) != 0;
+                    let s1_abs = ((sdwa >> 29) & 1) != 0;
+                    let base = if s1 {
+                        fmt_inline_ssrc(vsrc1 as u8, o.dwords)
+                    } else {
+                        fmt_reg('v', vsrc1, o.dwords)
+                    };
+                    parts.push(fmt_mod_operand(base, s1_neg, s1_abs, s1_sext));
+                } else {
+                    parts.push(fmt_reg('v', vsrc1, o.dwords));
+                }
+            }
             _ => {}
         }
     }
-    Ok((size, join_mnem(&mnem, &parts)))
+    Ok((size, format!("{}{}", join_mnem(&mnem, &parts), suffix_mods)))
 }
 
 fn decode_vop2(
@@ -637,34 +711,71 @@ fn decode_vop2(
     let mut parts = Vec::with_capacity(entry.ops.len());
     let mut lit_already_read = false;
 
+    let mut dpp_word = None;
+    let mut sdwa_word = None;
+    if src0 == 250 {
+        dpp_word = Some(read_u32(bytes, off + size)?);
+        size += 4;
+        mnem.push_str("_dpp");
+    } else if src0 == 249 {
+        sdwa_word = Some(read_u32(bytes, off + size)?);
+        size += 4;
+        mnem.push_str("_sdwa");
+    }
+
     for o in &entry.ops {
         match o.field.as_str() {
             "vdst" => parts.push(fmt_reg('v', vdst, o.dwords)),
-            "vsrc1" => parts.push(fmt_reg('v', vsrc1, o.dwords)),
+            "vsrc1" => {
+                if let Some(dpp) = dpp_word {
+                    let s1_neg = ((dpp >> 22) & 1) != 0;
+                    let s1_abs = ((dpp >> 23) & 1) != 0;
+                    parts.push(fmt_mod_operand(
+                        fmt_reg('v', vsrc1, o.dwords),
+                        s1_neg,
+                        s1_abs,
+                        false,
+                    ));
+                } else if let Some(sdwa) = sdwa_word {
+                    let s1 = ((sdwa >> 31) & 1) != 0;
+                    let s1_sext = ((sdwa >> 27) & 1) != 0;
+                    let s1_neg = ((sdwa >> 28) & 1) != 0;
+                    let s1_abs = ((sdwa >> 29) & 1) != 0;
+                    let base = if s1 {
+                        fmt_inline_ssrc(vsrc1 as u8, o.dwords)
+                    } else {
+                        fmt_reg('v', vsrc1, o.dwords)
+                    };
+                    parts.push(fmt_mod_operand(base, s1_neg, s1_abs, s1_sext));
+                } else {
+                    parts.push(fmt_reg('v', vsrc1, o.dwords));
+                }
+            }
             "src0" => {
-                if src0 == 250 {
-                    let dpp = read_u32(bytes, off + size)?;
-                    size += 4;
-                    mnem.push_str("_dpp");
+                if let Some(dpp) = dpp_word {
                     let vsrc0 = dpp & 0xFF;
-                    let ctrl = (dpp >> 8) & 0x1FF;
-                    let row_mask = (dpp >> 28) & 0xF;
-                    let bank_mask = (dpp >> 24) & 0xF;
-                    parts.push(fmt_reg('v', vsrc0, o.dwords));
-                    suffix_mods = format!(
-                        " dpp_ctrl:{ctrl:#x} row_mask:{row_mask:#x} bank_mask:{bank_mask:#x}"
-                    );
-                } else if src0 == 249 {
-                    let sdwa = read_u32(bytes, off + size)?;
-                    size += 4;
-                    mnem.push_str("_sdwa");
+                    let s0_neg = ((dpp >> 20) & 1) != 0;
+                    let s0_abs = ((dpp >> 21) & 1) != 0;
+                    parts.push(fmt_mod_operand(
+                        fmt_reg('v', vsrc0, o.dwords),
+                        s0_neg,
+                        s0_abs,
+                        false,
+                    ));
+                    suffix_mods = fmt_dpp_mods(dpp);
+                } else if let Some(sdwa) = sdwa_word {
                     let vsrc0 = sdwa & 0xFF;
                     let s0 = ((sdwa >> 23) & 1) != 0;
-                    if s0 {
-                        parts.push(fmt_inline_ssrc(vsrc0 as u8, o.dwords));
+                    let s0_sext = ((sdwa >> 19) & 1) != 0;
+                    let s0_neg = ((sdwa >> 20) & 1) != 0;
+                    let s0_abs = ((sdwa >> 21) & 1) != 0;
+                    let base = if s0 {
+                        fmt_inline_ssrc(vsrc0 as u8, o.dwords)
                     } else {
-                        parts.push(fmt_reg('v', vsrc0, o.dwords));
-                    }
+                        fmt_reg('v', vsrc0, o.dwords)
+                    };
+                    parts.push(fmt_mod_operand(base, s0_neg, s0_abs, s0_sext));
+                    suffix_mods = fmt_sdwa_mods(sdwa, false);
                 } else {
                     if src0 == 255 {
                         lit_already_read = true;
@@ -717,6 +828,21 @@ fn decode_vop3(
         ));
     };
 
+    let abs_bits = (w0 >> 8) & 0x7;
+    let op_sel = (w0 >> 11) & 0xF;
+    let omod = (w1 >> 27) & 0x3;
+    let neg_bits = (w1 >> 29) & 0x7;
+    let is_bitop3 = entry.mnem == "v_bitop3_b16";
+    let is_permlane_swap = matches!(
+        entry.mnem.as_str(),
+        "v_permlane16_swap_b32" | "v_permlane32_swap_b32"
+    );
+
+    let mut mnem = entry.mnem.clone();
+    if tbl.e32_mnems.contains(&entry.mnem) {
+        mnem.push_str("_e64");
+    }
+
     let mut parts = Vec::with_capacity(entry.ops.len());
     for o in &entry.ops {
         match o.field.as_str() {
@@ -730,15 +856,72 @@ fn decode_vop3(
                 }
             }
             "sdst" if is_sd => parts.push(fmt_sdst(sdst, o.dwords)),
-            "src0" => parts.push(fmt_vop3_src(src0, o.dwords, o.kind == "OPR_SRC_ACCVGPR")),
-            "src1" => parts.push(fmt_vop3_src(src1, o.dwords, o.kind == "OPR_SRC_ACCVGPR")),
-            "src2" => parts.push(fmt_vop3_src(src2, o.dwords, o.kind == "OPR_SRC_ACCVGPR")),
+            "src0" | "src1" | "src2" => {
+                let (idx, code) = match o.field.as_str() {
+                    "src0" => (0, src0),
+                    "src1" => (1, src1),
+                    _ => (2, src2),
+                };
+                let base = fmt_vop3_src(code, o.dwords, o.kind == "OPR_SRC_ACCVGPR");
+                if is_sd || is_bitop3 {
+                    parts.push(base);
+                } else {
+                    parts.push(fmt_mod_operand(
+                        base,
+                        (neg_bits & (1 << idx)) != 0,
+                        (abs_bits & (1 << idx)) != 0,
+                        false,
+                    ));
+                }
+            }
             _ => {}
         }
     }
-    let mut text = join_mnem(&entry.mnem, &parts);
+    let mut text = join_mnem(&mnem, &parts);
+    if is_bitop3 {
+        let imm8 = (abs_bits & 7) | ((omod & 3) << 3) | ((neg_bits & 7) << 5);
+        text.push_str(&format!(" bitop3:{imm8:#x}"));
+    } else if is_permlane_swap {
+        if (op_sel & 2) != 0 {
+            text.push_str(" bound_ctrl:1");
+        }
+        let rest = op_sel & !2;
+        if rest != 0 {
+            text.push_str(&format!(
+                " op_sel:[{},{},{}]",
+                rest & 1,
+                (rest >> 1) & 1,
+                (rest >> 3) & 1
+            ));
+        }
+    } else if !is_sd && op_sel != 0 {
+        if entry.mnem == "v_cvt_scalef32_pk_bf16_fp8" || entry.mnem == "v_cvt_pk_fp8_f32" {
+            text.push_str(&format!(
+                " op_sel:[{},{},{}]",
+                op_sel & 1,
+                (op_sel >> 1) & 1,
+                (op_sel >> 3) & 1
+            ));
+        } else {
+            text.push_str(&format!(
+                " op_sel:[{},{},{},{}]",
+                op_sel & 1,
+                (op_sel >> 1) & 1,
+                (op_sel >> 2) & 1,
+                (op_sel >> 3) & 1
+            ));
+        }
+    }
     if clamp {
         text.push_str(" clamp");
+    }
+    if !is_sd && !is_bitop3 {
+        match omod {
+            1 => text.push_str(" mul:2"),
+            2 => text.push_str(" mul:4"),
+            3 => text.push_str(" div:2"),
+            _ => {}
+        }
     }
     Ok((8, text))
 }
@@ -776,26 +959,68 @@ fn try_decode_vop3px2(
 
     let vdst = w2 & 0xFF;
     let acc_cd = ((w2 >> 15) & 1) != 0;
+    let cbsz = (w2 >> 8) & 0x7;
     let src0 = (w3 & 0x1FF) as u16;
     let src1 = ((w3 >> 9) & 0x1FF) as u16;
     let src2 = ((w3 >> 18) & 0x1FF) as u16;
     let acc_ab = (w3 >> 27) & 0x3;
+    let blgp = (w3 >> 29) & 0x7;
     let scale_src0 = (w1 & 0x1FF) as u16;
     let scale_src1 = ((w1 >> 9) & 0x1FF) as u16;
+    let op_sel = (w0 >> 11) & 0x7;
+    let op_sel_hi = ((w1 >> 27) & 0x3) | (((w0 >> 14) & 1) << 2);
+
+    let scale_reg_count = |fmt: u32, fallback: u32| match fmt {
+        0 | 1 => 8,
+        2 | 3 => 6,
+        4 => 4,
+        _ => fallback,
+    };
 
     let mut parts = Vec::with_capacity(entry.ops.len());
     for o in &entry.ops {
         match o.field.as_str() {
             "vdst" => parts.push(fmt_reg(if acc_cd { 'a' } else { 'v' }, vdst, o.dwords)),
-            "src0" => parts.push(fmt_vop3_src(src0, o.dwords, (acc_ab & 1) != 0)),
-            "src1" => parts.push(fmt_vop3_src(src1, o.dwords, (acc_ab & 2) != 0)),
+            "src0" => parts.push(fmt_vop3_src(
+                src0,
+                scale_reg_count(cbsz, o.dwords),
+                (acc_ab & 1) != 0,
+            )),
+            "src1" => parts.push(fmt_vop3_src(
+                src1,
+                scale_reg_count(blgp, o.dwords),
+                (acc_ab & 2) != 0,
+            )),
             "src2" => parts.push(fmt_vop3_src(src2, o.dwords, acc_cd)),
             "scale_src0" => parts.push(fmt_vop3_src(scale_src0, o.dwords, false)),
             "scale_src1" => parts.push(fmt_vop3_src(scale_src1, o.dwords, false)),
             _ => {}
         }
     }
-    Ok(Some((16, join_mnem(&entry.mnem, &parts))))
+    let mut text = join_mnem(&entry.mnem, &parts);
+    if op_sel != 0 {
+        text.push_str(&format!(
+            " op_sel:[{},{},{}]",
+            op_sel & 1,
+            (op_sel >> 1) & 1,
+            (op_sel >> 2) & 1
+        ));
+    }
+    if op_sel_hi != 0 {
+        text.push_str(&format!(
+            " op_sel_hi:[{},{},{}]",
+            op_sel_hi & 1,
+            (op_sel_hi >> 1) & 1,
+            (op_sel_hi >> 2) & 1
+        ));
+    }
+    if cbsz != 0 {
+        text.push_str(&format!(" cbsz:{cbsz}"));
+    }
+    if blgp != 0 {
+        text.push_str(&format!(" blgp:{blgp}"));
+    }
+    Ok(Some((16, text)))
 }
 
 fn decode_vop3p(
@@ -850,7 +1075,59 @@ fn decode_vop3p(
             _ => {}
         }
     }
-    Ok((8, join_mnem(&entry.mnem, &parts)))
+    let mut text = join_mnem(&entry.mnem, &parts);
+    if is_mfma {
+        let cbsz = (w0 >> 8) & 0x7;
+        let abid = (w0 >> 11) & 0xF;
+        let blgp = (w1 >> 29) & 0x7;
+        if cbsz != 0 {
+            text.push_str(&format!(" cbsz:{cbsz}"));
+        }
+        if abid != 0 {
+            text.push_str(&format!(" abid:{abid}"));
+        }
+        if blgp != 0 {
+            text.push_str(&format!(" blgp:{blgp}"));
+        }
+    } else {
+        let neg_hi = (w0 >> 8) & 0x7;
+        let op_sel = (w0 >> 11) & 0x7;
+        let op_sel_hi = ((w1 >> 27) & 0x3) | (((w0 >> 14) & 1) << 2);
+        let neg_lo = (w1 >> 29) & 0x7;
+        if op_sel != 0 {
+            text.push_str(&format!(
+                " op_sel:[{},{},{}]",
+                op_sel & 1,
+                (op_sel >> 1) & 1,
+                (op_sel >> 2) & 1
+            ));
+        }
+        if op_sel_hi != 7 {
+            text.push_str(&format!(
+                " op_sel_hi:[{},{},{}]",
+                op_sel_hi & 1,
+                (op_sel_hi >> 1) & 1,
+                (op_sel_hi >> 2) & 1
+            ));
+        }
+        if neg_lo != 0 {
+            text.push_str(&format!(
+                " neg_lo:[{},{},{}]",
+                neg_lo & 1,
+                (neg_lo >> 1) & 1,
+                (neg_lo >> 2) & 1
+            ));
+        }
+        if neg_hi != 0 {
+            text.push_str(&format!(
+                " neg_hi:[{},{},{}]",
+                neg_hi & 1,
+                (neg_hi >> 1) & 1,
+                (neg_hi >> 2) & 1
+            ));
+        }
+    }
+    Ok((8, text))
 }
 
 fn decode_ds(
@@ -1128,6 +1405,86 @@ fn read_u32(bytes: &[u8], off: usize) -> Result<u32, CodecError> {
         .ok_or_else(|| CodecError::new(Some(off), "truncated instruction stream"))
 }
 
+fn fmt_mod_operand(base: String, neg: bool, abs: bool, sext: bool) -> String {
+    let mut s = base;
+    if abs {
+        s = format!("|{s}|");
+    }
+    if sext {
+        s = format!("sext({s})");
+    }
+    if neg {
+        s = format!("-{s}");
+    }
+    s
+}
+
+fn fmt_dpp_mods(dpp: u32) -> String {
+    let ctrl = (dpp >> 8) & 0x1FF;
+    let row_mask = (dpp >> 28) & 0xF;
+    let bank_mask = (dpp >> 24) & 0xF;
+    let bound_ctrl = ((dpp >> 19) & 1) != 0;
+    let fi = ((dpp >> 18) & 1) != 0;
+    let mut s = format!(" dpp_ctrl:{ctrl:#x} row_mask:{row_mask:#x} bank_mask:{bank_mask:#x}");
+    if bound_ctrl {
+        s.push_str(" bound_ctrl:1");
+    }
+    if fi {
+        s.push_str(" fi:1");
+    }
+    s
+}
+
+fn sdwa_sel_name(code: u32) -> &'static str {
+    match code & 7 {
+        0 => "BYTE_0",
+        1 => "BYTE_1",
+        2 => "BYTE_2",
+        3 => "BYTE_3",
+        4 => "WORD_0",
+        5 => "WORD_1",
+        6 => "DWORD",
+        _ => "SEL_7",
+    }
+}
+
+fn sdwa_unused_name(code: u32) -> &'static str {
+    match code & 3 {
+        0 => "UNUSED_PAD",
+        1 => "UNUSED_SEXT",
+        2 => "UNUSED_PRESERVE",
+        _ => "UNUSED_3",
+    }
+}
+
+fn fmt_sdwa_mods(sdwa: u32, is_vopc: bool) -> String {
+    let mut s = String::new();
+    if !is_vopc {
+        let clamp = ((sdwa >> 13) & 1) != 0;
+        let omod = (sdwa >> 14) & 3;
+        if clamp {
+            s.push_str(" clamp");
+        }
+        match omod {
+            1 => s.push_str(" mul:2"),
+            2 => s.push_str(" mul:4"),
+            3 => s.push_str(" div:2"),
+            _ => {}
+        }
+        s.push_str(&format!(
+            " dst_sel:{} dst_unused:{}",
+            sdwa_sel_name((sdwa >> 8) & 7),
+            sdwa_unused_name((sdwa >> 11) & 3)
+        ));
+    }
+    s.push_str(&format!(
+        " src0_sel:{} src1_sel:{}",
+        sdwa_sel_name((sdwa >> 16) & 7),
+        sdwa_sel_name((sdwa >> 24) & 7)
+    ));
+    s
+}
+
 fn join_mnem(mnem: &str, operands: &[String]) -> String {
     if operands.is_empty() {
         mnem.to_owned()
@@ -1200,6 +1557,7 @@ fn fmt_inline_ssrc(code: u8, dwords: u32) -> String {
         246 => "4.0".to_owned(),
         247 => "-4.0".to_owned(),
         248 => "0.15915494".to_owned(),
+        235 => "shared_base".to_owned(),
         251 => "vccz".to_owned(),
         252 => "execz".to_owned(),
         253 => "scc".to_owned(),

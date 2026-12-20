@@ -93,6 +93,24 @@ pub struct OpSpec {
 }
 
 impl OpSpec {
+    /// Waits for a dependent VALU, matrix A/B, or overlapping C respectively.
+    /// CDNA3 (`gfx942`) and CDNA4 (`gfx950`) ISA "Manually Inserted Wait States" XDL rows.
+    /// Leave SGEMM (`*_f32`) and unknown opcodes on the existing model until specified here.
+    pub fn matrix_waits(&self, target: Target) -> (u32, u32, u32) {
+        if target == Target::Gfx950 && self.is_mfma() && !self.mnemonic.ends_with("_f32") {
+            match self.mfma_passes {
+                4 => return (8, 8, 6),
+                8 => return (12, 12, 10),
+                _ => {}
+            }
+        }
+        (
+            self.mfma_to_valu_states.into(),
+            self.mfma_to_mfma_ab_states.into(),
+            self.mfma_to_mfma_c_states.into(),
+        )
+    }
+
     /// Returns true if the instruction is supported on `target`.
     pub const fn supported_on(self, target: Target) -> bool {
         !self.gfx950_only || matches!(target, Target::Gfx950)
@@ -383,6 +401,7 @@ pub const OP_TABLE: &[OpSpec] = &[
     valu("v_writelane_b32", false, false),
     valu("v_cvt_f32_i32", false, false),
     valu("v_cvt_f32_u32", false, false),
+    valu("v_cvt_f32_f16", false, false),
     valu("v_cvt_i32_f32", false, true),
     valu("v_rndne_f32", false, false),
     valu("v_cvt_pkrtz_f16_f32", false, true),
@@ -392,25 +411,28 @@ pub const OP_TABLE: &[OpSpec] = &[
     valu("v_cvt_pk_bf8_f32", false, false),
     valu("v_add_lshl_u32", false, false),
     // --- Matrix FMA (CDNA 3 & CDNA 4 XDLOPs) ---
-    // Wait-state latencies follow CDNA3/CDNA4 ISA Table "Manually Inserted Wait States":
-    // 4-pass (16x16x16 / 16x16x32): 5 states to VALU, 4 states to dependent MFMA A/B, 2 states to C.
-    // 8-pass (32x32x8 / 32x32x16): 9 states to VALU, 8 states to dependent MFMA A/B, 4 states to C.
-    mfma("v_mfma_f32_16x16x16_bf16", 4, 5, 4, 2, false),
-    mfma("v_mfma_f32_16x16x16_f16", 4, 5, 4, 2, false),
-    mfma("v_mfma_f32_32x32x8_bf16", 8, 9, 8, 4, false),
-    mfma("v_mfma_f32_32x32x8_f16", 8, 9, 8, 4, false),
-    mfma("v_mfma_f32_16x16x32_fp8_fp8", 4, 5, 4, 2, false),
-    mfma("v_mfma_f32_32x32x16_fp8_fp8", 8, 9, 8, 4, false),
-    mfma("v_mfma_i32_16x16x32_i8", 4, 5, 4, 2, false),
-    mfma("v_mfma_i32_32x32x16_i8", 8, 9, 8, 4, false),
+    // Base wait-state latencies follow CDNA3 (gfx942) ISA Table "Manually Inserted Wait States":
+    // 4-pass: 7 states to VALU, 7 states to dependent MFMA A/B, 5 states to overlapping C.
+    // 8-pass: 11 states to VALU, 11 states to dependent MFMA A/B, 9 states to overlapping C.
+    // `matrix_waits(Target::Gfx950)` promotes non-FP32 XDL forms to (8, 8, 6) / (12, 12, 10).
+    mfma("v_mfma_f32_16x16x16_bf16", 4, 7, 7, 5, false),
+    mfma("v_mfma_f32_16x16x16_f16", 4, 7, 7, 5, false),
+    mfma("v_mfma_f32_32x32x8_bf16", 8, 11, 11, 9, false),
+    mfma("v_mfma_f32_32x32x8_f16", 8, 11, 11, 9, false),
+    mfma("v_mfma_f32_16x16x32_fp8_fp8", 4, 7, 7, 5, false),
+    mfma("v_mfma_f32_32x32x16_fp8_fp8", 8, 11, 11, 9, false),
+    mfma("v_mfma_i32_16x16x32_i8", 4, 7, 7, 5, false),
+    mfma("v_mfma_i32_32x32x16_i8", 8, 11, 11, 9, false),
     mfma("v_mfma_f32_16x16x4_f32", 4, 5, 4, 2, false),
     // CDNA 4 doubled-K & MX-scaled MFMA forms:
-    mfma("v_mfma_f32_16x16x32_bf16", 4, 5, 4, 2, true),
-    mfma("v_mfma_f32_32x32x16_bf16", 8, 9, 8, 4, true),
-    mfma("v_mfma_f32_16x16x128_f8f6f4", 4, 5, 4, 2, true),
-    mfma("v_mfma_f32_32x32x64_f8f6f4", 8, 9, 8, 4, true),
-    mfma("v_mfma_scale_f32_16x16x128_f8f6f4", 4, 5, 4, 2, true),
-    mfma("v_mfma_scale_f32_32x32x64_f8f6f4", 8, 9, 8, 4, true),
+    mfma("v_mfma_f32_16x16x32_f16", 4, 7, 7, 5, true),
+    mfma("v_mfma_f32_32x32x16_f16", 8, 11, 11, 9, true),
+    mfma("v_mfma_f32_16x16x32_bf16", 4, 7, 7, 5, true),
+    mfma("v_mfma_f32_32x32x16_bf16", 8, 11, 11, 9, true),
+    mfma("v_mfma_f32_16x16x128_f8f6f4", 4, 7, 7, 5, true),
+    mfma("v_mfma_f32_32x32x64_f8f6f4", 8, 11, 11, 9, true),
+    mfma("v_mfma_scale_f32_16x16x128_f8f6f4", 4, 7, 7, 5, true),
+    mfma("v_mfma_scale_f32_32x32x64_f8f6f4", 8, 11, 11, 9, true),
 ];
 
 /// Strips standard AMDGCN encoding suffixes (`_e32`, `_e64`, `_dpp`, `_sdwa`) to canonicalize a mnemonic.
@@ -491,10 +513,10 @@ fn classify_xml_mnemonic(norm: &str, has_lds_mod: bool) -> &'static OpSpec {
     static FALLBACK_SCRATCH_STORE: OpSpec =
         base_op("<scratch_store>", OpClass::ScratchStore, WaitQueue::Vmcnt);
     static FALLBACK_SMEM: OpSpec = base_op("<smem>", OpClass::Smem, WaitQueue::Lgkmcnt);
-    static FALLBACK_MFMA_4: OpSpec = mfma("<mfma_4p>", 4, 5, 4, 2, false);
-    static FALLBACK_MFMA_8: OpSpec = mfma("<mfma_8p>", 8, 9, 8, 4, false);
-    static FALLBACK_MFMA_4_950: OpSpec = mfma("<mfma_4p_950>", 4, 5, 4, 2, true);
-    static FALLBACK_MFMA_8_950: OpSpec = mfma("<mfma_8p_950>", 8, 9, 8, 4, true);
+    static FALLBACK_MFMA_4: OpSpec = mfma("<mfma_4p>", 4, 7, 7, 5, false);
+    static FALLBACK_MFMA_8: OpSpec = mfma("<mfma_8p>", 8, 11, 11, 9, false);
+    static FALLBACK_MFMA_4_950: OpSpec = mfma("<mfma_4p_950>", 4, 7, 7, 5, true);
+    static FALLBACK_MFMA_8_950: OpSpec = mfma("<mfma_8p_950>", 8, 11, 11, 9, true);
     static FALLBACK_BRANCH: OpSpec = base_op("<branch>", OpClass::Branch, WaitQueue::None);
     static FALLBACK_ENDPGM: OpSpec = base_op("<endpgm>", OpClass::Endpgm, WaitQueue::None);
     static FALLBACK_SALU: OpSpec = salu("<salu>", false, false, false);
@@ -614,5 +636,30 @@ mod tests {
         let op = lookup_op("v_mfma_f32_16x16x128_f8f6f4", false).unwrap();
         assert!(!op.supported_on(Target::Gfx942));
         assert!(op.supported_on(Target::Gfx950));
+    }
+
+    #[test]
+    fn mfma_wait_states_match_cdna3_and_cdna4() {
+        for name in [
+            "v_mfma_f32_16x16x16_bf16",
+            "v_mfma_f32_16x16x32_fp8_fp8",
+            "v_mfma_i32_16x16x32_i8",
+        ] {
+            let op = lookup_op(name, false).unwrap();
+            assert_eq!(op.matrix_waits(Target::Gfx942), (7, 7, 5), "{name}");
+            assert_eq!(op.matrix_waits(Target::Gfx950), (8, 8, 6), "{name}");
+        }
+        for name in [
+            "v_mfma_f32_32x32x8_bf16",
+            "v_mfma_f32_32x32x16_fp8_fp8",
+            "v_mfma_i32_32x32x16_i8",
+        ] {
+            let op = lookup_op(name, false).unwrap();
+            assert_eq!(op.matrix_waits(Target::Gfx942), (11, 11, 9), "{name}");
+            assert_eq!(op.matrix_waits(Target::Gfx950), (12, 12, 10), "{name}");
+        }
+        let sgemm = lookup_op("v_mfma_f32_16x16x4_f32", false).unwrap();
+        assert_eq!(sgemm.matrix_waits(Target::Gfx942), (5, 4, 2));
+        assert_eq!(sgemm.matrix_waits(Target::Gfx950), (5, 4, 2));
     }
 }
