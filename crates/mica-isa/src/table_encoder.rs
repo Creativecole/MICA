@@ -1529,12 +1529,17 @@ fn encode_vop3p_mfma(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<
             },
             "src0" | "src1" => {
                 let slot = if o.field == "src0" { 0 } else { 1 };
+                let expected = if entry.mnem.ends_with("_f8f6f4") {
+                    super::mx_width(if slot == 0 { cbsz } else { blgp }, o.dwords)
+                } else {
+                    o.dwords
+                };
                 match op {
                     ParsedOperand::Reg {
                         file: RegFile::A,
                         start,
                         count,
-                    } if u32::from(*count) == o.dwords => {
+                    } if u32::from(*count) == expected => {
                         src_words[slot] = 256 + *start;
                         acc_ab |= 1 << slot;
                     }
@@ -1542,7 +1547,7 @@ fn encode_vop3p_mfma(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<
                         file: RegFile::V,
                         start,
                         count,
-                    } if u32::from(*count) == o.dwords => {
+                    } if u32::from(*count) == expected => {
                         src_words[slot] = 256 + *start;
                     }
                     _ => {
@@ -1624,13 +1629,6 @@ fn encode_vop3px2(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>
         }
     }
 
-    let scale_reg_count = |fmt: u32, fallback: u32| match fmt {
-        0 | 1 => 8,
-        2 | 3 => 6,
-        4 => 4,
-        _ => fallback,
-    };
-
     let mut vdst = 0u8;
     let mut acc_cd = 0u32;
     let mut acc_ab = 0u32;
@@ -1663,7 +1661,7 @@ fn encode_vop3px2(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>
             },
             "src0" | "src1" => {
                 let is_s0 = o.field == "src0";
-                let need = scale_reg_count(if is_s0 { cbsz } else { blgp }, o.dwords);
+                let need = super::mx_width(if is_s0 { cbsz } else { blgp }, o.dwords);
                 let code = match op {
                     ParsedOperand::Reg {
                         file: RegFile::A,
