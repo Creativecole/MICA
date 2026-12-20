@@ -169,6 +169,45 @@ pub fn emulate_with_trace(
     buffers: &mut [Vec<u8>],
     config: Option<TraceConfig>,
 ) -> Result<Report, String> {
+    execute(image, symbol, groups, args, buffers, config, false)
+}
+
+/// Optionally replay the launch against private buffers in the opposite wave order.
+/// Commit only if both memory schedules produce identical bytes.
+pub fn emulate_checked(
+    image: &[u8],
+    symbol: &str,
+    groups: (u32, u32, u32),
+    args: &[(bool, u32)],
+    buffers: &mut [Vec<u8>],
+    config: Option<TraceConfig>,
+    check_async: bool,
+) -> Result<Report, String> {
+    if !check_async {
+        return emulate_with_trace(image, symbol, groups, args, buffers, config);
+    }
+    let mut baseline = buffers.to_vec();
+    let mut alternate = baseline.clone();
+    let report = execute(image, symbol, groups, args, &mut baseline, config, false)?;
+    execute(image, symbol, groups, args, &mut alternate, None, true)?;
+    for (i, (a, b)) in baseline.iter().zip(alternate).enumerate() {
+        if let Some(byte) = a.iter().zip(&b).position(|(x, y)| x != y) {
+            return Err(format!("async replay differs at buffer {i} byte {byte}"));
+        }
+    }
+    buffers.swap_with_slice(&mut baseline);
+    Ok(report)
+}
+
+fn execute(
+    image: &[u8],
+    symbol: &str,
+    groups: (u32, u32, u32),
+    args: &[(bool, u32)],
+    buffers: &mut [Vec<u8>],
+    config: Option<TraceConfig>,
+    alternate: bool,
+) -> Result<Report, String> {
     if groups.0 == 0 || groups.1 == 0 || groups.2 == 0 {
         return Err("empty grid".into());
     }
@@ -207,9 +246,10 @@ pub fn emulate_with_trace(
     if desc.lds_bytes > obj.target.spec().lds_bytes_per_cu {
         return Err("LDS exceeds target limit".into());
     }
-    for z in 0..groups.2 {
-        for y in 0..groups.1 {
-            for x in 0..groups.0 {
+    let order = |n: u32| (0..n).map(move |i| if alternate { n - 1 - i } else { i });
+    for z in order(groups.2) {
+        for y in order(groups.1) {
+            for x in order(groups.0) {
                 let mut lds = vec![None; desc.lds_bytes as usize / 4];
                 let mut waves: Vec<_> = (0..wg)
                     .step_by(64)
@@ -223,6 +263,7 @@ pub fn emulate_with_trace(
                             (wg - base).min(64),
                             desc.agpr_count as usize,
                         );
+                        wave.pending = alternate.then(Default::default);
                         wave.fp = wave::FpMode {
                             denorm: desc.float_denorm_mode & 3,
                             rounding: desc.float_round_mode & 3,
@@ -230,10 +271,15 @@ pub fn emulate_with_trace(
                         wave
                     })
                     .collect();
+                if alternate {
+                    waves.reverse();
+                }
                 report.waves += waves.len() as u64;
                 loop {
                     let mut waiting = 0;
+                    let count = waves.len();
                     for (id, w) in waves.iter_mut().enumerate() {
+                        let id = if alternate { count - 1 - id } else { id };
                         let selected = config
                             .as_ref()
                             .filter(|c| c.group == (x, y) && c.group_z == z && c.wave == id);

@@ -49,10 +49,11 @@ class CompiledKernel:
         return bytes(_native.emit_code_object_bytes(self._artifact_json))
 
     def emulate(
-        self, *, grid: tuple[int, int, int], args: Sequence[Any], trace: TraceConfig | bool = False
+        self, *, grid: tuple[int, int, int], args: Sequence[Any], trace: TraceConfig | bool = False,
+        check_async: bool = False,
     ) -> dict[str, Any]:
         """Execute the emitted machine code on the CPU and return wave and memory counts."""
-        return emulate_co(self.emit_co(), symbol=self.name, grid=grid, args=args, trace=trace)
+        return emulate_co(self.emit_co(), symbol=self.name, grid=grid, args=args, trace=trace, check_async=check_async)
 
     def emit_llvm(self) -> bytes:
         """Assemble and link with an AMDGPU-enabled LLVM toolchain on PATH."""

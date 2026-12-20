@@ -1,5 +1,6 @@
 mod global;
 mod matrix;
+mod memory;
 mod vector;
 use super::{Report, KERNARG};
 use mica_isa::{asm::RegFile, ParsedInstruction, ParsedMod, ParsedOperand as Op};
@@ -238,6 +239,7 @@ pub(super) struct Wave {
     vcc: [Word; 2],
     scc: Option<bool>,
     gpr_idx: Option<(u8, u8)>,
+    pub(super) pending: Option<memory::PendingMemory>,
     vm: VecDeque<VmOp>,
     ds_reads: VecDeque<(std::ops::Range<usize>, u64, RegFile)>,
     ds_writes: Vec<(usize, LdsWord)>,
@@ -283,6 +285,7 @@ impl Wave {
             vcc: [Word::Undefined; 2],
             scc: None,
             gpr_idx: None,
+            pending: None,
             vm: VecDeque::new(),
             ds_reads: VecDeque::new(),
             ds_writes: Vec::new(),
@@ -446,6 +449,9 @@ impl Wave {
             "buffer_store_dwordx4" => (false, 4, 4),
             _ => return Err("unsupported MUBUF instruction".into()),
         };
+        if !load {
+            self.begin_store();
+        }
         let dma = i.has_lds_mod();
         if dma && op != "buffer_load_dword" {
             return Err("unsupported VM-to-LDS instruction".into());
@@ -558,12 +564,16 @@ impl Wave {
                     }
                     report.loads += 1;
                 } else if let Some((file, d)) = data {
-                    dst.copy_from_slice(&self.vectors(file)[d + j][lane].read()?.to_le_bytes());
+                    let bits = self.vectors(file)[d + j][lane].read()?;
+                    self.store(index as usize, addr, dst, bits)?;
                     report.stores += 1;
                 }
             }
         }
         if dma {
+            for &(index, _) in &writes {
+                self.check_dma(index)?;
+            }
             let offsets: [u32; 64] = std::array::from_fn(|l| ((start + l) * 4) as u32);
             report.record_lds(
                 "buffer_load_dword_lds",
@@ -624,6 +634,11 @@ impl Wave {
             .transpose()?;
         let mut offsets = [0; 64];
         let mut result = [[LdsWord::Value(0); 4]; 64];
+        if dst.is_some() {
+            if let Some(mem) = &mut self.pending {
+                mem.begin_read();
+            }
+        }
         for lane in self.active() {
             let value = &mut result[lane];
             let byte = self.v[addr][lane].read()?.wrapping_add(offset);
@@ -639,6 +654,7 @@ impl Wave {
             if byte % 4 != 0 || index + width > lds.len() {
                 return Err(format!("lane {lane}: invalid LDS address {byte}"));
             }
+            self.check_ds(index, width)?;
             if let Some((file, s)) = src {
                 for j in 0..width {
                     let val = match self.vectors(file)[s + j][lane].read_or_poison()? {
@@ -649,6 +665,9 @@ impl Wave {
                 }
             } else {
                 for (j, word) in value.iter_mut().take(width).enumerate() {
+                    if let Some(mem) = &mut self.pending {
+                        mem.read(index + j);
+                    }
                     *word = match self.local.get(&(index + j)).copied() {
                         Some(w) => w,
                         None => match lds[index + j] {
@@ -818,7 +837,8 @@ impl Wave {
             return Err("unsupported source modifier".into());
         }
         match (op, i.operands.as_slice()) {
-            ("s_endpgm", []) | ("s_nop", [Op::Int(_)]) => {}
+            ("s_endpgm", []) => self.retire_vm(0, buffers),
+            ("s_nop", [Op::Int(_)]) => {}
             ("s_set_gpr_idx_on", [src, Op::Int(mode)]) => {
                 if *mode != 8 {
                     return Err("unsupported GPR index mode".into());
@@ -845,6 +865,9 @@ impl Wave {
                     {
                         return Err("partial LGKM wait requires DS reads only".into());
                     }
+                    if let Some(mem) = &mut self.pending {
+                        mem.retire_lgkm(n as usize);
+                    }
                     // Each DS read issues once, including two-dword destinations.
                     while self.ds_reads.len() > usize::from(n) {
                         if let Some((range, mask, file)) = self.ds_reads.pop_front() {
@@ -853,13 +876,7 @@ impl Wave {
                     }
                 }
                 if let Some(n) = vm {
-                    while self.vm.len() > usize::from(n) {
-                        match self.vm.pop_front() {
-                            Some(VmOp::Load(range, mask, file)) => self.retire(range, mask, file),
-                            Some(VmOp::ToLds(words)) => self.local.extend(words),
-                            _ => {}
-                        }
-                    }
+                    self.retire_vm(n as usize, buffers);
                 }
             }
             ("s_barrier", []) => {
@@ -902,6 +919,9 @@ impl Wave {
                             return Err("partial scalar dword".into());
                         }
                         let start = base_lo as usize + pos;
+                        if let Some(m) = &mut self.pending {
+                            m.scalar_load(index as usize, start)?;
+                        }
                         let data = mem
                             .get(start..start + 4)
                             .ok_or("scalar buffer out of bounds")?;
@@ -942,6 +962,9 @@ impl Wave {
                     let mem = buffers.get(index).ok_or("unmapped SMEM buffer")?;
                     for j in 0..usize::from(n) {
                         let at = start + j * 4;
+                        if let Some(m) = &mut self.pending {
+                            m.scalar_load(index, at)?;
+                        }
                         let bytes = mem
                             .get(at..at + 4)
                             .ok_or("SMEM global load out of bounds")?;

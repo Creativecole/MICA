@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import struct
+from functools import partial
 from pathlib import Path
 from urllib.request import urlopen
 
@@ -637,6 +638,7 @@ def main() -> int:
     parser.add_argument("--download", action="store_true")
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--trace", action="store_true")
+    parser.add_argument("--check-async", action="store_true", help="replay with deferred stores and reversed wave order")
     parser.add_argument("-o", "--output", type=Path)
     args = parser.parse_args()
     summary = run_suite(
@@ -645,7 +647,9 @@ def main() -> int:
         download=args.download,
         seed=args.seed,
         trace=args.trace,
+        execute=partial(emulate_co, check_async=args.check_async),
     )
+    summary.update(check_async=args.check_async, seed=args.seed)
     text = json.dumps(summary, indent=2)
     if args.output:
         args.output.write_text(text)

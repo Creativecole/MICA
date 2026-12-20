@@ -24,12 +24,14 @@ class TraceConfig:
 
 def emulate_co(
     image: bytes, *, symbol: str, grid: tuple[int, int, int], args: Sequence[Any],
-    trace: TraceConfig | bool = False,
+    trace: TraceConfig | bool = False, check_async: bool = False,
 ) -> dict[str, Any]:
     """Execute an X, XY or XYZ grid with writable contiguous buffers and raw u32 scalars.
 
     Buffer writes are committed only after successful execution. Identical views
     share device storage. Partially overlapping views are unsupported.
+    check_async replays in reverse workgroup and wave order with delayed
+    stores and checks cross-queue aliases. It samples two schedules.
     """
     groups, y, z = map(operator.index, grid)
     if not 0 < groups < 2**32 or not 0 < y <= 65535 or not 0 < z <= 65535:
@@ -65,7 +67,7 @@ def emulate_co(
         trace = TraceConfig()
     config = None if trace is False else json.dumps(asdict(trace))
     report, updated = _native.emulate_co(
-        image, symbol, (groups, y, z), packed, [bytes(b) for b in buffers], config
+        image, symbol, (groups, y, z), packed, [bytes(b) for b in buffers], config, check_async
     )
     for view, data in zip(buffers, updated, strict=True):
         view[:] = data

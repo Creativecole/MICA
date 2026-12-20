@@ -6,6 +6,7 @@ import argparse
 from dataclasses import dataclass
 import hashlib
 import json
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -149,6 +150,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--hardware", action="store_true", help="require native ROCm execution")
     parser.add_argument("--trace", action="store_true")
+    parser.add_argument("--check-async", action="store_true", help="replay with deferred stores and reversed wave order")
     parser.add_argument("--group", nargs=2, type=int, default=(0, 0))
     parser.add_argument("--wave", type=int, default=0)
     parser.add_argument("--lane", type=int, default=0)
@@ -156,14 +158,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-o", "--output", type=Path)
     args = parser.parse_args(argv)
     trace = TraceConfig(tuple(args.group), args.wave, args.lane, args.limit) if args.trace else False
+    execute = partial(emulate_co, check_async=args.check_async)
     results = []
     for name in (args.kernel,) if args.kernel else KERNELS:
         try:
-            results.append(run_case(name, args.target, args.seed, gpu=args.hardware, trace=trace))
+            results.append(run_case(name, args.target, args.seed, gpu=args.hardware, trace=trace, execute=execute))
         except (ImportError, OSError, RuntimeError, ValueError) as exc:
             results.append(dict(kernel=name, target=args.target, passed=False, error=str(exc)))
     passed = all(r["passed"] for r in results)
-    text = json.dumps(dict(passed=passed, hardware_requested=args.hardware, results=results),
+    text = json.dumps(dict(passed=passed, hardware_requested=args.hardware, check_async=args.check_async, results=results),
                       allow_nan=False, indent=2)
     if args.output:
         args.output.write_text(text + "\n", encoding="utf-8")
