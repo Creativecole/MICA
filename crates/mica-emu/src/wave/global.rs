@@ -18,6 +18,9 @@ impl Wave {
             "global_store_dword" => (false, 1, 4),
             _ => return Err("unsupported GLOBAL access".into()),
         };
+        if !load {
+            self.begin_store();
+        }
         let (addr, data) = if load { (b, a) } else { (a, b) };
         let d = reg(data, RegFile::V, width)?;
         let imm = i.offset_mod().unwrap_or(0);
@@ -57,7 +60,7 @@ impl Wave {
                     }
                     report.loads += u64::from(width);
                 } else {
-                    slice.copy_from_slice(&self.v[d][lane].read()?.to_le_bytes()[..bytes]);
+                    self.store(index as usize, start, slice, self.v[d][lane].read()?)?;
                     report.stores += 1;
                 }
             }
@@ -100,7 +103,7 @@ impl Wave {
                 }
                 report.loads += u64::from(width);
             } else {
-                slice.copy_from_slice(&self.v[d][lane].read()?.to_le_bytes()[..bytes]);
+                self.store(index as usize, start, slice, self.v[d][lane].read()?)?;
                 report.stores += 1;
             }
         }
