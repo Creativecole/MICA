@@ -40,7 +40,7 @@ def test_external_oracle():
     assert rnd["runs"] == 18
     assert rnd["passed"], [(r["name"], r["target"], r["outputs"], r["thin"]) for r in rnd["results"] if not r["passed"]]
     probe_rows = list(probes())
-    assert len(probe_rows) == 22
+    assert len(probe_rows) == 42
     for probe in probe_rows:
         if probe["removed"]:
             assert probe["mica_detected"] and probe["thin_detected"]

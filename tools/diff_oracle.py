@@ -185,6 +185,7 @@ def probes():
                                          else bool(oracle.get("hazards")) if oracle["status"] == "OK" else None)
                 yield case
         yield from _pa_probes(target)
+        yield from matrix_probes(target)
 
 
 def _patch_gemm_probe(target, body, args):
@@ -244,6 +245,11 @@ s_endpgm"""
         row["op"] = op
         yield row
 
+        bf8_body = body.replace("v_cvt_pk_fp8_f32", "v_cvt_pk_bf8_f32")
+        row = _patch_gemm_probe(target, bf8_body, (x_fp8, y_fp8, z_u32, 64, 64, 1, 64))
+        row["op"] = op.replace("fp8", "bf8")
+        yield row
+
     f16_vals = np.array([
         0x0000, 0x8000, 0x3c00, 0xbc00, 0x0001, 0x03ff, 0x0400,
         0x7bff, 0x7c00, 0xfc00, 0x7e00, 0x7c01, 0xfe01, 0xffff, 0x12343c00,
@@ -295,6 +301,51 @@ s_endpgm"""
     row = _patch_gemm_probe(target, body_global, (x_data, z_u32.copy(), z_u32.copy(), 64, 64, 1, 64))
     row["op"] = "global_off_carry"
     yield row
+
+
+def matrix_probes(target):
+    """Compare packed matrix inputs with distinct lanes, halves and scale bytes."""
+    rng = np.random.default_rng(73)
+    setups = []
+    for pair in ("bf8_bf8", "fp8_bf8", "bf8_fp8"):
+        setups.append((2, f"v_mfma_f32_16x16x32_{pair}", "", ""))
+    if target == "gfx950":
+        for fmt, width in enumerate((8, 8, 6, 6, 4)):
+            mods = f" cbsz:{fmt} blgp:{fmt}" if fmt else ""
+            setups.append((width, "v_mfma_f32_16x16x128_f8f6f4", "", mods))
+            setups.append((width, "v_mfma_scale_f32_16x16x128_f8f6f4",
+                           ", v20, v21 op_sel:[1,0,0] op_sel_hi:[1,1,0]", mods))
+    for width, op, selectors, mods in setups:
+        # Distinct bytes per lane and register exercise packed FP6 word boundaries.
+        x, y = [rng.integers(0, 64, (width, 64, 4), dtype=np.uint8).view(np.uint32).ravel()
+                for _ in range(2)]
+        loads = []
+        for base, sgpr in ((4, 4), (12, 6)):
+            for i in range(width):
+                off = f" offset:{256*i}" if i else ""
+                loads.append(f"global_load_dword v{base+i}, v2, s[{sgpr}:{sgpr+1}]{off}")
+        body = """s_load_dwordx2 s[4:5], s[0:1], 0x0
+s_load_dwordx2 s[6:7], s[0:1], 0x8
+s_load_dwordx2 s[8:9], s[0:1], 0x10
+s_waitcnt lgkmcnt(0)
+v_lshlrev_b32 v1, 2, v0
+v_and_b32 v2, 0xfc, v1
+""" + "\n".join(loads) + f"""
+s_waitcnt vmcnt(0)
+v_mov_b32 v20, 0x807f7e7d
+v_mov_b32 v21, 0x7d817f80
+s_nop 15
+{op} v[24:27], v[4:{3+width}], v[12:{11+width}], 0{selectors}{mods}
+s_nop 15
+global_store_dword v1, v24, s[8:9]
+global_store_dword v1, v25, s[8:9] offset:1024
+global_store_dword v1, v26, s[8:9] offset:2048
+global_store_dword v1, v27, s[8:9] offset:3072
+s_waitcnt vmcnt(0)
+s_endpgm"""
+        row = _patch_gemm_probe(target, body, (x, y, np.zeros(1024, np.uint32), 64, 64, 1, 64))
+        row["op"] = op + selectors + mods
+        yield row
 
 
 def pipeline_probes():
@@ -530,9 +581,11 @@ def suite(cache, seed, include_aiter=True):
                                        after_waits=after_waits)),
         ))
 
+    local_count = len(refs)
     if include_aiter:
         refs.extend(aiter.run_suite(cache_dir=cache, seed=seed, execute=execute)["results"])
-    for row, ref in zip(rows, refs, strict=True):
+    for index, (row, ref) in enumerate(zip(rows, refs, strict=True)):
+        row["suite"] = "mica" if index < local_count else "aiter"
         row["target"] = ref.get("target")
         row["name"] = ref.get("file", ref.get("kernel"))
         if "compaction" in ref:
@@ -552,6 +605,7 @@ def suite(cache, seed, include_aiter=True):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--extra-random-seeds", type=int, nargs="*", default=[])
     parser.add_argument("--suite", choices=["all", "mica"], default="all")
     parser.add_argument("--cache", type=Path, default=os.getenv("MICA_AITER_CACHE", "target/aiter"))
     parser.add_argument("-o", type=Path, required=True)
@@ -560,6 +614,8 @@ def main():
         parser.error("set MICA_THIN_ORACLE=1 and MICA_THIN_PYTHON to the external interpreter")
     result = suite(args.cache, args.seed, args.suite == "all")
     result["random"] = random_suite(args.seed)
+    result["extra_random"] = [random_suite(seed) for seed in args.extra_random_seeds]
+    result["passed"] &= all(r["passed"] for r in result["extra_random"])
     result["probes"] = list(probes())
     result["pipeline"] = list(pipeline_probes())
     result["passed"] &= result["random"]["passed"]
@@ -570,6 +626,16 @@ def main():
                             if p["removed"]
                             else ("metrics" in p and p["metrics"]["first"] is None)
                             for p in result["probes"])
+    # An unsupported launch has no output to compare. Keep strict exit status
+    # and report coverage separately from mismatches on completed launches.
+    for name in ("mica", "aiter"):
+        rows = [r for r in result["results"] if r["suite"] == name]
+        result[name + "_summary"] = dict(
+            runs=len(rows), compared=sum(bool(r["outputs"]) for r in rows),
+            incomplete=sum(not r["outputs"] for r in rows),
+            numpy_passed=sum(r["numpy_passed"] for r in rows),
+            mismatched=sum(any(m["first"] is not None for m in r["outputs"].values()) for r in rows),
+        )
     args.o.parent.mkdir(exist_ok=True, parents=True)
     args.o.write_text(json.dumps(result, indent=2, allow_nan=False))
     return int(not result["passed"])
