@@ -23,7 +23,7 @@ def decode_grid(m: int, n: int, k: int, *, wgsize: int = 256, unroll: int = 4) -
     return n, m, 1
 
 
-def build_decode_gemv(*, target: str = "gfx942", wgsize: int = 256, unroll: int = 4) -> KernelDef:
+def build_decode_gemv(*, target: str = "gfx942", wgsize: int = 256, unroll: int = 4, eager_wait: bool = False) -> KernelDef:
     """One workgroup per output. Pass n=N and row_bytes=4*K with decode_grid."""
     _check_schedule(wgsize, unroll)
     args = Args(x="ptr", w="ptr", y="ptr", n="u32", row_bytes="u32")
@@ -71,8 +71,11 @@ def build_decode_gemv(*, target: str = "gfx942", wgsize: int = 256, unroll: int 
             b.buffer_load(vw, addr, rw, nt=True)
             b.emit("v_add_u32", dsts=[addr], srcs=[wgsize * 4, addr])
             pairs.append((vx, vw))
+        if eager_wait:
+            b.wait(*(v for pair in pairs for v in pair))
         for i, (vx, vw) in enumerate(pairs):
-            b.wait(vx, vw)
+            if not eager_wait:
+                b.wait(vx, vw)
             prod = b.v(f"prod{i}")
             b.emit("v_mul_f32", dsts=[prod], srcs=[vx, vw])
             b.emit("v_add_f32", dsts=[acc], srcs=[acc, prod])

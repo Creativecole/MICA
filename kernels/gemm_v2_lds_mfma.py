@@ -1,28 +1,53 @@
-"""Single-buffered BF16 A[M,K] @ B[N,K].T -> FP32 C[M,N], full tiles only."""
+"""Single-buffered BF16, FP16 or FP8 A[M,K] @ B[N,K].T -> FP32 C[M,N], full tiles only."""
 
 from __future__ import annotations
 
 from mica.dsl import Args, Builder, KernelDef
 
 
-def gemm_v2_grid(m: int, n: int, k: int) -> tuple[int, int, int]:
-    """Validate contiguous tensors and return the grid for stride_bytes=2*K, k_iters=K/32."""
-    if min(m, n, k) <= 0 or m % 64 or n % 64 or k % 32:
-        raise ValueError("require positive multiples of (64, 64, 32)")
-    if m // 64 > 65535 or max(m*k*2, n*k*2, m*n*4) >= 1 << 32:
+_MFMA = {
+    "bf16": "v_mfma_f32_16x16x16_bf16",
+    "fp16": "v_mfma_f32_16x16x16_f16",
+    "fp8": "v_mfma_f32_16x16x32_fp8_fp8",
+}
+
+
+def _tile_k(dtype: str) -> int:
+    if dtype not in _MFMA:
+        raise ValueError("expected bf16, fp16 or fp8")
+    return 64 if dtype == "fp8" else 32
+
+
+def gemm_v2_grid(m: int, n: int, k: int, *, dtype: str = "bf16") -> tuple[int, int, int]:
+    """Validate contiguous tensors and return the grid for 64 bytes per row per K iteration."""
+    step = _tile_k(dtype)
+    stride = k * (64 // step)
+    if min(m, n, k) <= 0 or m % 64 or n % 64 or k % step:
+        raise ValueError(f"require positive multiples of (64, 64, {step})")
+    if m // 64 > 65535 or max(m*stride, n*stride, m*n*4) >= 1 << 32:
         raise ValueError("grid Y or 32-bit descriptor limit exceeded")
-    if max(k*2, n) >= 1 << 23:
+    if max(stride, n) >= 1 << 23:
         raise ValueError("row stride exceeds signed 24-bit multiply range")
     return n // 64, m // 64, 1
 
 
 def build_gemm_v2_lds_mfma(
     *, target: str = "gfx942", wgsize: int = 256,
-    tile_m: int = 64, tile_n: int = 64, tile_k: int = 32,
+    tile_m: int = 64, tile_n: int = 64, tile_k: int | None = None, dtype: str = "bf16",
+    wide: bool = False,
 ) -> KernelDef:
     """Use gemm_v2_grid before launching. Each of four waves computes 16x64."""
-    if (wgsize, tile_m, tile_n, tile_k) != (256, 64, 64, 32):
-        raise ValueError("v2 requires 256 threads and a 64x64x32 tile")
+    step = _tile_k(dtype)
+    if wide and (target.lower() != "gfx950" or dtype == "fp8"):
+        raise ValueError("wide MFMA requires gfx950 BF16 or FP16")
+    words = 4 if wide else 2
+    opcode = _MFMA[dtype]
+    if wide:
+        opcode = "v_mfma_f32_16x16x32_bf16" if dtype == "bf16" else "v_mfma_f32_16x16x32_f16"
+    if tile_k is None:
+        tile_k = step
+    if (wgsize, tile_m, tile_n, tile_k) != (256, 64, 64, step):
+        raise ValueError(f"v2 requires 256 threads and a 64x64x{step} tile")
     args = Args(a="ptr", b="ptr", c="ptr", m="u32", n="u32", k_iters="u32", stride_bytes="u32")
 
     def body(b: Builder) -> None:
@@ -68,9 +93,9 @@ def build_gemm_v2_lds_mfma(
                 dest = scalar(f"{name}_dest{i}", "s_add_u32", wave_base, region.offset + i*1024)
                 dma.append((dest, addr, desc, region, i))
 
-        # Lane 16*g+j supplies four consecutive K values for row/column j.
+        # Lane 16*g+j supplies one contiguous fragment for row/column j.
         g = vector("g", "v_and_b32", 3, group)
-        part = vector("part", "v_lshlrev_b32", 3, g)
+        part = vector("part", "v_lshlrev_b32", 4 if wide else 3, g)
         line = vector("line", "v_lshlrev_b32", 6, index)
         frag = vector("frag", "v_add_u32", part, line)
         wave_rows = scalar("wave_rows", "s_lshl_b32", wave, 10)
@@ -88,15 +113,15 @@ def build_gemm_v2_lds_mfma(
             b.buffer_load_lds(addr, desc, region, offset, byte_range=(i*1024, (i+1)*1024))
         b.wait_queue("vmcnt", 0)
         b.barrier()
-        for half in range(2):
-            x = b.v(f"x{half}", dwords=2, align=2)
-            ys = [b.v(f"y{half}_{i}", dwords=2, align=2) for i in range(4)]
-            b.ds_read(x, frag_a, la, bytes_width=8, offset=half*32)
+        for half in range(4 // words):
+            x = b.v(f"x{half}", dwords=words, align=words)
+            ys = [b.v(f"y{half}_{i}", dwords=words, align=words) for i in range(4)]
+            b.ds_read(x, frag_a, la, bytes_width=4*words, offset=half*32)
             for i, y in enumerate(ys):
-                b.ds_read(y, frag, lb, bytes_width=8, offset=lb.offset + i*1024 + half*32)
+                b.ds_read(y, frag, lb, bytes_width=4*words, offset=lb.offset + i*1024 + half*32)
             b.wait(x, *ys)
             for tile, y in zip(acc, ys):
-                b.mfma("v_mfma_f32_16x16x16_bf16", tile, x, y, tile)
+                b.mfma(opcode, tile, x, y, tile)
         b.barrier()
         b.emit("s_add_u32", dsts=[offset], srcs=[offset, 64])
         b.emit("s_sub_u32", dsts=[left], srcs=[left, 1])
@@ -120,5 +145,8 @@ def build_gemm_v2_lds_mfma(
         b.wait_queue("vmcnt", 0)
         b.endpgm()
 
-    return KernelDef("gemm_v2_lds_mfma", args, body, wgsize=wgsize, target=target,
+    name = "gemm_v2_lds_mfma" + ("" if dtype == "bf16" else "_" + dtype)
+    if wide:
+        name += "_wide"
+    return KernelDef(name, args, body, wgsize=wgsize, target=target,
                      workgroup_ids=(True, True, False), meta={"tile": (tile_m, tile_n, tile_k)})
