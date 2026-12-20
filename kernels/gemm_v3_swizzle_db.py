@@ -42,12 +42,12 @@ def verify_gemm_lds_swizzle(
 
 def build_gemm_v3_swizzle_db(
     *, target: str = "gfx942", wgsize: int = 256, tile_m: int = 128,
-    tile_n: int = 128, tile_k: int = 64,
+    tile_n: int = 128, tile_k: int = 64, swizzle: bool = True,
 ) -> KernelDef:
     """Each wave computes 32x128. Call gemm_v3_grid before launching."""
     if (wgsize, tile_m, tile_n, tile_k) != (256, 128, 128, 64):
         raise ValueError("v3 requires 256 threads and a 128x128x64 tile")
-    report = verify_gemm_lds_swizzle(banks=64 if target.lower() == "gfx950" else 32)
+    report = verify_gemm_lds_swizzle(banks=64 if target.lower() == "gfx950" else 32, swizzle=swizzle)
     args = Args(a="ptr", b="ptr", c="ptr", m="u32", n="u32", k_pairs="u32", stride_bytes="u32")
 
     def body(b: Builder) -> None:
@@ -78,8 +78,10 @@ def build_gemm_v3_swizzle_db(
         row = vector("row", "v_lshrrev_b32", 5, b.tid_x)
         pair = vector("pair", "v_and_b32", 31, b.tid_x)
         byte = vector("byte", "v_lshlrev_b32", 2, pair)
-        mask = vector("mask", "v_lshlrev_b32", _SWIZZLE.base, row)
-        shuffled = vector("shuffled", "v_xor_b32", mask, byte)
+        shuffled = byte
+        if swizzle:
+            mask = vector("mask", "v_lshlrev_b32", _SWIZZLE.base, row)
+            shuffled = vector("shuffled", "v_xor_b32", mask, byte)
         line = vector("line", "v_mul_i32_i24", stride, row)
         local = vector("local", "v_add_u32", line, shuffled)
         wave_base = scalar("wave_base", "s_lshl_b32", wave, 8)
@@ -95,7 +97,7 @@ def build_gemm_v3_swizzle_db(
         group = vector("group", "v_lshrrev_b32", 4, b.tid_x)
         g = vector("g", "v_and_b32", 3, group)
         row_start = vector("row_start", "v_lshlrev_b32", _SWIZZLE.shift, j)
-        chunk = vector("chunk", "v_xor_b32", j, g)
+        chunk = vector("chunk", "v_xor_b32", j, g) if swizzle else g
         inner = vector("inner", "v_lshlrev_b32", _SWIZZLE.base, chunk)
         frag = vector("frag", "v_add_u32", row_start, inner)
         wave_rows = scalar("wave_rows", "s_lshl_b32", wave, 12)
@@ -114,7 +116,7 @@ def build_gemm_v3_swizzle_db(
                     if i:
                         addr = vector("addr" + key, "v_add_u32", slab, addr)
                     # Row bit 3 toggles chunk bit 3 in alternating slabs.
-                    src = vector("odd" + key, "v_xor_b32", 64, addr) if i % 2 else addr
+                    src = vector("odd" + key, "v_xor_b32", 64, addr) if swizzle and i % 2 else addr
                     dest = scalar("dest" + key, "s_add_u32", wave_base, region.offset + i*1024)
                     b.set_m0(dest)
                     b.buffer_load_lds(src, desc, region, offset, byte_range=(i*1024, (i+1)*1024))
@@ -184,6 +186,6 @@ def build_gemm_v3_swizzle_db(
         b.wait_queue("vmcnt", 0)
         b.endpgm()
 
-    return KernelDef("gemm_v3_swizzle_db", args, body, wgsize=wgsize, target=target,
+    return KernelDef("gemm_v3_swizzle_db" if swizzle else "gemm_v3_plain_db", args, body, wgsize=wgsize, target=target,
                      workgroup_ids=(True, True, False),
                      meta={"tile": (tile_m, tile_n, tile_k), "bank_proof": report.summary()})
