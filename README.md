@@ -94,19 +94,40 @@ for build, grid, step in (
 The interpreter uses MICA's fixed 1-D local size and X, XY or XYZ workgroup IDs
 on gfx942 and gfx950. Each wave executes up to one million instructions,
 including scalar branches. VM waits retire accesses in issue order.
-Global stores take effect immediately. A zero LGKM wait completes scalar
+By default global stores take effect immediately. A zero LGKM wait completes scalar
 loads, lane gathers and LDS operations. Each workgroup publishes completed
 LDS writes across waves when all waves reach a barrier. The report counts
 barrier generations per workgroup and instructions per wave.
 
-FP32 add and multiply use host arithmetic with subnormal inputs and results
-flushed to signed zero. NaN payloads and hardware timing are unverified.
-Nonzero LGKM waits support queues of DS reads only. A 64-bit read retires
-both VGPRs together. The unmodified 16×16 MFMA forms use two VGPRs per input
-and four AGPRs per accumulator per lane. They perform 16 (BF16, FP16) or
-32 (FP8) sequential FP32 fused multiply-adds per output in increasing K order.
-Hardware may group and round products differently. MFMA requires a fully
-active wave. The emulator does not provide exhaustive race detection.
+Pass `check_async=True` to `kernel.emulate` or `emulate_co` to run a second
+schedule on private buffers. It reverses workgroup and wave order and holds
+global stores until VM retirement or program exit. It also checks overlapping
+DS and VM-to-LDS accesses and scalar reads against VM stores within a wave.
+A conflict or different final buffer byte raises `ValueError` before Python
+copies results back. Counters and traces describe the first run. The check
+samples two schedules and cannot exclude all races. Partial LGKM waits
+support DS reads only.
+
+```sh
+uv run python -m tools.run_emu_diff --target gfx942 --check-async -o replay.json
+uv run python -m tools.run_aiter_kernels --cache-dir target/aiter --check-async --seed 29 -o aiter-replay.json
+```
+
+The kernel descriptor selects FP32 input and output denormal handling
+independently. FP32 addition, subtraction, multiplication, FMA and integer
+conversion to FP32 support the four rounding directions. The default
+descriptor flushes FP32 subnormals to signed zero and rounds to nearest,
+ties to even. Half and double mode fields must retain their default settings.
+Unsupported directed rounding on matrix and transcendental ops raises an error.
+
+The full-wave MFMA model groups eight FP16 or BF16 products or sixteen
+FP8 or BF8 products. On gfx942 it aligns the subtotal with the accumulator.
+On gfx950 it rounds each group with the accumulator at the product scale.
+The gfx950 F8F6F4 forms add eight-product subtotals to FP32 accumulators.
+The group models follow the descriptions in
+[thin-target Summation](https://github.com/rumisle/thin/blob/ccfe796/crates/thin-target/src/matrix.rs).
+An independent NumPy reference checks BF16 GEMM. Agreement with a CPU model
+does not establish the rounding behavior of physical hardware.
 
 GEMM v2 defaults to BF16. Pass the same `dtype` to `build_gemm_v2_lds_mfma`
 and `gemm_v2_grid` for other formats. Each K iteration reads 64 bytes per row.
@@ -217,9 +238,10 @@ The original gfx942 MHC Seam v4s fails strict emulation at +0xa58 on a
 pending load. The second experiment replaces nine raw 0xcf7f waits with
 vmcnt(0) in memory. Seed 7 with two tokens matched NumPy and the external
 oracle for both BF16 outputs and the FP32 statistics. This modified image
-is excluded from the original binary count. The functional gfx950 scaled
-MFMA model supports scale byte zero and accumulates in FP32. Hardware
-rounding and other scale selectors remain unverified.
+is excluded from the original binary count. The gfx950 emulator accepts scaled and unscaled
+16×16×128 and 32×32×64 MX forms, including mixed FP8, BF8, FP6 and FP4
+widths. Scaled forms select the two E8M0 bytes independently with
+`op_sel` and `op_sel_hi`. Hardware validation remains open.
 
 ### Optional black-box differential tests
 
@@ -228,13 +250,13 @@ default test suite never imports thin. Set `MICA_THIN_PYTHON` to the absolute
 interpreter path and `MICA_AITER_CACHE` to the directory containing `hsa/`.
 
 ```sh
-MICA_THIN_ORACLE=1 uv run python -m tools.diff_oracle --suite all --seed 7 -o target/emu-reports/oracle.json
+MICA_THIN_ORACLE=1 uv run python -m tools.diff_oracle --suite all --seed 7 --extra-random-seeds 29 103 -o target/emu-reports/oracle.json
 MICA_THIN_ORACLE=1 uv run pytest tests/test_diff_oracle.py -ra
 ```
 
 The worker runs in a separate process with the same image and NumPy buffers.
 The full report covers 28 local MICA launches and 31 AITER launches, plus 18
-random floating-point launches, 22 edge-case, PA-instruction, and missing-wait
+random floating-point launches per seed, 42 edge, matrix, PA and missing-wait
 probes, and 54 pipeline hazard probes. Use `--suite mica` for the local checks only. The
 gated test includes AITER when `MICA_AITER_CACHE` is set. A failed external
 launch makes the comparison incomplete and returns a nonzero exit code. Only
@@ -246,7 +268,7 @@ bits. Non-MFMA random float cases require bit-exact output; MFMA random float
 cases require zero NaN/Inf mismatches, zero dynamic hazards, and
 `max_abs <= 1e-4`.
 
-With seed 7, `--suite mica` exited `0`:
+The local suite passed against thin checkout `ccfe796` with seed 7.
 
 - Exact local suite: 28/28 passed with 266,870/266,870 identical output elements
   and zero dynamic hazards (`vadd`, `gemm_v1`, `decode_gemv`, `gemm_v2`
@@ -254,30 +276,24 @@ With seed 7, `--suite mica` exited `0`:
   and `optimize_waits`-rewritten builds of `gemm_v2` and `decode_gemv`, and
   `compact_waits`-rewritten `vadd` shrunk from 29 to 28 instructions and 4 to 3
   waits on both `gfx942` and `gfx950`).
-- Random floating-point suite: 18/18 passed with zero NaN/Inf/zero/subnormal
-  mismatches. All 6 non-MFMA FP32 cases matched bit-for-bit (`max_ulp == 0`).
-  All 12 MFMA cases stayed within `max_abs <= 2.29e-5` (`gfx950` FP8 matched
-  16,384/16,384 bits; BF16/FP16 diffs come from functional sequential FMA vs
-  hardware accumulation grouping).
-- Edge-case, PA-instruction, and missing-wait probes: 22/22 passed. All five
-  FP32 ops (`v_add_f32`, `v_sub_f32`, `v_mul_f32`, `v_max_f32`, `v_min_f32`)
-  matched 12/12 bits on both `gfx942` and `gfx950`, including `+inf + -inf`,
-  `+inf - +inf`, `0 * inf` (`0xffc00000`), qNaN payloads, and sNaN quieting.
-  Both emulators caught missing `vmcnt(0)` and `lgkmcnt(0)`. All 8 PA
-  instruction probes (`v_cvt_pk_fp8_f32` low half and `op_sel:[0,0,1]` high
-  half, `v_cvt_f32_f16`, and 64-bit VGPR `global_load_dword ... off` with
-  `v_add_co_u32`/`v_addc_co_u32` carry and partial-`exec` `vcc` masking)
-  matched 256/256 bits on both `gfx942` and `gfx950`.
+- Random floating-point suite: 18/18 launches matched bitwise for each
+  of seeds 7, 29 and 103, covering 600,732 output elements across the seeds.
+- All 42 probes passed. They include packed BF8 conversion in both halves,
+  mixed FP8/BF8 dot products, scaled and unscaled MX formats, FP32 special
+  values, address carries, partial EXEC and missing VM and LGKM waits.
 - Pipeline hazard probes: 54/54 agreed on hazard presence and exact missing
   wait states (`deltas == [0]` wherever thin reports a wait-state deficit)
   across `VALU_WRITE_VGPR_TO_DPP`, `VALU_WRITE_VGPR_TO_MFMA`,
   `VALU_WRITE_VGPR_TO_READLANE`, 4-pass and 8-pass `MFMA_RAW_TO_VALU`,
   `MFMA_RAW_TO_MFMA_AB`, and overlapped `MFMA_RAW_TO_MFMA_C` on both targets.
 
-External AITER differential runs (now 31, including PagedAttention which thin
-rejects on `ENABLE_DX10_CLAMP = 0`) still rely on MICA's NumPy references due
-to unsupported instructions, metadata flags, or LDS checks in thin. ROCm/HIP module loading,
-GPU numerical behavior, and throughput remain unverified until MI300X testing.
+The full run exits nonzero. All 31 AITER launches passed their NumPy
+references in MICA, but thin produced no comparable output for those launches.
+It reported 16 BF16 dot-product mode errors, 13 DX10 clamp errors, one DPP
+error and one LDS write error. The report separates incomplete comparisons
+from mismatches in `mica_summary` and `aiter_summary`. Only the local
+28 launches contribute to the main bit ratio. Hardware timing and numerical
+validation remain open.
 
 ### Run AITER kernels on CPU
 
@@ -327,7 +343,7 @@ or comparisons. `bwd_hd256_odo_bf16_group.co` bounds rows only against
 values. CPU FP32 transcendentals (`v_exp_f32`, `v_rcp_f32`, `v_rsq_f32`,
 `v_log_f32`) use host arithmetic and do not validate hardware rounding on
 arbitrary inputs. Larger AITER GEMM, FMHA, FMOE and MLA kernels still need
-additional execution semantics (such as scaled MFMA, SDWA and indirect jumps).
+additional instruction and modifier coverage.
 
 ## Verify a bit-for-bit round trip
 
