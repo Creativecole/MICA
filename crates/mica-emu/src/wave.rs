@@ -67,6 +67,29 @@ fn reg(op: &Op, file: RegFile, width: u16) -> Result<usize, String> {
     Err(format!("invalid register {op:?}"))
 }
 
+#[derive(Default, Clone, Copy)]
+pub(super) struct FpMode {
+    pub(super) denorm: u8,
+    pub(super) rounding: u8,
+}
+
+impl FpMode {
+    fn input(self, v: f32) -> f32 {
+        if self.denorm & 1 != 0 {
+            v
+        } else {
+            flush(v)
+        }
+    }
+    fn output(self, v: f32) -> f32 {
+        if self.denorm & 2 != 0 {
+            v
+        } else {
+            flush(v)
+        }
+    }
+}
+
 fn flush(v: f32) -> f32 {
     if v.is_subnormal() {
         0.0f32.copysign(v)
@@ -85,46 +108,115 @@ fn quiet_nan(v: f32) -> u32 {
     v.to_bits() | 0x0040_0000
 }
 
-pub(super) fn f32_binop(x: f32, y: f32, out: f32) -> u32 {
-    if !out.is_nan() {
-        flush(out).to_bits()
-    } else if x.is_nan() {
-        quiet_nan(x)
-    } else if y.is_nan() {
-        quiet_nan(y)
-    } else {
-        CANONICAL_NAN
+impl FpMode {
+    // A binary32 product fits exactly in binary64. TwoSum recovers the
+    // residual when a tiny addend is lost even at binary64 precision.
+    fn round_sum(self, nearest: f32, a: f64, b: f64) -> u32 {
+        if self.rounding == 0 || !a.is_finite() || !b.is_finite() {
+            return self.output(nearest).to_bits();
+        }
+        let sum = a + b;
+        if sum == 0.0 {
+            let negative = if a.is_sign_negative() == b.is_sign_negative() {
+                a.is_sign_negative()
+            } else {
+                self.rounding == 2
+            };
+            return u32::from(negative) << 31;
+        }
+        let delta = if f64::from(nearest) == sum {
+            let part = sum - a;
+            (a - (sum - part)) + (b - part)
+        } else {
+            sum - f64::from(nearest)
+        };
+        let toward_positive = match self.rounding {
+            1 => true,
+            2 => false,
+            _ => sum < 0.0,
+        };
+        let rounded = if delta != 0.0 && (delta > 0.0) == toward_positive {
+            let bits = nearest.to_bits();
+            f32::from_bits(if nearest.is_sign_negative() == toward_positive {
+                bits - 1
+            } else {
+                bits + 1
+            })
+        } else {
+            nearest
+        };
+        self.output(rounded).to_bits()
     }
-}
-
-pub(super) fn f32_fma(x: f32, y: f32, z: f32) -> u32 {
-    let out = x.mul_add(y, z);
-    if !out.is_nan() {
-        flush(out).to_bits()
-    } else if x.is_nan() {
-        quiet_nan(x)
-    } else if y.is_nan() {
-        quiet_nan(y)
-    } else if z.is_nan() {
-        quiet_nan(z)
-    } else {
-        CANONICAL_NAN
+    fn add(self, x: f32, y: f32, subtract: bool) -> u32 {
+        let b = if subtract { -y } else { y };
+        let out = x + b;
+        if out.is_nan() {
+            self.f32_binop(x, y, out)
+        } else {
+            self.round_sum(out, x.into(), b.into())
+        }
     }
-}
+    fn multiply(self, x: f32, y: f32) -> u32 {
+        let out = x * y;
+        if out.is_nan() {
+            self.f32_binop(x, y, out)
+        } else {
+            let product = f64::from(x) * f64::from(y);
+            self.round_sum(out, product, 0.0f64.copysign(product))
+        }
+    }
+    fn f32_binop(self, x: f32, y: f32, out: f32) -> u32 {
+        if !out.is_nan() {
+            self.output(out).to_bits()
+        } else if x.is_nan() {
+            quiet_nan(x)
+        } else if y.is_nan() {
+            quiet_nan(y)
+        } else {
+            CANONICAL_NAN
+        }
+    }
 
-pub(super) fn f32_minmax(x: f32, y: f32, is_max: bool) -> u32 {
-    if is_snan(x) {
-        quiet_nan(x)
-    } else if is_snan(y) {
-        quiet_nan(y)
-    } else if x.is_nan() && y.is_nan() {
-        quiet_nan(x)
-    } else if x.is_nan() {
-        flush(y).to_bits()
-    } else if y.is_nan() {
-        flush(x).to_bits()
-    } else {
-        flush(if is_max { x.max(y) } else { x.min(y) }).to_bits()
+    fn f32_fma(self, x: f32, y: f32, z: f32) -> u32 {
+        let out = x.mul_add(y, z);
+        if !out.is_nan() {
+            self.round_sum(out, f64::from(x) * f64::from(y), z.into())
+        } else if x.is_nan() {
+            quiet_nan(x)
+        } else if y.is_nan() {
+            quiet_nan(y)
+        } else if z.is_nan() {
+            quiet_nan(z)
+        } else {
+            CANONICAL_NAN
+        }
+    }
+
+    fn f32_minmax(self, x: f32, y: f32, is_max: bool) -> u32 {
+        if is_snan(x) {
+            quiet_nan(x)
+        } else if is_snan(y) {
+            quiet_nan(y)
+        } else if x.is_nan() && y.is_nan() {
+            quiet_nan(x)
+        } else if x.is_nan() {
+            self.output(y).to_bits()
+        } else if y.is_nan() {
+            self.output(x).to_bits()
+        } else {
+            self.output(if x == 0.0 && y == 0.0 {
+                f32::from_bits(if is_max {
+                    x.to_bits() & y.to_bits()
+                } else {
+                    x.to_bits() | y.to_bits()
+                })
+            } else if is_max {
+                x.max(y)
+            } else {
+                x.min(y)
+            })
+            .to_bits()
+        }
     }
 }
 
@@ -135,6 +227,7 @@ enum VmOp {
 }
 
 pub(super) struct Wave {
+    pub(super) fp: FpMode,
     target: mica_isa::Target,
     a: Vec<[Word; 64]>,
     m0: Word,
@@ -180,6 +273,7 @@ impl Wave {
         }
         Self {
             target,
+            fp: FpMode::default(),
             s,
             v,
             a: vec![[Word::Undefined; 64]; agprs],
@@ -285,7 +379,9 @@ impl Wave {
     }
 
     fn f32_src(&self, i: &ParsedInstruction, idx: usize, lane: usize) -> Result<f32, String> {
-        let mut v = flush(f32::from_bits(self.value(&i.operands[idx], lane)?));
+        let mut v = self
+            .fp
+            .input(f32::from_bits(self.value(&i.operands[idx], lane)?));
         if i.op_abs & (1 << idx) != 0 {
             v = v.abs();
         }
@@ -613,6 +709,23 @@ impl Wave {
             .strip_suffix("_e64")
             .or_else(|| i.mnemonic.strip_suffix("_e32"))
             .unwrap_or(i.mnemonic.as_str());
+        if self.fp.rounding != 0
+            && (op.starts_with("v_mfma_")
+                || matches!(
+                    op,
+                    "v_dot2_f32_bf16"
+                        | "v_exp_f32"
+                        | "v_rcp_f32"
+                        | "v_rsq_f32"
+                        | "v_log_f32"
+                        | "v_cvt_pk_bf16_f32"
+                        | "v_cvt_pk_fp8_f32"
+                        | "v_cvt_pk_bf8_f32"
+                        | "v_cvt_scalef32_pk_bf16_fp8"
+                ))
+        {
+            return Err(format!("unsupported FP32 rounding mode for {op}"));
+        }
         if self.gpr_idx.is_none() && i.op_abs == 0 && i.op_neg == 0 {
             if let Some(base) = op.strip_suffix("_sdwa") {
                 return self.sdwa(base, i);
@@ -1140,10 +1253,10 @@ impl Wave {
                 for lane in self.active() {
                     let x = self.f32_src(i, 1, lane)?;
                     let bits = match op {
-                        "v_exp_f32" => flush(x.exp2()).to_bits(),
-                        "v_rcp_f32" => flush(1.0f32 / x).to_bits(),
-                        "v_rsq_f32" => flush(1.0f32 / x.sqrt()).to_bits(),
-                        "v_log_f32" => flush(x.log2()).to_bits(),
+                        "v_exp_f32" => self.fp.output(x.exp2()).to_bits(),
+                        "v_rcp_f32" => self.fp.output(1.0f32 / x).to_bits(),
+                        "v_rsq_f32" => self.fp.output(1.0f32 / x.sqrt()).to_bits(),
+                        "v_log_f32" => self.fp.output(x.log2()).to_bits(),
                         "v_cvt_u32_f32" => {
                             if x.is_nan() || x <= 0.0 {
                                 0
@@ -1238,11 +1351,11 @@ impl Wave {
                 for lane in self.active() {
                     let raw = self.value(a, lane)?;
                     let x = if op == "v_cvt_f32_u32" {
-                        raw as f32
+                        f64::from(raw)
                     } else {
-                        raw as i32 as f32
+                        f64::from(raw as i32)
                     };
-                    self.v[d][lane].write(Word::Ready(x.to_bits()))?;
+                    self.v[d][lane].write(Word::Ready(self.fp.round_sum(x as f32, x, 0.0)))?;
                 }
             }
             ("v_fma_f32" | "v_max3_f32", [dst, _, _, _]) => {
@@ -1252,10 +1365,10 @@ impl Wave {
                     let y = self.f32_src(i, 2, lane)?;
                     let z = self.f32_src(i, 3, lane)?;
                     let bits = if op == "v_fma_f32" {
-                        f32_fma(x, y, z)
+                        self.fp.f32_fma(x, y, z)
                     } else {
-                        let m = f32::from_bits(f32_minmax(x, y, true));
-                        f32_minmax(m, z, true)
+                        let m = f32::from_bits(self.fp.f32_minmax(x, y, true));
+                        self.fp.f32_minmax(m, z, true)
                     };
                     self.v[d][lane].write(Word::Ready(bits))?;
                 }
@@ -1265,8 +1378,8 @@ impl Wave {
                 for lane in self.active() {
                     let x = self.f32_src(i, 1, lane)?;
                     let y = self.f32_src(i, 2, lane)?;
-                    let z = flush(f32::from_bits(self.v[d][lane].read()?));
-                    self.v[d][lane].write(Word::Ready(f32_fma(x, y, z)))?;
+                    let z = self.fp.input(f32::from_bits(self.v[d][lane].read()?));
+                    self.v[d][lane].write(Word::Ready(self.fp.f32_fma(x, y, z)))?;
                 }
             }
             ("v_add_f32", [dst, a, b]) => {
@@ -1277,21 +1390,21 @@ impl Wave {
                     let next = match (ap, bp) {
                         (Err(byte), _) | (_, Err(byte)) => Word::Unpublished(byte),
                         (Ok(ab), Ok(bb)) => {
-                            let mut x = flush(f32::from_bits(ab));
+                            let mut x = self.fp.input(f32::from_bits(ab));
                             if i.op_abs & (1 << 1) != 0 {
                                 x = x.abs();
                             }
                             if i.op_neg & (1 << 1) != 0 {
                                 x = -x;
                             }
-                            let mut y = flush(f32::from_bits(bb));
+                            let mut y = self.fp.input(f32::from_bits(bb));
                             if i.op_abs & (1 << 2) != 0 {
                                 y = y.abs();
                             }
                             if i.op_neg & (1 << 2) != 0 {
                                 y = -y;
                             }
-                            Word::Ready(f32_binop(x, y, x + y))
+                            Word::Ready(self.fp.add(x, y, false))
                         }
                     };
                     self.v[d][lane].write(next)?;
@@ -1303,10 +1416,10 @@ impl Wave {
                     let x = self.f32_src(i, 1, lane)?;
                     let y = self.f32_src(i, 2, lane)?;
                     let bits = match op {
-                        "v_sub_f32" => f32_binop(x, y, x - y),
-                        "v_mul_f32" => f32_binop(x, y, x * y),
-                        "v_max_f32" => f32_minmax(x, y, true),
-                        _ => f32_minmax(x, y, false),
+                        "v_sub_f32" => self.fp.add(x, y, true),
+                        "v_mul_f32" => self.fp.multiply(x, y),
+                        "v_max_f32" => self.fp.f32_minmax(x, y, true),
+                        _ => self.fp.f32_minmax(x, y, false),
                     };
                     self.v[d][lane].write(Word::Ready(bits))?;
                 }
@@ -1359,6 +1472,28 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn directed_rounding_handles_overflow_underflow_and_tiny_fma_addends() {
+        let up = FpMode {
+            denorm: 3,
+            rounding: 1,
+        };
+        let down = FpMode {
+            denorm: 3,
+            rounding: 2,
+        };
+        let tiny = f32::from_bits(1);
+        assert_eq!(up.multiply(tiny, 0.5), 1);
+        assert_eq!(down.multiply(-tiny, 0.5), 0x8000_0001);
+        assert_eq!(up.multiply(-f32::MAX, 2.0), (-f32::MAX).to_bits());
+        assert_eq!(down.multiply(f32::MAX, 2.0), f32::MAX.to_bits());
+        assert_eq!(up.f32_fma(2.0, 0.5, tiny), 0x3f80_0001);
+        assert_eq!(down.f32_fma(2.0, 0.5, -tiny), 0x3f7f_ffff);
+        assert_eq!(down.f32_fma(2.0, 0.5, -1.0), 0x8000_0000);
+        assert_eq!(up.f32_minmax(-0.0, 0.0, true), 0);
+        assert_eq!(up.f32_minmax(0.0, -0.0, false), 0x8000_0000);
     }
 
     #[test]
@@ -1642,22 +1777,55 @@ v_fma_f32 v8, -v2, |v3|, v4",
         let snan = f32::from_bits(0x7f80_0001);
         let quieted_snan = 0x7fc0_0001;
 
-        assert_eq!(f32_binop(p_inf, n_inf, p_inf + n_inf), CANONICAL_NAN);
-        assert_eq!(f32_binop(p_inf, p_inf, p_inf - p_inf), CANONICAL_NAN);
-        assert_eq!(f32_binop(0.0, p_inf, 0.0 * p_inf), CANONICAL_NAN);
-        assert_eq!(f32_binop(n_inf, 0.0, n_inf * 0.0), CANONICAL_NAN);
-        assert_eq!(f32_fma(0.0, p_inf, 1.0), CANONICAL_NAN);
+        assert_eq!(
+            FpMode::default().f32_binop(p_inf, n_inf, p_inf + n_inf),
+            CANONICAL_NAN
+        );
+        assert_eq!(
+            FpMode::default().f32_binop(p_inf, p_inf, p_inf - p_inf),
+            CANONICAL_NAN
+        );
+        assert_eq!(
+            FpMode::default().f32_binop(0.0, p_inf, 0.0 * p_inf),
+            CANONICAL_NAN
+        );
+        assert_eq!(
+            FpMode::default().f32_binop(n_inf, 0.0, n_inf * 0.0),
+            CANONICAL_NAN
+        );
+        assert_eq!(FpMode::default().f32_fma(0.0, p_inf, 1.0), CANONICAL_NAN);
 
-        assert_eq!(f32_binop(qnan, 1.0, qnan + 1.0), qnan.to_bits());
-        assert_eq!(f32_binop(1.0, snan, 1.0 + snan), quieted_snan);
-        assert_eq!(f32_fma(1.0, 2.0, snan), quieted_snan);
+        assert_eq!(
+            FpMode::default().f32_binop(qnan, 1.0, qnan + 1.0),
+            qnan.to_bits()
+        );
+        assert_eq!(
+            FpMode::default().f32_binop(1.0, snan, 1.0 + snan),
+            quieted_snan
+        );
+        assert_eq!(FpMode::default().f32_fma(1.0, 2.0, snan), quieted_snan);
 
         for is_max in [false, true] {
-            assert_eq!(f32_minmax(snan, 0.0, is_max), quieted_snan);
-            assert_eq!(f32_minmax(0.0, snan, is_max), quieted_snan);
-            assert_eq!(f32_minmax(qnan, 3.0, is_max), 3.0f32.to_bits());
-            assert_eq!(f32_minmax(3.0, qnan, is_max), 3.0f32.to_bits());
-            assert_eq!(f32_minmax(qnan, snan, is_max), quieted_snan);
+            assert_eq!(
+                FpMode::default().f32_minmax(snan, 0.0, is_max),
+                quieted_snan
+            );
+            assert_eq!(
+                FpMode::default().f32_minmax(0.0, snan, is_max),
+                quieted_snan
+            );
+            assert_eq!(
+                FpMode::default().f32_minmax(qnan, 3.0, is_max),
+                3.0f32.to_bits()
+            );
+            assert_eq!(
+                FpMode::default().f32_minmax(3.0, qnan, is_max),
+                3.0f32.to_bits()
+            );
+            assert_eq!(
+                FpMode::default().f32_minmax(qnan, snan, is_max),
+                quieted_snan
+            );
         }
     }
 

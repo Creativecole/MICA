@@ -484,6 +484,66 @@ s_endpgm
         run(12)
 
 
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+@pytest.mark.parametrize("mode", range(4))
+def test_fp32_denormal_input_and_output_flags(llvm, tmp_path, target, mode):
+    import numpy as np
+    from mica.emu import emulate_co
+
+    kernel, image = assemble_probe(llvm[0], tmp_path, target, """
+    s_load_dwordx2 s[4:5], s[0:1], 0
+    s_load_dwordx2 s[6:7], s[0:1], 8
+    s_load_dwordx2 s[8:9], s[0:1], 16
+    s_waitcnt lgkmcnt(0)
+    v_lshlrev_b32 v1, 2, v0
+    global_load_dword v2, v1, s[4:5]
+    global_load_dword v3, v1, s[6:7]
+    s_waitcnt vmcnt(0)
+    v_mul_f32 v4, v2, v3
+    global_store_dword v1, v4, s[8:9]
+    s_waitcnt vmcnt(0)
+    """)
+    _, kd, _ = sections(image)[".rodata"]
+    image[kd + 50] = (image[kd + 50] & ~3) | mode
+    x = np.tile(np.array([0x00400000, 0x80800000], np.uint32), 32)
+    y = np.tile(np.array([2., 0.5], np.float32), 32)
+    out = np.zeros_like(x)
+    emulate_co(bytes(image), symbol=kernel.name, grid=(1, 1, 1), args=(x, y, out, 64))
+    expected = [0x00800000 if mode & 1 else 0, 0x80400000 if mode & 2 else 0x80000000]
+    np.testing.assert_array_equal(out, np.tile(expected, 32))
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+@pytest.mark.parametrize("rounding", range(4))
+def test_directed_addition(llvm, tmp_path, target, rounding):
+    import numpy as np
+    from mica.emu import emulate_co
+
+    kernel, image = assemble_probe(llvm[0], tmp_path, target, """
+    s_load_dwordx2 s[4:5], s[0:1], 0
+    s_load_dwordx2 s[6:7], s[0:1], 8
+    s_load_dwordx2 s[8:9], s[0:1], 16
+    s_waitcnt lgkmcnt(0)
+    v_lshlrev_b32 v1, 2, v0
+    global_load_dword v2, v1, s[4:5]
+    global_load_dword v3, v1, s[6:7]
+    s_waitcnt vmcnt(0)
+    v_add_f32 v4, v2, v3
+    global_store_dword v1, v4, s[8:9]
+    s_waitcnt vmcnt(0)
+    """)
+    _, kd, _ = sections(image)[".rodata"]
+    image[kd + 49] = (image[kd + 49] & ~0x30) | (rounding << 4)
+    tiny = 2.0**-100
+    x = np.tile(np.array([1, -1, 1, 1], np.float32), 16)
+    y = np.tile(np.array([tiny, -tiny, -tiny, -1], np.float32), 16)
+    out = np.zeros_like(x)
+    emulate_co(bytes(image), symbol=kernel.name, grid=(1, 1, 1), args=(x, y, out, 64))
+    expected = [0x3f800000 + (rounding == 1), 0xbf800000 + (rounding == 2),
+                0x3f800000 - (rounding in (2, 3)), 0x80000000 if rounding == 2 else 0]
+    np.testing.assert_array_equal(out.view(np.uint32), np.tile(expected, 16))
+
+
 def test_mx_operand_widths_and_scale_selectors_match_llvm(llvm, tmp_path):
     from mica import reencode_text
 
