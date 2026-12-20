@@ -241,20 +241,33 @@ def test_gemm_code_object(target, version, m, n, k):
     assert report["instructions"]["v_mfma_f32_16x16x16_bf16"] == m*n*k//4096
 
 
-def test_gemm_nonexact_bf16_inputs():
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_gemm_nonexact_bf16_inputs(target):
     rng = np.random.default_rng(401)
     a, b = [bf16_bits(rng.standard_normal((128, 128), dtype=np.float32)) for _ in range(2)]
     x, y = [(v.astype(np.uint32) << 16).view(np.float32) for v in (a, b)]
     expected = np.zeros((128, 128), dtype=np.float32)
-    for i in range(128):
-        expected += x[:, i, None] * y[None, :, i]
+    # NumPy reference for eight products sharing an alignment exponent.
+    for start in range(0, 128, 8):
+        lhs = x[:, None, start:start+8].astype(np.float64)
+        rhs = y[None, :, start:start+8].astype(np.float64)
+        sums = np.frexp(lhs)[1] + np.frexp(rhs)[1] - 2
+        peak = np.where((lhs != 0) & (rhs != 0), sums, -252).max(axis=-1)
+        step = np.exp2(peak.astype(float) - 24)
+        products = np.trunc((lhs * rhs) / step[..., None]).sum(axis=-1) * step
+        if target == "gfx942":
+            common = np.maximum(peak + 1, np.where(expected == 0, -127, np.frexp(expected)[1] - 2))
+            fine = np.exp2(common.astype(float) - 30)
+            products = np.floor(products / fine) * fine
+            step = fine * 32
+        expected[:] = np.floor(expected / step) * step + products
     out = np.empty_like(expected)
     for build, grid, count in (
         (build_gemm_v2_lds_mfma, gemm_v2_grid, 4),
         (build_gemm_v3_swizzle_db, gemm_v3_grid, 1),
     ):
         out.fill(np.nan)
-        compile(build()).emulate(grid=grid(128, 128, 128), args=(a, b, out, 128, 128, count, 256))
+        compile(build(target=target)).emulate(grid=grid(128, 128, 128), args=(a, b, out, 128, 128, count, 256))
         np.testing.assert_array_equal(out, expected)
 
 
