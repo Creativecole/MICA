@@ -7,13 +7,16 @@ use pyo3::types::PyBytes;
 use crate::{to_json, to_py_err};
 
 #[pyfunction]
+#[pyo3(signature=(program_json,insert_hazards,verify_waits,schedule=false))]
 fn compile_program_json(
     program_json: &str,
     insert_hazards: bool,
     verify_waits: bool,
+    schedule: bool,
 ) -> PyResult<String> {
     let prog: mica_ir::Program = serde_json::from_str(program_json).map_err(to_py_err)?;
     let opts = mica_codegen::CompileOptions {
+        schedule,
         insert_hazards,
         verify_waits,
         ..mica_codegen::CompileOptions::default()

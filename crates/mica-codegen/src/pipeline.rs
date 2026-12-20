@@ -24,6 +24,8 @@ use serde::{Deserialize, Serialize};
 /// Configuration flags for [`compile_program`].
 #[derive(Clone, Copy, Debug)]
 pub struct CompileOptions {
+    /// Try local scheduling and retain the baseline if pressure grows.
+    pub schedule: bool,
     /// Automatically insert minimal `s_nop` wait-state padding for CDNA hazards.
     pub insert_hazards: bool,
     /// Run the independent register-allocation translation validator immediately after `regalloc`.
@@ -37,6 +39,7 @@ pub struct CompileOptions {
 impl Default for CompileOptions {
     fn default() -> Self {
         Self {
+            schedule: false,
             insert_hazards: true,
             verify_regalloc: true,
             verify_waits: true,
@@ -164,6 +167,31 @@ pub fn compile_program(
         }]
     })?;
     pass_times.insert("cfg_build".to_owned(), ms(t0));
+
+    if opts.schedule {
+        let options = CompileOptions {
+            schedule: false,
+            ..opts
+        };
+        let base = compile_program(program, options)?;
+        let candidate = mica_passes::schedule::schedule(&snap0);
+        if &candidate != program {
+            if let Ok(optimized) = compile_program(&candidate, options) {
+                let a = &base.manifest.allocation;
+                let b = &optimized.manifest.allocation;
+                if [(&a.vgpr, &b.vgpr), (&a.sgpr, &b.sgpr), (&a.agpr, &b.agpr)]
+                    .iter()
+                    .all(|(old, new)| {
+                        new.allocated_dwords <= old.allocated_dwords
+                            && new.peak_live_dwords <= old.peak_live_dwords
+                    })
+                {
+                    return Ok(optimized);
+                }
+            }
+        }
+        return Ok(base);
+    }
 
     // 2. Lower high-level wait directives to minimal exact `s_waitcnt`.
     let t1 = Instant::now();
