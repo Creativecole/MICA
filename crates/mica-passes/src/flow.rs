@@ -32,7 +32,11 @@ pub(crate) fn flow(text: &str) -> Result<Flow, String> {
         if ins.mnemonic == "s_waitcnt" {
             encode_instruction(ins, None).map_err(|e| format!("line {}: {e}", ins.line))?;
         }
-        if class == Some(OpClass::Branch) {
+        if ins.mnemonic == "s_setpc_b64" {
+            succs[i] = pc_targets(&instrs, &labels, i)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| format!("line {}: unresolved branch {}", ins.line, ins.text))?;
+        } else if class == Some(OpClass::Branch) {
             let dest = match ins.operands.first() {
                 Some(ParsedOperand::Symbol(name)) => labels.get(name).copied(),
                 Some(ParsedOperand::Int(d)) => numeric(&instrs, i, *d),
@@ -42,7 +46,10 @@ pub(crate) fn flow(text: &str) -> Result<Flow, String> {
             .ok_or_else(|| format!("line {}: unresolved branch {}", ins.line, ins.text))?;
             succs[i].push(dest);
         }
-        if class != Some(OpClass::Endpgm) && ins.mnemonic != "s_branch" && i + 1 < n {
+        if class != Some(OpClass::Endpgm)
+            && !matches!(ins.mnemonic.as_str(), "s_branch" | "s_setpc_b64")
+            && i + 1 < n
+        {
             succs[i].push(i + 1);
         }
         for &dst in &succs[i] {
@@ -65,6 +72,89 @@ pub(crate) fn flow(text: &str) -> Result<Flow, String> {
         preds,
         reachable,
     })
+}
+
+// Resolve only straight-line PC-relative thunks and leaf calls saving PC in VCC.
+fn pc_targets(
+    code: &[ParsedInstruction],
+    labels: &HashMap<String, usize>,
+    i: usize,
+) -> Option<Vec<usize>> {
+    use mica_isa::asm::RegFile::S;
+    use ParsedOperand::{Int, Reg};
+    let set = &code[i];
+    if set.text.trim() == "s_setpc_b64 vcc" {
+        let start = 1 + code[..i]
+            .iter()
+            .rposition(|s| !s.mnemonic.starts_with("v_pk_"))?;
+        if start == 0
+            || code[start - 1].mnemonic != "s_branch"
+            || code[start..i]
+                .iter()
+                .any(|s| !s.mnemonic.starts_with("v_pk_") || s.text.contains("vcc"))
+        {
+            return None;
+        }
+        let mut returns = vec![];
+        for (j, s) in code.iter().enumerate() {
+            if matches!(s.operands.first(),Some(ParsedOperand::Symbol(name)) if labels.get(name).is_some_and(|l|(start..=i).contains(l)))
+            {
+                if j < 2
+                    || j + 1 >= code.len()
+                    || s.mnemonic != "s_branch"
+                    || code[j - 2].text.trim() != "s_getpc_b64 vcc"
+                    || code[j - 1].text.trim() != "s_add_i32 vcc_lo, vcc_lo, 8"
+                    || labels.values().any(|&l| l == j || l == j - 1)
+                {
+                    return None;
+                }
+                returns.push(j + 1);
+            }
+        }
+        return Some(returns);
+    }
+    let [Reg {
+        file: S,
+        start,
+        count: 2,
+    }] = set.operands.as_slice()
+    else {
+        return None;
+    };
+    let lo = Reg {
+        file: S,
+        start: *start,
+        count: 1,
+    };
+    let hi = Reg {
+        file: S,
+        start: start.checked_add(1)?,
+        count: 1,
+    };
+    let [get, add, carry] = code.get(i.checked_sub(3)?..i)? else {
+        return None;
+    };
+    let [d, a, Int(offset)] = add.operands.as_slice() else {
+        return None;
+    };
+    if get.mnemonic != "s_getpc_b64"
+        || get.operands != set.operands
+        || add.mnemonic != "s_add_u32"
+        || d != &lo
+        || a != &lo
+        || carry.mnemonic != "s_addc_u32"
+        || carry.operands != [hi.clone(), hi, Int(0)]
+        || labels.values().any(|&l| l > i - 3 && l <= i)
+    {
+        return None;
+    }
+    let target = get
+        .byte_offset?
+        .checked_add(4)?
+        .checked_add_signed(*offset)?;
+    Some(vec![code
+        .iter()
+        .position(|s| s.byte_offset == Some(target))?])
 }
 
 // SOPP displacements count dwords from the end of the branch, not instructions.

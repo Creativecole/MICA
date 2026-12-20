@@ -9,7 +9,7 @@ use mica_isa::{
 };
 use mica_passes::{
     checks::{audit_asm_static, StaticAuditOptions},
-    hazards::audit_asm_hazards,
+    hazards::audit_asm_hazards_for_target,
     waitcnt::verify_asm_waits,
 };
 use serde::{Deserialize, Serialize};
@@ -78,7 +78,7 @@ pub struct AuditReport {
 pub fn audit_asm(asm_text: &str, target: Target, kernel_name: &str) -> AuditReport {
     let mix = compute_instruction_mix(asm_text);
     let mut findings = verify_asm_waits(asm_text, target);
-    findings.extend(audit_asm_hazards(asm_text));
+    findings.extend(audit_asm_hazards_for_target(asm_text, target));
     findings.extend(audit_asm_static(
         asm_text,
         target,
@@ -153,7 +153,16 @@ pub fn audit_code_object(
         });
 
         match decode_stream_for_target(&k.code_bytes, obj.target) {
-            Ok(words) => {
+            Ok(mut words) => {
+                let mut entry = 0;
+                if words.iter().any(|w| w.text.contains(".Lffffffff")) {
+                    if let Some((code, start)) = crate::elf::enclosing_text(image, k) {
+                        if let Ok(full) = decode_stream_for_target(code, obj.target) {
+                            words = full;
+                            entry = start;
+                        }
+                    }
+                }
                 // Reconstruct label-annotated assembly text with byte offsets preserved.
                 let mut targets = std::collections::BTreeSet::new();
                 for w in &words {
@@ -167,6 +176,10 @@ pub fn audit_code_object(
                     }
                 }
                 let mut asm = String::new();
+                if entry != 0 {
+                    targets.insert(format!(".L{entry:x}"));
+                    asm.push_str(&format!("s_branch .L{entry:x}\n"));
+                }
                 for w in &words {
                     let lbl = format!(".L{:x}", w.offset);
                     if targets.contains(&lbl) {

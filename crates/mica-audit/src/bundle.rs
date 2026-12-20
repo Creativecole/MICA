@@ -101,35 +101,70 @@ impl<'a> Iterator for Entries<'a> {
 
 /// Validate the entire directory before exposing even the first matching image.
 pub(crate) fn select(image: &[u8], target: Target) -> Result<&[u8], ElfError> {
+    select_bundle_slice(image, Some(target)).map(|(payload, _)| payload)
+}
+
+/// Validate an optional Clang offload bundle and return `(elf_slice, byte_offset)`.
+/// When `target` is `None` for a bundle, accepts it only if exactly one supported target
+/// (`gfx942` or `gfx950`) is present.
+pub fn select_bundle_slice(
+    image: &[u8],
+    target: Option<Target>,
+) -> Result<(&[u8], usize), ElfError> {
     if image.starts_with(b"CCOB") {
         return Err(ElfError(
             "CCOB compression requires external decompression".into(),
         ));
     }
     let Some(fields) = image.strip_prefix(SIGNATURE) else {
-        return Ok(image);
+        return Ok((image, 0));
     };
     let mut entries = Entries::parse(image, fields)?;
     let mut first_data = image.len();
     let mut selected = None;
+    let mut supported_matches: Vec<(&[u8], usize)> = Vec::new();
     for entry in entries.by_ref() {
         let entry = entry?;
         if !entry.payload.is_empty() {
             first_data = first_data.min(entry.start);
         }
-        if selected.is_none() && entry.matches(target.name().as_bytes()) {
-            selected = Some(entry.payload);
+        match target {
+            Some(t) => {
+                if selected.is_none() && entry.matches(t.name().as_bytes()) {
+                    selected = Some((entry.payload, entry.start));
+                }
+            }
+            None => {
+                if entry.matches(Target::Gfx942.name().as_bytes())
+                    || entry.matches(Target::Gfx950.name().as_bytes())
+                {
+                    supported_matches.push((entry.payload, entry.start));
+                }
+            }
         }
     }
     if first_data < image.len() - entries.directory.0.len() {
         return Err(ElfError("bundle payload overlaps its directory".into()));
     }
-    if let Some(payload) = selected {
-        return Ok(payload);
+    if let Some(found) = selected {
+        return Ok(found);
+    }
+    if target.is_none() {
+        if supported_matches.len() == 1 {
+            return Ok(supported_matches[0]);
+        }
+        if supported_matches.len() > 1 {
+            return Err(ElfError(
+                "multiple supported targets in bundle; specify --target".into(),
+            ));
+        }
     }
     // Bound the diagnostic even for untrusted inputs. Successful lookups
     // never allocate a list of bundle names.
-    let mut error = format!("no image for {} in bundle; first IDs:", target.name());
+    let mut error = match target {
+        Some(t) => format!("no image for {} in bundle; first IDs:", t.name()),
+        None => "no supported target image (gfx942/gfx950) in bundle; first IDs:".to_owned(),
+    };
     for entry in Entries::parse(image, fields)?.take(8) {
         let id = entry?.id;
         error.push(' ');
