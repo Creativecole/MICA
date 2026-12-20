@@ -607,6 +607,12 @@ impl Wave {
         report: &mut Report,
     ) -> Result<(), String> {
         use RegFile::V;
+        if matches!(
+            op,
+            "ds_read2_b32" | "ds_read2_b64" | "ds_write2_b32" | "ds_write2_b64"
+        ) {
+            return self.ds2(op, i, lds, report);
+        }
         if !i
             .mods
             .iter()
@@ -694,6 +700,116 @@ impl Wave {
                 }
             }
             self.ds_reads.push_back((d..d + width, self.exec, file));
+        }
+        Ok(())
+    }
+
+    fn ds2(
+        &mut self,
+        op: &str,
+        i: &ParsedInstruction,
+        lds: &[Option<u32>],
+        report: &mut Report,
+    ) -> Result<(), String> {
+        use RegFile::V;
+        let mut off0 = 0u32;
+        let mut off1 = 0u32;
+        for m in &i.mods {
+            match m {
+                ParsedMod::KeyValue { key, value } if key == "offset0" => {
+                    off0 = value.parse::<u32>().map_err(|_| "invalid DS offset0")?;
+                }
+                ParsedMod::KeyValue { key, value } if key == "offset1" => {
+                    off1 = value.parse::<u32>().map_err(|_| "invalid DS offset1")?;
+                }
+                _ => return Err("unsupported DS2 modifiers".into()),
+            }
+        }
+        let width = if op.ends_with("_b64") { 2usize } else { 1usize };
+        let stride = (width as u32) * 4;
+        let (is_read, addr_op, dst_op, data_ops) = match (op, i.operands.as_slice()) {
+            ("ds_read2_b32" | "ds_read2_b64", [d, a]) => (true, a, Some(d), None),
+            ("ds_write2_b32" | "ds_write2_b64", [a, s0, s1]) => (false, a, None, Some((s0, s1))),
+            _ => return Err("unsupported DS2 instruction".into()),
+        };
+        let addr = reg(addr_op, V, 1)?;
+        let srcs = match data_ops {
+            Some((s0, s1)) => Some((
+                self.vector_range(s0, width as u16)?,
+                self.vector_range(s1, width as u16)?,
+            )),
+            None => None,
+        };
+        if is_read {
+            if let Some(mem) = &mut self.pending {
+                mem.begin_read();
+            }
+        }
+        let mut offsets0 = [0u32; 64];
+        let mut offsets1 = [0u32; 64];
+        let mut result = [[LdsWord::Value(0); 4]; 64];
+        for lane in self.active() {
+            let base = self.v[addr][lane].read()?;
+            let b0 = base.wrapping_add(off0.wrapping_mul(stride));
+            let b1 = base.wrapping_add(off1.wrapping_mul(stride));
+            offsets0[lane] = b0;
+            offsets1[lane] = b1;
+            let idx0 = (b0 / 4) as usize;
+            let idx1 = (b1 / 4) as usize;
+            if b0 % 4 != 0 || idx0 + width > lds.len() {
+                return Err(format!("lane {lane}: invalid LDS address {b0}"));
+            }
+            if b1 % 4 != 0 || idx1 + width > lds.len() {
+                return Err(format!("lane {lane}: invalid LDS address {b1}"));
+            }
+            self.check_ds(idx0, width)?;
+            self.check_ds(idx1, width)?;
+            if let Some(((f0, s0), (f1, s1))) = srcs {
+                for j in 0..width {
+                    let w0 = match self.vectors(f0)[s0 + j][lane].read_or_poison()? {
+                        Ok(v) => LdsWord::Value(v),
+                        Err(orig) => LdsWord::Unpublished(orig),
+                    };
+                    self.ds_writes.push((idx0 + j, w0));
+                }
+                for j in 0..width {
+                    let w1 = match self.vectors(f1)[s1 + j][lane].read_or_poison()? {
+                        Ok(v) => LdsWord::Value(v),
+                        Err(orig) => LdsWord::Unpublished(orig),
+                    };
+                    self.ds_writes.push((idx1 + j, w1));
+                }
+            } else {
+                for (slot, (idx, byte)) in [(0, (idx0, b0)), (width, (idx1, b1))] {
+                    for j in 0..width {
+                        if let Some(mem) = &mut self.pending {
+                            mem.read(idx + j);
+                        }
+                        result[lane][slot + j] = match self.local.get(&(idx + j)).copied() {
+                            Some(w) => w,
+                            None => match lds[idx + j] {
+                                Some(v) => LdsWord::Value(v),
+                                None => LdsWord::Unpublished(byte + (j as u32) * 4),
+                            },
+                        };
+                    }
+                }
+            }
+        }
+        report.record_lds(op, &offsets0[..self.lanes], width, self.exec);
+        report.record_lds(op, &offsets1[..self.lanes], width, self.exec);
+        if let Some(d) = dst_op {
+            let (file, d) = self.vector_range(d, (width * 2) as u16)?;
+            for lane in self.active() {
+                for (j, &word) in result[lane].iter().enumerate().take(width * 2) {
+                    let pending = match word {
+                        LdsWord::Value(bits) => Word::Pending(bits),
+                        LdsWord::Unpublished(b) => Word::PendingUnpublished(b),
+                    };
+                    self.vectors(file)[d + j][lane].write(pending)?;
+                }
+            }
+            self.ds_reads.push_back((d..d + width * 2, self.exec, file));
         }
         Ok(())
     }
@@ -826,6 +942,7 @@ impl Wave {
                 | "v_cvt_f32_f16"
                 | "v_add_f32"
                 | "v_sub_f32"
+                | "v_subrev_f32"
                 | "v_mul_f32"
                 | "v_max_f32"
                 | "v_min_f32"
@@ -838,7 +955,7 @@ impl Wave {
         }
         match (op, i.operands.as_slice()) {
             ("s_endpgm", []) => self.retire_vm(0, buffers),
-            ("s_nop", [Op::Int(_)]) => {}
+            ("s_nop" | "s_setprio" | "s_sleep", [Op::Int(_)]) => {}
             ("s_set_gpr_idx_on", [src, Op::Int(mode)]) => {
                 if *mode != 8 {
                     return Err("unsupported GPR index mode".into());
@@ -1399,13 +1516,17 @@ impl Wave {
                     self.v[d][lane].write(next)?;
                 }
             }
-            ("v_sub_f32" | "v_mul_f32" | "v_max_f32" | "v_min_f32", [dst, _, _]) => {
+            (
+                "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_max_f32" | "v_min_f32",
+                [dst, _, _],
+            ) => {
                 let d = reg(dst, V, 1)?;
                 for lane in self.active() {
                     let x = self.f32_src(i, 1, lane)?;
                     let y = self.f32_src(i, 2, lane)?;
                     let bits = match op {
                         "v_sub_f32" => self.fp.add(x, y, true),
+                        "v_subrev_f32" => self.fp.add(y, x, true),
                         "v_mul_f32" => self.fp.multiply(x, y),
                         "v_max_f32" => self.fp.f32_minmax(x, y, true),
                         _ => self.fp.f32_minmax(x, y, false),
@@ -1415,8 +1536,8 @@ impl Wave {
             }
             (
                 "v_add_u32" | "v_lshlrev_b32" | "v_xor_b32" | "v_or_b32" | "v_mul_u32_u24"
-                | "v_sub_u32" | "v_subrev_u32" | "v_and_b32" | "v_lshrrev_b32" | "v_mul_i32_i24"
-                | "v_mul_lo_u32" | "v_mul_hi_u32",
+                | "v_sub_u32" | "v_subrev_u32" | "v_and_b32" | "v_lshrrev_b32" | "v_ashrrev_i32"
+                | "v_mul_i32_i24" | "v_mul_lo_u32" | "v_mul_hi_u32",
                 [dst, a, b],
             ) => {
                 let d = reg(dst, V, 1)?;
@@ -1432,6 +1553,7 @@ impl Wave {
                         "v_or_b32" => a | b,
                         "v_and_b32" => a & b,
                         "v_lshrrev_b32" => b.wrapping_shr(a),
+                        "v_ashrrev_i32" => ((b as i32).wrapping_shr(a)) as u32,
                         "v_mul_lo_u32" => a.wrapping_mul(b),
                         "v_mul_hi_u32" => ((u64::from(a) * u64::from(b)) >> 32) as u32,
                         _ => {
@@ -1989,6 +2111,70 @@ v_cvt_pk_fp8_f32 v3, v1, v2 op_sel:[0,0,1]",
                     "{target:?} preserve lo lane {lane}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn ds2_and_dsl_alu_ops_behave_accurately() {
+        for target in [mica_isa::Target::Gfx942, mica_isa::Target::Gfx950] {
+            let mut w = Wave::new(target, 0, None, None, 0, 64, 0);
+            w.exec = 0b1;
+            w.lanes = 1;
+            w.v[0][0] = Word::Ready(16);
+            w.v[4][0] = Word::Ready(0x1111_2222);
+            w.v[5][0] = Word::Ready(0x3333_4444);
+            w.v[6][0] = Word::Ready(0x5555_6666);
+            w.v[7][0] = Word::Ready(0x7777_8888);
+            let mut lds = vec![None; 64];
+            let mut report = Report::default();
+            report.lds.banks = target.spec().lds_banks as usize;
+            let exec_ds =
+                |w: &mut Wave, text: &str, lds: &mut [Option<u32>], report: &mut Report| {
+                    let mut items = parse_asm(text).unwrap();
+                    let Some(AsmItem::Instruction(ins)) = items.pop() else {
+                        panic!("expected instruction");
+                    };
+                    w.ds(&ins.mnemonic, &ins, lds, report).unwrap();
+                };
+            // offset0=1 -> +8B (24B = idx 6), offset1=3 -> +24B (40B = idx 10)
+            exec_ds(
+                &mut w,
+                "ds_write2_b64 v0, v[4:5], v[6:7] offset0:1 offset1:3",
+                &mut lds,
+                &mut report,
+            );
+            for (idx, val) in w.ds_writes.drain(..) {
+                lds[idx] = match val {
+                    LdsWord::Value(v) => Some(v),
+                    LdsWord::Unpublished(_) => panic!("unexpected poison"),
+                };
+            }
+            assert_eq!(lds[6], Some(0x1111_2222));
+            assert_eq!(lds[7], Some(0x3333_4444));
+            assert_eq!(lds[10], Some(0x5555_6666));
+            assert_eq!(lds[11], Some(0x7777_8888));
+            exec_ds(
+                &mut w,
+                "ds_read2_b64 v[8:11], v0 offset0:1 offset1:3",
+                &mut lds,
+                &mut report,
+            );
+            issue(&mut w, "s_waitcnt lgkmcnt(0)").unwrap();
+            assert_eq!(w.v[8][0].read().unwrap(), 0x1111_2222);
+            assert_eq!(w.v[9][0].read().unwrap(), 0x3333_4444);
+            assert_eq!(w.v[10][0].read().unwrap(), 0x5555_6666);
+            assert_eq!(w.v[11][0].read().unwrap(), 0x7777_8888);
+
+            // s_setprio, s_sleep, v_subrev_f32, v_ashrrev_i32
+            issue(&mut w, "s_setprio 0x2").unwrap();
+            issue(&mut w, "s_sleep 0x1").unwrap();
+            w.v[1][0] = Word::Ready(2.0f32.to_bits());
+            w.v[2][0] = Word::Ready(5.0f32.to_bits());
+            issue(&mut w, "v_subrev_f32 v3, v1, v2").unwrap();
+            assert_eq!(f32::from_bits(w.v[3][0].read().unwrap()), 3.0);
+            w.v[1][0] = Word::Ready((-16i32) as u32);
+            issue(&mut w, "v_ashrrev_i32 v3, 2, v1").unwrap();
+            assert_eq!(w.v[3][0].read().unwrap() as i32, -4);
         }
     }
 }

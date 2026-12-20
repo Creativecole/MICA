@@ -1149,14 +1149,23 @@ fn encode_vopc_sdwa(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u
 
 fn encode_vop2(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>, CodecError> {
     check_no_operand_mods(ins)?;
-    if !ins.mods.is_empty() || ins.operands.len() != entry.ops.len() {
+    // VOP2 `v_cndmask_b32` may spell its implicit `vcc` mask as a trailing 4th operand.
+    let vcc_suffix = entry.mnem == "v_cndmask_b32"
+        && ins.operands.len() == entry.ops.len() + 1
+        && matches!(ins.operands.last(), Some(ParsedOperand::Named(n)) if n == "vcc");
+    let ops = if vcc_suffix {
+        &ins.operands[..entry.ops.len()]
+    } else {
+        ins.operands.as_slice()
+    };
+    if !ins.mods.is_empty() || ops.len() != entry.ops.len() {
         return Err(CodecError::new(None, "invalid VOP2 operands or modifiers"));
     }
     let mut vdst = 0u8;
     let mut vsrc1 = 0u8;
     let mut src0 = 0u16;
     let mut lit = None;
-    for (o, op) in entry.ops.iter().zip(&ins.operands) {
+    for (o, op) in entry.ops.iter().zip(ops) {
         match o.field.as_str() {
             "vdst" => vdst = encode_vgpr_dw(Some(op), o.dwords)?,
             "vsrc1" => vsrc1 = encode_vgpr_dw(Some(op), o.dwords)?,

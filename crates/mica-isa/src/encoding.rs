@@ -322,6 +322,26 @@ mod tests {
                 Target::Gfx950,
                 "v_fma_f32 v4, -v2, |v3|, v4",
             ),
+            (Target::Gfx942, "s_setprio 0x1"),
+            (Target::Gfx942, "s_sleep 0x1"),
+            (Target::Gfx942, "v_cndmask_b32 v2, v0, v1, vcc"),
+            (Target::Gfx942, "v_cndmask_b32_e64 v2, v0, v1, vcc"),
+            (Target::Gfx942, "v_cmp_lt_u32_e64 vcc, v1, s4"),
+            (Target::Gfx942, "s_and_saveexec_b64 s[4:5], vcc"),
+            (Target::Gfx942, "v_subrev_f32 v2, v0, v1"),
+            (Target::Gfx942, "v_ashrrev_i32 v2, 4, v1"),
+            (
+                Target::Gfx942,
+                "ds_write2_b64 v0, v[4:5], v[6:7] offset0:1 offset1:3",
+            ),
+            (
+                Target::Gfx942,
+                "ds_read2_b64 v[8:11], v0 offset0:1 offset1:3",
+            ),
+            (
+                Target::Gfx950,
+                "ds_read2_b32 v[4:5], v0 offset0:2 offset1:5",
+            ),
         ];
         for &(target, text) in cases {
             let mut items = parse_asm(text).unwrap_or_else(|e| panic!("{text}: {e}"));
