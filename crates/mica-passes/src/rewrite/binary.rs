@@ -1,0 +1,320 @@
+//! Cross-basic-block wait motion, wait relaxation, and incremental NOP elimination/shrinking.
+
+use std::collections::HashMap;
+
+use mica_isa::{asm::ParsedOperand, OpClass};
+
+use super::*;
+
+fn wait_covers(outer: (Option<u8>, Option<u8>), inner: (Option<u8>, Option<u8>)) -> bool {
+    let vm_ok = match outer.0 {
+        None => true,
+        Some(ov) => inner.0.is_some_and(|iv| iv <= ov),
+    };
+    let lgkm_ok = match outer.1 {
+        None => true,
+        Some(ol) => inner.1.is_some_and(|il| il <= ol),
+    };
+    vm_ok && lgkm_ok
+}
+
+fn wait_has_pending_side_effect(
+    st: &crate::waitcnt::AsmQueueState,
+    vm: Option<u8>,
+    lgkm: Option<u8>,
+) -> bool {
+    if vm.is_some()
+        && (st.vm_saturated
+            || st.vm.iter().any(|op| {
+                matches!(
+                    op.class,
+                    OpClass::VmemLdsDma | OpClass::VmemStore | OpClass::ScratchStore
+                )
+            }))
+    {
+        return true;
+    }
+    if lgkm.is_some()
+        && (st.lgkm_saturated || st.lgkm.iter().any(|op| op.class == OpClass::DsWrite))
+    {
+        return true;
+    }
+    false
+}
+
+/// Relaxes over-conservative explicit `vmcnt(v)` / `lgkmcnt(l)` waits to the largest count
+/// that still passes independent wait and hazard checks across the entire CFG.
+pub(super) fn relax_waits_in_blocks(
+    items: &mut [Item],
+    target: Target,
+    stats: &mut WaitOptStats,
+) -> Result<bool, String> {
+    let f = items_to_flow(items)?;
+    let in_q = analyze_asm_queues(&f, target)?;
+    let protected = clause_protected(items);
+    let max_vm = target.spec().max_vmcnt.min(14);
+    let max_lgkm = target.spec().max_lgkmcnt.min(14);
+
+    let mut changed = false;
+    let mut instr_idx = 0usize;
+    for pos in 0..items.len() {
+        let Item::Instr(ins) = &items[pos] else {
+            continue;
+        };
+        let cur = instr_idx;
+        instr_idx += 1;
+        if protected.contains(&pos) {
+            continue;
+        }
+        let Some((vm, lgkm)) = explicit_vm_lgkm_wait(ins) else {
+            continue;
+        };
+        let st = &in_q[cur];
+        let mut best_vm = vm;
+        let mut best_lgkm = lgkm;
+
+        // Only relax `vmcnt` when no store or LDS DMA is in flight (so memory ordering stays strict).
+        if let Some(v) = vm {
+            let side_fx = st.vm.iter().any(|op| {
+                matches!(
+                    op.class,
+                    OpClass::VmemLdsDma | OpClass::VmemStore | OpClass::ScratchStore
+                )
+            });
+            if !st.vm_saturated && !side_fx && st.vm.len() > usize::from(v) + 1 {
+                let top = (st.vm.len() - 1).min(usize::from(max_vm)) as u8;
+                for cand in (v + 1..=top).rev() {
+                    let Some(text) = format_wait(Some(cand), best_lgkm) else {
+                        continue;
+                    };
+                    let saved = items[pos].clone();
+                    items[pos] = Item::Instr(parse_wait_instr(&text)?);
+                    if is_verified_clean(items, target) {
+                        best_vm = Some(cand);
+                        break;
+                    }
+                    items[pos] = saved;
+                }
+            }
+        }
+
+        // Only relax `lgkmcnt` when no unordered SMEM or DsWrite is in flight.
+        if let Some(l) = lgkm {
+            let side_fx = st
+                .lgkm
+                .iter()
+                .any(|op| matches!(op.class, OpClass::Smem | OpClass::DsWrite));
+            if !st.lgkm_saturated && !side_fx && st.lgkm.len() > usize::from(l) + 1 {
+                let top = (st.lgkm.len() - 1).min(usize::from(max_lgkm)) as u8;
+                for cand in (l + 1..=top).rev() {
+                    let Some(text) = format_wait(best_vm, Some(cand)) else {
+                        continue;
+                    };
+                    let saved = items[pos].clone();
+                    items[pos] = Item::Instr(parse_wait_instr(&text)?);
+                    if is_verified_clean(items, target) {
+                        best_lgkm = Some(cand);
+                        break;
+                    }
+                    items[pos] = saved;
+                }
+            }
+        }
+
+        if best_vm != vm || best_lgkm != lgkm {
+            stats.waits_relaxed += 1;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+/// Moves waits across unconditional single-predecessor branches and conditional exits
+/// where the alternate arm already drains the same wait.
+pub(super) fn move_across_branches(
+    items: &mut Vec<Item>,
+    target: Target,
+    stats: &mut WaitOptStats,
+) -> Result<bool, String> {
+    let cfg = items_to_flow(items)?;
+    let in_q = analyze_asm_queues(&cfg, target)?;
+    let protected = clause_protected(items);
+
+    let mut positions = Vec::with_capacity(cfg.instrs.len());
+    for (pos, item) in items.iter().enumerate() {
+        if matches!(item, Item::Instr(_)) {
+            positions.push(pos);
+        }
+    }
+
+    let mut moved: HashMap<usize, Item> = HashMap::new();
+    let mut removed: HashSet<usize> = HashSet::new();
+
+    // Pass 1: unconditional s_branch -> single-predecessor forward target.
+    for (dst, preds) in cfg.preds.iter().enumerate().skip(1) {
+        let &[src] = preds.as_slice() else { continue };
+        let branch = &cfg.instrs[src];
+        if src >= dst
+            || branch.mnemonic != "s_branch"
+            || !cfg.reachable[src]
+            || !matches!(branch.operands.first(), Some(ParsedOperand::Symbol(_)))
+        {
+            continue;
+        }
+        let i = positions[src];
+        if i == 0 || removed.contains(&(i - 1)) || protected.contains(&(i - 1)) {
+            continue;
+        }
+        if let Item::Instr(w) = &items[i - 1] {
+            if explicit_vm_lgkm_wait(w).is_some() && !protected.contains(&positions[dst]) {
+                moved.insert(positions[dst], items[i - 1].clone());
+                removed.insert(i - 1);
+            }
+        }
+    }
+
+    // Pass 2: conditional s_cbranch_* where one single-pred arm already covers the wait
+    // (or exits via s_endpgm with no pending stores/DMAs); move the wait into the other arm.
+    for (src, branch) in cfg.instrs.iter().enumerate() {
+        if !cfg.reachable[src]
+            || !branch.mnemonic.starts_with("s_cbranch_")
+            || cfg.succs[src].len() != 2
+        {
+            continue;
+        }
+        let i = positions[src];
+        if i == 0 || removed.contains(&(i - 1)) || protected.contains(&(i - 1)) {
+            continue;
+        }
+        let Item::Instr(wait_ins) = &items[i - 1] else {
+            continue;
+        };
+        let Some(wait_spec) = explicit_vm_lgkm_wait(wait_ins) else {
+            continue;
+        };
+        let s0 = cfg.succs[src][0];
+        let s1 = cfg.succs[src][1];
+        if s0 == src || s1 == src || cfg.preds[s0] != [src] || cfg.preds[s1] != [src] {
+            continue;
+        }
+        let side_fx = wait_has_pending_side_effect(&in_q[src], wait_spec.0, wait_spec.1);
+        let covers = |idx: usize| -> bool {
+            let ins = &cfg.instrs[idx];
+            if let Some(inner) = explicit_vm_lgkm_wait(ins) {
+                wait_covers(wait_spec, inner)
+            } else {
+                !side_fx && ins.mnemonic == "s_endpgm"
+            }
+        };
+        let target_arm = if covers(s0) && !covers(s1) {
+            Some(s1)
+        } else if covers(s1) && !covers(s0) {
+            Some(s0)
+        } else {
+            None
+        };
+        if let Some(arm) = target_arm {
+            if !moved.contains_key(&positions[arm])
+                && arm > src
+                && !protected.contains(&positions[arm])
+            {
+                moved.insert(positions[arm], items[i - 1].clone());
+                removed.insert(i - 1);
+            }
+        }
+    }
+
+    let count = moved.len();
+    if count == 0 {
+        return Ok(false);
+    }
+
+    let mut trial = Vec::with_capacity(items.len());
+    for (pos, item) in items.iter().enumerate() {
+        if let Some(m) = moved.remove(&pos) {
+            trial.push(m);
+        }
+        if !removed.contains(&pos) {
+            trial.push(item.clone());
+        }
+    }
+    if is_verified_clean(&trial, target) {
+        *items = trial;
+        stats.branch_waits_moved += count;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Removes fully redundant `s_nop` instructions and shrinks oversized `s_nop k` using an
+/// incremental local 16-state window hazard model (zero text re-parsing).
+pub(super) fn eliminate_and_shrink_nops(
+    items: &mut Vec<Item>,
+    target: Target,
+    stats: &mut WaitOptStats,
+) -> Result<bool, String> {
+    let protected = clause_protected(items);
+    let f = items_to_flow(items)?;
+    let mut model = HazardModel::new(&f);
+
+    let mut nop_sites: Vec<(usize, usize, u8)> = Vec::new();
+    let mut instr_idx = 0usize;
+    for (pos, it) in items.iter().enumerate() {
+        let Item::Instr(ins) = it else { continue };
+        let cur = instr_idx;
+        instr_idx += 1;
+        if ins.mnemonic == "s_nop" && !protected.contains(&pos) {
+            if let Some(ParsedOperand::Int(v)) = ins.operands.first() {
+                nop_sites.push((pos, cur, (*v).clamp(0, 15) as u8));
+            }
+        }
+    }
+
+    let mut edits: Vec<(usize, Option<u8>)> = Vec::new();
+    for (pos, idx, orig_imm) in nop_sites.into_iter().rev() {
+        model.set_step(idx, 0);
+        if model.check_local_window(idx, target) {
+            stats.nops_removed += 1;
+            stats.nop_wait_states_saved += usize::from(orig_imm) + 1;
+            edits.push((pos, None));
+            continue;
+        }
+        if orig_imm == 0 {
+            model.set_step(idx, 1);
+            continue;
+        }
+        let mut lo = 0u8;
+        let mut hi = orig_imm;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            model.set_step(idx, u32::from(mid) + 1);
+            if model.check_local_window(idx, target) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        if lo < orig_imm {
+            model.set_step(idx, u32::from(lo) + 1);
+            stats.nops_shrunk += 1;
+            stats.nop_wait_states_saved += usize::from(orig_imm - lo);
+            edits.push((pos, Some(lo)));
+        } else {
+            model.set_step(idx, u32::from(orig_imm) + 1);
+        }
+    }
+
+    let changed = !edits.is_empty();
+    for (pos, next) in edits {
+        match next {
+            None => {
+                items.remove(pos);
+            }
+            Some(imm) => {
+                items[pos] = Item::Instr(parse_wait_instr(&format!("s_nop {imm}"))?);
+            }
+        }
+    }
+    Ok(changed)
+}

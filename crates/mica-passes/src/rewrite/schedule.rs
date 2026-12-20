@@ -1,0 +1,448 @@
+//! Dependency-DAG basic-block list scheduler and hazard-slot filler.
+
+use mica_isa::{asm::ParsedOperand, lookup_op, OpClass, Target, WaitQueue};
+
+use super::{
+    alias::{self, AliasResult},
+    clause_protected, dep, is_block_boundary, is_verified_clean, items_to_flow, pressure, Item,
+    WaitOptStats,
+};
+
+fn is_load_class(class: Option<OpClass>) -> bool {
+    matches!(
+        class,
+        Some(OpClass::VmemLoad | OpClass::Smem | OpClass::DsRead | OpClass::ScratchLoad)
+    )
+}
+
+fn op_latency(class: Option<OpClass>, mnem: &str) -> u32 {
+    match class {
+        Some(OpClass::VmemLoad | OpClass::VmemLdsDma | OpClass::ScratchLoad) => 120,
+        Some(OpClass::Smem) => 40,
+        Some(OpClass::DsRead) => 20,
+        Some(OpClass::Mfma) => {
+            if mnem.contains("32x32") {
+                32
+            } else {
+                16
+            }
+        }
+        _ => 4,
+    }
+}
+
+fn has_gpr_idx(items: &[Item]) -> bool {
+    items.iter().any(|it| {
+        matches!(
+            it,
+            Item::Instr(ins)
+                if matches!(ins.mnemonic.as_str(), "s_set_gpr_idx_on" | "s_set_gpr_idx_mode")
+        )
+    })
+}
+
+fn collect_blocks(items: &[Item]) -> Vec<std::ops::Range<usize>> {
+    let mut blocks = Vec::new();
+    let mut start = 0usize;
+    for (pos, item) in items.iter().enumerate() {
+        if is_block_boundary(item) {
+            if start < pos {
+                blocks.push(start..pos);
+            }
+            start = pos + 1;
+        }
+    }
+    if start < items.len() {
+        blocks.push(start..items.len());
+    }
+    blocks
+}
+
+fn schedule_region(
+    region: &[mica_isa::asm::ParsedInstruction],
+    kernarg_ok: bool,
+    stats: &mut WaitOptStats,
+) -> Option<Vec<usize>> {
+    let n = region.len();
+    if n < 2 {
+        return None;
+    }
+    let refs: Vec<_> = region.iter().collect();
+    let rws: Vec<_> = region.iter().map(dep::full_rw).collect();
+    let mems = alias::analyze_block_memory(&refs, kernarg_ok);
+    let specs: Vec<_> = region
+        .iter()
+        .map(|ins| lookup_op(&ins.mnemonic, ins.has_lds_mod()))
+        .collect();
+    let classes: Vec<_> = specs.iter().map(|s| s.map(|x| x.class)).collect();
+    let queues: Vec<_> = specs.iter().map(|s| s.map(|x| x.queue)).collect();
+
+    if !classes.iter().any(|&c| is_load_class(c)) {
+        return None;
+    }
+
+    let mut succs = vec![Vec::<usize>::new(); n];
+    let mut indeg = vec![0usize; n];
+    let mut alias_queries = 0usize;
+    let mut no_alias_proven = 0usize;
+
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let mut must_order = dep::regs_conflict(&rws[i], &rws[j]);
+            if !must_order
+                && queues[i].is_some()
+                && queues[i] == queues[j]
+                && matches!(queues[i], Some(WaitQueue::Vmcnt | WaitQueue::Lgkmcnt))
+            {
+                // Preserve FIFO issue order on the same wait counter queue.
+                must_order = true;
+            }
+            if !must_order {
+                if let (Some(ma), Some(mb)) = (&mems[i], &mems[j]) {
+                    alias_queries += 1;
+                    match alias::may_alias(ma, mb) {
+                        AliasResult::MayAlias => must_order = true,
+                        AliasResult::NoAlias => no_alias_proven += 1,
+                    }
+                }
+            }
+            if must_order {
+                succs[i].push(j);
+                indeg[j] += 1;
+            }
+        }
+    }
+
+    // Critical-path height (longest latency chain to region end).
+    let mut height = vec![0u32; n];
+    for i in (0..n).rev() {
+        let self_lat = op_latency(classes[i], &region[i].mnemonic);
+        let child = succs[i].iter().map(|&j| height[j]).max().unwrap_or(0);
+        height[i] = self_lat + child;
+    }
+
+    // Greedy list scheduling: hoist loads first, then highest critical path, then original order.
+    let mut ready: Vec<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
+    let mut order = Vec::with_capacity(n);
+    while !ready.is_empty() {
+        let best_pos = ready
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, &idx)| {
+                let load_pri = usize::from(!is_load_class(classes[idx]));
+                (load_pri, std::cmp::Reverse(height[idx]), idx)
+            })
+            .map(|(p, _)| p)
+            .unwrap();
+        let node = ready.swap_remove(best_pos);
+        order.push(node);
+        for &s in &succs[node] {
+            indeg[s] -= 1;
+            if indeg[s] == 0 {
+                ready.push(s);
+            }
+        }
+    }
+
+    stats.alias_queries += alias_queries;
+    stats.no_alias_proven += no_alias_proven;
+    if order.len() != n
+        || order
+            .iter()
+            .enumerate()
+            .all(|(new_i, &old_i)| new_i == old_i)
+    {
+        return None;
+    }
+    Some(order)
+}
+
+/// Schedules dependency-DAG regions inside basic blocks without increasing live register pressure.
+pub(super) fn schedule_blocks(
+    items: &mut [Item],
+    target: Target,
+    kernarg_ok: bool,
+    stats: &mut WaitOptStats,
+) -> Result<(), String> {
+    let before_flow = items_to_flow(items)?;
+    let before_pressure = pressure::analyze_register_pressure_flow(&before_flow);
+    let protected = clause_protected(items);
+
+    for block in collect_blocks(items) {
+        if has_gpr_idx(&items[block.clone()]) {
+            continue;
+        }
+        // Split basic block at fence instructions and protected `s_clause` bundles.
+        let mut r_start = block.start;
+        while r_start < block.end {
+            let mut r_end = r_start;
+            while r_end < block.end {
+                if protected.contains(&r_end) {
+                    break;
+                }
+                let Item::Instr(ins) = &items[r_end] else {
+                    break;
+                };
+                if dep::full_rw(ins).is_fence {
+                    break;
+                }
+                r_end += 1;
+            }
+            if r_end > r_start + 1 {
+                let region_instrs: Vec<_> = items[r_start..r_end]
+                    .iter()
+                    .filter_map(|it| match it {
+                        Item::Instr(ins) => Some(ins.clone()),
+                        Item::Label(_) => None,
+                    })
+                    .collect();
+                if let Some(order) = schedule_region(&region_instrs, kernarg_ok, stats) {
+                    let saved: Vec<Item> = items[r_start..r_end].to_vec();
+                    let mut load_hoist = 0usize;
+                    let mut moved = 0usize;
+                    for (new_i, &old_i) in order.iter().enumerate() {
+                        items[r_start + new_i] = saved[old_i].clone();
+                        if new_i != old_i {
+                            moved += 1;
+                        }
+                        if old_i > new_i {
+                            if let Item::Instr(ins) = &saved[old_i] {
+                                let class =
+                                    lookup_op(&ins.mnemonic, ins.has_lds_mod()).map(|s| s.class);
+                                if is_load_class(class) {
+                                    load_hoist += old_i - new_i;
+                                }
+                            }
+                        }
+                    }
+                    let pressure_ok = items_to_flow(items).is_ok_and(|f| {
+                        let p = pressure::analyze_register_pressure_flow(&f);
+                        p.peak_live_vgprs <= before_pressure.peak_live_vgprs
+                            && p.peak_live_sgprs <= before_pressure.peak_live_sgprs
+                    });
+                    if pressure_ok && is_verified_clean(items, target) {
+                        stats.load_slots_hoisted += load_hoist;
+                        stats.scheduled_ops_moved += moved;
+                    } else {
+                        items[r_start..r_end].clone_from_slice(&saved);
+                    }
+                }
+            }
+            r_start = r_end + 1;
+        }
+    }
+    Ok(())
+}
+
+fn can_cross(
+    a_rw: &dep::FullRw,
+    a_q: Option<WaitQueue>,
+    a_mem: Option<&alias::MemoryAccess>,
+    b_rw: &dep::FullRw,
+    b_q: Option<WaitQueue>,
+    b_mem: Option<&alias::MemoryAccess>,
+) -> bool {
+    if a_rw.is_fence || b_rw.is_fence || dep::regs_conflict(a_rw, b_rw) {
+        return false;
+    }
+    if a_q.is_some() && a_q == b_q && matches!(a_q, Some(WaitQueue::Vmcnt | WaitQueue::Lgkmcnt)) {
+        return false;
+    }
+    if let (Some(ma), Some(mb)) = (a_mem, b_mem) {
+        if alias::may_alias(ma, mb) == AliasResult::MayAlias {
+            return false;
+        }
+    }
+    true
+}
+
+/// Moves independent instructions into `s_nop` hazard windows when doing so removes or shrinks
+/// the `s_nop` without violating waits, hazards, or live register pressure.
+pub(super) fn fill_nop_slots(
+    items: &mut Vec<Item>,
+    target: Target,
+    kernarg_ok: bool,
+    stats: &mut WaitOptStats,
+) -> Result<bool, String> {
+    let before_flow = items_to_flow(items)?;
+    let before_pressure = pressure::analyze_register_pressure_flow(&before_flow);
+    let mut changed = false;
+
+    let nop_positions: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, it)| match it {
+            Item::Instr(ins) if ins.mnemonic == "s_nop" => Some(i),
+            _ => None,
+        })
+        .collect();
+
+    for orig_nop_pos in nop_positions.into_iter().rev() {
+        let mut nop_pos = orig_nop_pos;
+        if nop_pos >= items.len() {
+            continue;
+        }
+        let mut fills_left = 3usize;
+        while fills_left > 0 {
+            fills_left -= 1;
+            let protected = clause_protected(items);
+            if protected.contains(&nop_pos) {
+                break;
+            }
+            let Some(orig_imm) = (match items.get(nop_pos) {
+                Some(Item::Instr(ins)) if ins.mnemonic == "s_nop" => match ins.operands.first() {
+                    Some(ParsedOperand::Int(v)) => Some((*v).clamp(0, 15) as u8),
+                    _ => None,
+                },
+                _ => None,
+            }) else {
+                break;
+            };
+
+            let blocks = collect_blocks(items);
+            let Some(block) = blocks.into_iter().find(|b| b.contains(&nop_pos)) else {
+                break;
+            };
+            if has_gpr_idx(&items[block.clone()]) {
+                break;
+            }
+
+            let block_refs: Vec<&mica_isa::asm::ParsedInstruction> = items[block.clone()]
+                .iter()
+                .filter_map(|it| match it {
+                    Item::Instr(ins) => Some(ins),
+                    Item::Label(_) => None,
+                })
+                .collect();
+            let block_rws: Vec<_> = block_refs.iter().map(|ins| dep::full_rw(ins)).collect();
+            let block_qs: Vec<_> = block_refs
+                .iter()
+                .map(|ins| lookup_op(&ins.mnemonic, ins.has_lds_mod()).map(|s| s.queue))
+                .collect();
+            let block_mems = alias::analyze_block_memory(&block_refs, kernarg_ok);
+            let p_local = nop_pos - block.start;
+
+            // Search forward first (pulling independent ALU after the hazard consumer),
+            // then backward (pushing independent ALU before the hazard producer).
+            let mut best_cand: Option<usize> = None;
+            let fwd_hi = block_refs.len().min(p_local + 14);
+            for q in (p_local + 2)..fwd_hi {
+                let gq = block.start + q;
+                if protected.contains(&gq) || block_rws[q].is_fence {
+                    continue;
+                }
+                let ok = ((p_local + 1)..q).all(|m| {
+                    !protected.contains(&(block.start + m))
+                        && can_cross(
+                            &block_rws[m],
+                            block_qs[m],
+                            block_mems[m].as_ref(),
+                            &block_rws[q],
+                            block_qs[q],
+                            block_mems[q].as_ref(),
+                        )
+                });
+                if ok {
+                    best_cand = Some(q);
+                    break;
+                }
+            }
+            if best_cand.is_none() && p_local >= 2 {
+                let bwd_lo = p_local.saturating_sub(12);
+                for q in (bwd_lo..(p_local - 1)).rev() {
+                    let gq = block.start + q;
+                    if protected.contains(&gq) || block_rws[q].is_fence {
+                        continue;
+                    }
+                    let ok = ((q + 1)..p_local).all(|m| {
+                        !protected.contains(&(block.start + m))
+                            && can_cross(
+                                &block_rws[q],
+                                block_qs[q],
+                                block_mems[q].as_ref(),
+                                &block_rws[m],
+                                block_qs[m],
+                                block_mems[m].as_ref(),
+                            )
+                    });
+                    if ok {
+                        best_cand = Some(q);
+                        break;
+                    }
+                }
+            }
+            let Some(q_local) = best_cand else {
+                break;
+            };
+
+            let gq = block.start + q_local;
+            let mut trial = items.clone();
+            let new_nop_pos = if gq > nop_pos {
+                let cand = trial.remove(gq);
+                trial.insert(nop_pos, cand);
+                nop_pos + 1
+            } else {
+                let cand = trial.remove(gq);
+                trial.insert(nop_pos - 1, cand);
+                nop_pos
+            };
+
+            // Accept only if `s_nop` can now be deleted or strictly shrunk.
+            let saved_nop = trial.remove(new_nop_pos);
+            let mut improved = None;
+            if is_verified_clean(&trial, target) {
+                improved = Some(None);
+            } else if orig_imm > 0 {
+                trial.insert(new_nop_pos, saved_nop.clone());
+                let mut lo = 0u8;
+                let mut hi = orig_imm;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    trial[new_nop_pos] =
+                        Item::Instr(super::parse_wait_instr(&format!("s_nop {mid}"))?);
+                    if is_verified_clean(&trial, target) {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                if lo < orig_imm {
+                    trial[new_nop_pos] =
+                        Item::Instr(super::parse_wait_instr(&format!("s_nop {lo}"))?);
+                    improved = Some(Some(lo));
+                }
+            }
+
+            let Some(outcome) = improved else {
+                break;
+            };
+            let pressure_ok = items_to_flow(&trial).is_ok_and(|f| {
+                let p = pressure::analyze_register_pressure_flow(&f);
+                p.peak_live_vgprs <= before_pressure.peak_live_vgprs
+                    && p.peak_live_sgprs <= before_pressure.peak_live_sgprs
+            });
+            if !pressure_ok {
+                break;
+            }
+
+            *items = trial;
+            stats.hazard_slots_filled += 1;
+            stats.scheduled_ops_moved += 1;
+            changed = true;
+            match outcome {
+                None => {
+                    stats.nops_removed += 1;
+                    stats.nop_wait_states_saved += usize::from(orig_imm) + 1;
+                    break;
+                }
+                Some(new_imm) => {
+                    stats.nops_shrunk += 1;
+                    stats.nop_wait_states_saved += usize::from(orig_imm - new_imm);
+                    nop_pos = new_nop_pos;
+                }
+            }
+        }
+    }
+
+    Ok(changed)
+}
