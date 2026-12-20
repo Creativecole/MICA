@@ -189,6 +189,122 @@ pub fn instruction_coverage(
     Ok(counts)
 }
 
+/// Lift explicit wait regions into IR. Labels, raw immediates and every
+/// other instruction are fences. Reassemble branches after compaction.
+pub fn compact_waits(image: &[u8]) -> Result<Vec<u8>, String> {
+    use mica_ir::{Instr, InstrMod};
+    use mica_isa::{parse_asm, AsmItem, ParsedMod};
+    mica_audit::elf::single_entry_text(image).map_err(|e| e.0)?;
+    let original = roundtrip_co(image, None)?;
+    let mut body = String::new();
+    let mut run = vec![];
+    let mut ended = false;
+    let flush = |run: &mut Vec<Instr>, body: &mut String| {
+        if let Some(wait) = mica_passes::waitcnt::fold_waits(run) {
+            writeln!(body, "{}", wait.render(&[])).unwrap();
+            run.clear();
+        }
+    };
+    for item in parse_asm(&original.assembly).map_err(|e| e.to_string())? {
+        match item {
+            AsmItem::Directive { .. } => continue,
+            AsmItem::Label { name, .. } => {
+                flush(&mut run, &mut body);
+                writeln!(body, "{name}:").unwrap();
+            }
+            AsmItem::Instruction(ins) => {
+                if ins.mnemonic == "s_code_end" && ended {
+                    continue;
+                }
+                if ended
+                    || ins.mnemonic.contains("pc_")
+                    || ins.mnemonic.starts_with("s_call")
+                    || ins.mnemonic.starts_with("s_rfe")
+                {
+                    return Err(format!("unsupported control flow at {}", ins.text));
+                }
+                if ins.mnemonic == "s_waitcnt" && ins.operands.is_empty() && !ins.mods.is_empty() {
+                    let mods = ins
+                        .mods
+                        .into_iter()
+                        .map(|m| match m {
+                            ParsedMod::WaitCount { counter, value } => {
+                                Ok(InstrMod::WaitCnt { counter, value })
+                            }
+                            _ => Err("unexpected wait modifier"),
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    run.push(Instr::op(ins.mnemonic, vec![], vec![], mods));
+                    continue;
+                }
+                flush(&mut run, &mut body);
+                ended = ins.mnemonic == "s_endpgm";
+                writeln!(body, "{}", ins.text).unwrap();
+            }
+        }
+    }
+    if !ended {
+        return Err("expected terminal s_endpgm".into());
+    }
+    let mut code = assemble_text_body_for_target(&body, original.target)?;
+    let padding = original
+        .encoded
+        .len()
+        .checked_sub(code.len())
+        .ok_or("text grew")?;
+    for _ in 0..padding / 4 {
+        code.extend(0xbf9f0000u32.to_le_bytes());
+    }
+    let checked = verify(&code, original.target, original.offset)?;
+    if !mica_passes::verify_asm_waits(&checked.assembly, original.target).is_empty()
+        || !mica_passes::hazards::audit_asm_hazards_for_target(&checked.assembly, checked.target)
+            .is_empty()
+    {
+        return Err("post-pass wait or hazard diagnostics".into());
+    }
+    let mut result = image.to_vec();
+    result[original.offset..original.offset + original.encoded.len()].copy_from_slice(&code);
+    Ok(result)
+}
+
+/// Output ELF image and rewrite statistics from [`optimize_waits`].
+#[derive(Clone, Debug)]
+pub struct WaitOptArtifact {
+    /// Rewritten ELF image with identical size and preserved non-`.text` bytes.
+    pub image: Vec<u8>,
+    /// Static counts recorded during wait optimization.
+    pub stats: mica_passes::rewrite::WaitOptStats,
+}
+
+/// Optimize explicit waits in a single-entry ELF and verify wait/hazard safety.
+pub fn optimize_waits(image: &[u8]) -> Result<WaitOptArtifact, String> {
+    mica_audit::elf::single_entry_text(image).map_err(|e| e.0)?;
+    let original = roundtrip_co(image, None)?;
+    let rewritten = mica_passes::rewrite::optimize_asm_waits(&original.assembly, original.target)?;
+    let mut code = assemble_text_body_for_target(&rewritten.assembly, original.target)?;
+    let padding = original
+        .encoded
+        .len()
+        .checked_sub(code.len())
+        .ok_or("text grew")?;
+    for _ in 0..padding / 4 {
+        code.extend(0xbf9f0000u32.to_le_bytes());
+    }
+    let checked = verify(&code, original.target, original.offset)?;
+    if !mica_passes::verify_asm_waits(&checked.assembly, original.target).is_empty()
+        || !mica_passes::hazards::audit_asm_hazards_for_target(&checked.assembly, checked.target)
+            .is_empty()
+    {
+        return Err("post-pass wait or hazard diagnostics".into());
+    }
+    let mut result = image.to_vec();
+    result[original.offset..original.offset + original.encoded.len()].copy_from_slice(&code);
+    Ok(WaitOptArtifact {
+        image: result,
+        stats: rewritten.stats,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
