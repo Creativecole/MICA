@@ -9,7 +9,12 @@ from typing import Any
 from mica.compiler import CompileError, CompiledKernel, compile
 from mica.dsl import Args, Builder, KernelDef, LdsRegion, Val, cdiv
 from mica.layout import BankConflictReport, Layout, Swizzle, SwizzledLayout, analyze_lds_banks
-from mica.roundtrip import RoundtripResult, reencode_text, roundtrip_co
+from mica.roundtrip import (
+    RoundtripResult,
+    instruction_coverage,
+    reencode_text,
+    roundtrip_co,
+)
 from mica.roofline import RooflinePoint, compute_roofline, parse_rocprofv3_csv
 
 _AUDIT_EXPORTS = frozenset(
@@ -45,6 +50,7 @@ __all__ = [
     "LdsRegion",
     "RooflinePoint",
     "RoundtripResult",
+    "instruction_coverage",
     "reencode_text",
     "roundtrip_co",
     "Swizzle",

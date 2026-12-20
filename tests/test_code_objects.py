@@ -218,3 +218,30 @@ def test_unknown_workgroup_has_no_residency():
     image[image.index(key)] = ord("_")
     report, = audit_code_object(bytes(image))
     assert report["descriptor"] and report["residency"] is None
+
+
+def test_offload_bundle_roundtrip_and_coverage():
+    import struct
+    from mica import instruction_coverage, roundtrip_co
+
+    k942 = compile(build_vadd(target="gfx942")).emit_co()
+    k950 = compile(build_vadd(target="gfx950")).emit_co()
+    entries = [
+        (b"hipv4-amdgcn-amd-amdhsa--gfx942", k942),
+        (b"hipv4-amdgcn-amd-amdhsa--gfx950", k950),
+    ]
+    header = b"__CLANG_OFFLOAD_BUNDLE__" + struct.pack("<Q", len(entries))
+    table_size = sum(8 + 8 + 8 + len(t) for t, _ in entries)
+    offset = len(header) + table_size
+    table = b""
+    payload = b""
+    for triple, blob in entries:
+        table += struct.pack("<QQQ", offset, len(blob), len(triple)) + triple
+        payload += blob
+        offset += len(blob)
+    bundle = header + table + payload
+    rt = roundtrip_co(bundle, target="gfx950")
+    assert rt.rebuilt == bundle
+    assert rt.target == "gfx950"
+    cov = instruction_coverage(bundle, target="gfx942")
+    assert cov and all(exact == total for exact, total in cov.values())
