@@ -1,6 +1,31 @@
-# MI300X profiling plan
+# MI300X profiling
 
-The offline sweep estimates resource usage. The following procedure requires a validated GPU kernel and a timing harness. MICA does not yet provide a GEMM or GEMV timing harness.
+Run from the checkout in a ROCm PyTorch environment with MICA installed.
+The runner requires a MI300X, hipcc, rocBLAS development headers and libraries,
+rocprofv3, and access to performance counters. The hardware path is untested.
+
+```sh
+uv run --no-sync python -m tools.mi300x --output target/mi300x
+```
+
+Each run creates a directory containing the following outputs.
+
+- `diff.json` records six CPU vs hardware cases from `tools.run_emu_diff --hardware`.
+- `timing.json` records unprofiled GPU event medians for decode (1,4096,4096)
+  and GEMM v1, v2, v3 plain and v3 XOR (1024,1024,1024). Each shape runs
+  MICA, rocBLAS GEMM Ex and PyTorch mm on the same small integer inputs.
+  The timing excludes compilation, packing and padding. It includes 20
+  dispatches per sample, 11 alternating rounds after 25 warmups per method.
+  PyTorch BF16 mm writes BF16. The other outputs are FP32.
+- `roofline.csv` and `roofline.json` include one separate profiled dispatch per
+  MICA symbol. The default counter is `SQ_LDS_BANK_CONFLICT`. Set `--counter`
+  to the corresponding supported name from `rocprofv3 --list-avail` if needed.
+  Missing or duplicate samples fail the run. Raw profiler output is retained.
+
+The roof uses the [MI300X specifications](https://www.amd.com/en/products/accelerators/instinct/mi300/mi300x.html)
+of 5.3 TB/s, 163.4 FP32 TFLOP/s and 1,300 dense BF16 TFLOP/s.
+Effective bandwidth counts one read per input and one write per output.
+Actual HBM traffic, clock stability and sustained ceilings require separate measurements.
 
 ## 1. Establish empirical ceilings
 
