@@ -19,6 +19,19 @@ print(kernel.audit()["findings"])
 - `emit_llvm()` invokes AMDGPU-enabled Clang or `llvm-mc`, then `ld.lld` from `PATH`. This is the default path for `HipModule.from_compiled()`. Pass `native=True` to test native loading.
 - Use the argument specs from `KernelDef.build_ir()["args"]` with `pack_kernargs`. Scalar specs require their declared `dtype`; integer arguments reject floats and out-of-range values. Synchronize outstanding work before closing a `HipModule` or leaving its context manager.
 
+## Typed DSL, Primitives, and Autotuning
+
+Alongside string-based `b.emit("mnemonic", ...)`, the DSL exposes typed constructors and structured control flow that lower directly to CDNA instructions without reordering:
+
+- **Typed ops ([`python/mica/ops.py`](../python/mica/ops.py)):** `O.buffer_load`, `O.buffer_store`, `O.ds_read2`, `O.ds_write2`, `O.v_*`, `O.s_*`, and `O.mfma_*` validate register files and widths before IR serialization.
+- **Operators and control flow ([`python/mica/dsl.py`](../python/mica/dsl.py)):** `b.V`/`b.S` typed factories, `b.load_args()`, `Val` arithmetic/shift/bitwise and in-place operators (automatically picking `v_subrev_*` when needed), `with b.lanes(cond, skip_if_empty=...)`, `with b.if_scc(cond)`, `with b.loop(count)`, `b.select(cond, t, f)`, `with b.priority(level)`, and `b.ds_read2` / `b.ds_write2`. `Val` keeps dataclass equality and hashability; use `.eq()` / `.ne()` for comparison conditions.
+- **Primitives ([`python/mica/primitives.py`](../python/mica/primitives.py)):** `xcd_swizzle_2d` (bijective XCD round-robin + group-M tile remapping matching `xcd_swizzle_coords` for arbitrary positive grids via exact `s_mul_hi_u32` division) and `DoubleBufferPipeline` (explicit multi-stage LDS allocator and unrolled ping-pong helper).
+- **Autotuner ([`python/mica/autotune.py`](../python/mica/autotune.py)):** `autotune_kernel` compiles configs, records rejected configurations (`CompileError`/`ValueError`), optionally runs `optimize_binary` + `verify_equivalence` and CPU validation, and extracts the Pareto frontier (`hardware="NOT_RUN"` unless `gpu=True` with a ROCm timing callback).
+
+```sh
+uv run --no-sync python -m mica.autotune --target gfx942 --optimize-binary [--validate] [--json]
+```
+
 ## Kernel Specifications
 
 ### `vadd_f32` ([`kernels/vadd.py`](../kernels/vadd.py))

@@ -23,7 +23,7 @@ Python authors kernels and orchestrates tools. Rust implements IR snapshots, ISA
 | `crates/mica-emu` | CPU Wave64 interpreter with `check_async` dual-schedule replay, FP32 rounding/denorm modes, MFMA/MX models, and tracing. |
 | `crates/mica-verify` | Independent register-allocation translation validator (zero dependency on `mica-passes`). |
 | `crates/mica-py` | PyO3 binding layer only; no compiler logic or business branching. |
-| `python/mica` | DSL, layouts, compiler API, HIP runtime, `mica` CLI (`audit.py`, `binary.py`, `verify_cli.py`), and Z3 address verifier. |
+| `python/mica` | DSL (`dsl.py`, `ops.py`), layouts, primitives (`primitives.py`), autotuner (`autotune.py`), compiler API, HIP runtime, `mica` CLI (`audit.py`, `binary.py`, `verify_cli.py`), and Z3 address verifier. |
 | `kernels/` | Five native kernels: `vadd`, `gemm_v1_naive`, `gemm_v2_lds_mfma`, `gemm_v3_swizzle_db`, `decode_gemv`. |
 | `inference_bench/` | Optional PyTorch linear op (`linear.py`), MI300X dry-run sweep, and rocBLAS harness (`rocblas.cpp`). |
 | `formal/` | Lean 4 layout/swizzle/regalloc proofs (`formal/lean`), spec locks (`formal/specs`), and negative fixtures. |

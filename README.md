@@ -19,28 +19,25 @@ Requires Rust 1.86+, Python 3.12+, and [uv](https://docs.astral.sh/uv/). Optiona
 
 ```python
 import numpy as np
-from mica import Args, cdiv, compile, KernelDef
+from mica import Args, KernelDef, O, cdiv, compile
 
 
 def body(b):
-    x, y, z, n = [b.load_arg(name) for name in ("x", "y", "z", "n")]
-    b.wait(x, y, z, n)
-    n_bytes = b.s("n_bytes")
-    b.emit("s_lshl_b32", dsts=[n_bytes], srcs=[n, 2])
-    rx, ry, rz = [b.make_buffer_rsrc(k, p, n_bytes) for k, p in (("rx", x), ("ry", y), ("rz", z))]
-
-    base, gid, off = b.s("base"), b.v("gid"), b.v("off")
-    b.emit("s_lshl_b32", dsts=[base], srcs=[b.wgid_x, 8])
-    b.emit("v_add_u32", dsts=[gid], srcs=[base, b.tid_x])
-    b.emit("v_lshlrev_b32", dsts=[off], srcs=[2, gid])
-
-    a, c, out = b.v("a"), b.v("c"), b.v("out")
-    b.buffer_load(a, off, rx)
-    b.buffer_load(c, off, ry)
-    b.wait(a, c)
-    b.emit("v_add_f32", dsts=[out], srcs=[a, c])
-    b.buffer_store(out, off, rz)
-    b.wait_queue("vmcnt", 0)
+    x, y, z, n = b.load_args()
+    n_bytes = n << 2
+    rx = b.make_buffer_rsrc("rx", x, n_bytes)
+    ry = b.make_buffer_rsrc("ry", y, n_bytes)
+    rz = b.make_buffer_rsrc("rz", z, n_bytes)
+    i = (b.wgid_x * 256) + b.tid_x
+    with b.lanes(i < n, skip_if_empty=True):
+        off = i << 2
+        a, c = b.V.f32(), b.V.f32()
+        b.emit(O.buffer_load(a, off, rx))
+        b.emit(O.buffer_load(c, off, ry))
+        b.wait(a, c)
+        a += c
+        b.emit(O.buffer_store(a, off, rz))
+        b.wait_queue("vmcnt", 0)
     b.endpgm()
 
 
