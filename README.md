@@ -1,6 +1,6 @@
 # MICA
 
-**Write, verify, emulate, and rewrite CDNA kernels on the CPU.**
+**Machine Instruction Compiler & Analyzer for AMD CDNA GPUs**
 
 MICA is an instruction-level Python DSL and Rust toolchain for AMD CDNA GPUs: deterministic compilation to ELF64, formal layout/address/regalloc verification, Wave64 CPU emulation, and equivalence-checked binary rewriting.
 
