@@ -76,3 +76,14 @@ def test_pinned_gfx942_rewrites():
         assert original["hardware"]["status"] == "NOT_RUN"
         assert original["image"]["sha256"] != optimized["image"]["sha256"]
         assert optimized["reference"]["guard_ok"] and optimized["reference"]["inputs_unchanged"]
+
+
+def test_binary_preflight(tmp_path, monkeypatch):
+    name, case = next(validation.cases(7))
+    monkeypatch.setattr(validation, "cases", lambda seed: [(name, case)])
+    mi300x.main(["--preflight", "--binary", "--output", str(tmp_path)])
+    root, = tmp_path.iterdir()
+    report = json.loads((root / "preflight.json").read_text())
+    outputs = {r["variant"]: r["output_sha256"] for r in report["results"]}
+    assert outputs["original"] == outputs["binary"]
+    assert report["hardware"] == "NOT_RUN"
