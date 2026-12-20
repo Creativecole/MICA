@@ -12,7 +12,7 @@ import subprocess
 import sys
 from tempfile import mkdtemp
 
-from tools import run_emu_diff
+from tools import mi300x_validation as validation
 
 SHAPES = {"decode": (1, 4096, 4096), **dict.fromkeys(("v1", "v2", "plain", "v3"), (1024, 1024, 1024))}
 
@@ -50,12 +50,7 @@ def benchmark(folder, profile):
     from inference_bench.linear import binary, module, prepare
     from mica.runtime import pack_kernargs
 
-    if not torch.version.hip or not torch.cuda.is_available():
-        raise RuntimeError("ROCm PyTorch required")
-    props = torch.cuda.get_device_properties(0)
-    if props.gcnArchName.split(":")[0] != "gfx942" or "MI300X" not in props.name.upper():
-        raise RuntimeError(f"expected MI300X, found {props.name}")
-    torch.cuda.set_device(0)
+    environment = validation.device()
     torch.manual_seed(7)
     stream = torch.cuda.current_stream().cuda_stream
     rows = []
@@ -149,23 +144,38 @@ def benchmark(folder, profile):
     finally:
         if not profile:
             blas.rocblas_destroy_handle(handle)
-    return dict(device=props.name, torch=torch.__version__, hip=torch.version.hip, rows=rows)
+    return dict(device=environment["name"], torch=torch.__version__, hip=torch.version.hip, rows=rows)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=Path("target/mi300x"))
     parser.add_argument("--counter", default="SQ_LDS_BANK_CONFLICT")
-    parser.add_argument("--profile", action="store_true", help=argparse.SUPPRESS)
-    args = parser.parse_args()
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--profile", action="store_true", help=argparse.SUPPRESS)
+    modes.add_argument("--preflight", action="store_true", help="check gfx942 images on CPU without ROCm")
+    modes.add_argument("--validate-only", action="store_true", help="check CPU and MI300X outputs without profiling")
+    parser.add_argument("--aiter-cache", type=Path, help="include pinned gfx942 AITER cases from a local cache")
+    parser.add_argument("--seed", type=int, default=7, help="validation input seed")
+    args = parser.parse_args(argv)
     if args.profile:
         benchmark(None, True)
         return
     args.output.mkdir(parents=True, exist_ok=True)
     root = Path(mkdtemp(prefix="run-", dir=args.output)).resolve()
     print(root, flush=True)
-    if run_emu_diff.main(["--hardware", "-o", str(root / "diff.json")]):
-        raise SystemExit("hardware differential failed, see diff.json")
+    for gpu in ([False] if args.preflight else [False, True]):
+        path = root / ("diff.json" if gpu else "preflight.json")
+        try:
+            report = validation.validate(args.seed, args.aiter_cache, gpu)
+        except (ImportError, OSError, ValueError, RuntimeError) as exc:
+            path.write_text(json.dumps(dict(passed=False, hardware_requested=gpu, error=str(exc)), indent=2))
+            raise SystemExit(f"validation failed: {exc} (see {path})") from exc
+        path.write_text(json.dumps(report, allow_nan=False, indent=2))
+        print(f"{path.name} passed: {len(report['results'])} native, {len(report['aiter'])} AITER, "
+              f"hardware={report['hardware']}", flush=True)
+    if args.preflight or args.validate_only:
+        return
     result = benchmark(root, False)
     (root / "timing.json").write_text(json.dumps(result, indent=2))
     subprocess.run(
