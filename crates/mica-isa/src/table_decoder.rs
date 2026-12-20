@@ -895,7 +895,9 @@ fn decode_vop3(
             ));
         }
     } else if !is_sd && op_sel != 0 {
-        if entry.mnem == "v_cvt_scalef32_pk_bf16_fp8" || entry.mnem == "v_cvt_pk_fp8_f32" {
+        if entry.mnem == "v_cvt_scalef32_pk_bf16_fp8"
+            || matches!(entry.mnem.as_str(), "v_cvt_pk_fp8_f32" | "v_cvt_pk_bf8_f32")
+        {
             text.push_str(&format!(
                 " op_sel:[{},{},{}]",
                 op_sel & 1,
@@ -970,25 +972,18 @@ fn try_decode_vop3px2(
     let op_sel = (w0 >> 11) & 0x7;
     let op_sel_hi = ((w1 >> 27) & 0x3) | (((w0 >> 14) & 1) << 2);
 
-    let scale_reg_count = |fmt: u32, fallback: u32| match fmt {
-        0 | 1 => 8,
-        2 | 3 => 6,
-        4 => 4,
-        _ => fallback,
-    };
-
     let mut parts = Vec::with_capacity(entry.ops.len());
     for o in &entry.ops {
         match o.field.as_str() {
             "vdst" => parts.push(fmt_reg(if acc_cd { 'a' } else { 'v' }, vdst, o.dwords)),
             "src0" => parts.push(fmt_vop3_src(
                 src0,
-                scale_reg_count(cbsz, o.dwords),
+                super::mx_width(cbsz, o.dwords),
                 (acc_ab & 1) != 0,
             )),
             "src1" => parts.push(fmt_vop3_src(
                 src1,
-                scale_reg_count(blgp, o.dwords),
+                super::mx_width(blgp, o.dwords),
                 (acc_ab & 2) != 0,
             )),
             "src2" => parts.push(fmt_vop3_src(src2, o.dwords, acc_cd)),
@@ -1050,6 +1045,13 @@ fn decode_vop3p(
     };
 
     let mut parts = Vec::with_capacity(entry.ops.len());
+    let width = |fmt, default| {
+        if entry.mnem.ends_with("_f8f6f4") {
+            super::mx_width(fmt, default)
+        } else {
+            default
+        }
+    };
     for o in &entry.ops {
         match o.field.as_str() {
             "vdst" => {
@@ -1062,11 +1064,11 @@ fn decode_vop3p(
             }
             "src0" => {
                 let is_acc = o.kind == "OPR_SRC_ACCVGPR" || (is_mfma && (acc_ab & 1) != 0);
-                parts.push(fmt_vop3_src(src0, o.dwords, is_acc));
+                parts.push(fmt_vop3_src(src0, width((w0 >> 8) & 7, o.dwords), is_acc));
             }
             "src1" => {
                 let is_acc = o.kind == "OPR_SRC_ACCVGPR" || (is_mfma && (acc_ab & 2) != 0);
-                parts.push(fmt_vop3_src(src1, o.dwords, is_acc));
+                parts.push(fmt_vop3_src(src1, width(w1 >> 29, o.dwords), is_acc));
             }
             "src2" => {
                 let is_acc = o.kind == "OPR_SRC_ACCVGPR" || (is_mfma && acc_cd);

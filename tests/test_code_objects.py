@@ -482,3 +482,26 @@ s_endpgm
     assert [e["pc"] for e in run(16)["trace"]["events"]] == [0, 4, 8, 20]
     with pytest.raises(ValueError, match="invalid setpc target"):
         run(12)
+
+
+def test_mx_operand_widths_and_scale_selectors_match_llvm(llvm, tmp_path):
+    from mica import reencode_text
+
+    lines = []
+    widths = [8, 8, 6, 6, 4]
+    for shape, last in (("16x16x128", 19), ("32x32x64", 31)):
+        for a, wa in enumerate(widths):
+            for b, wb in enumerate(widths):
+                regs = f"v[16:{last}], v[0:{wa-1}], v[8:{7+wb}], 0"
+                mods = (f" cbsz:{a}" if a else "") + (f" blgp:{b}" if b else "")
+                lines.append(f"v_mfma_f32_{shape}_f8f6f4 {regs}{mods}")
+                for lo in range(4):
+                    for hi in range(4):
+                        sel = f" op_sel:[{lo&1},{lo>>1},0]" if lo else ""
+                        sel += f" op_sel_hi:[{hi&1},{hi>>1},0]" if hi else ""
+                        lines.append(f"v_mfma_scale_f32_{shape}_f8f6f4 {regs}, v32, v33{sel}{mods}")
+    body = "\n".join(lines) + "\n"
+    obj = tmp_path / "mx.o"
+    subprocess.run([llvm[0], "-triple=amdgcn-amd-amdhsa", "-mcpu=gfx950", "-filetype=obj",
+                    "-o", obj], input=body, text=True, check=True)
+    assert reencode_text("// gfx950\n.text\n" + body) == sections(obj.read_bytes())[".text"][2]

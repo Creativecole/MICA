@@ -17,3 +17,12 @@ pub use encoding::{
 pub use op::{lookup_op, OpClass, OpSpec, WaitQueue};
 pub use table_decoder::{decode_stream_for_target, is_gfx950_only_mnemonic, is_known_isa_mnemonic};
 pub use target::{Residency, Target, TargetSpec};
+
+fn mx_width(fmt: u32, default: u32) -> u32 {
+    match fmt {
+        0 | 1 => 8,
+        2 | 3 => 6,
+        4 => 4,
+        _ => default,
+    }
+}
