@@ -10,6 +10,7 @@ pub mod elf;
 pub mod msgpack;
 
 pub use audit::{audit_asm, audit_code_object, AuditReport, InstructionMix};
+pub use bundle::select_bundle_slice;
 pub use elf::{
     read_code_object, unbundle_offload, CodeObject, ElfError, KernelDescInfo, KernelEntry,
 };

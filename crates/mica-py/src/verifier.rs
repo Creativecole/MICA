@@ -12,8 +12,9 @@ fn verify_asm_waits_json(asm_text: &str, target: &str) -> PyResult<String> {
 }
 
 #[pyfunction]
-fn audit_asm_hazards_json(asm_text: &str) -> PyResult<String> {
-    let diags = mica_passes::hazards::audit_asm_hazards(asm_text);
+#[pyo3(signature=(asm_text,target="gfx942"))]
+fn audit_asm_hazards_json(asm_text: &str, target: &str) -> PyResult<String> {
+    let diags = mica_passes::hazards::audit_asm_hazards_for_target(asm_text, parse_target(target)?);
     to_json(&diags)
 }
 

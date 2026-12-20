@@ -3,9 +3,10 @@
 //! Covers:
 //! 1. `SALU write M0 -> VMEM-to-LDS DMA`: requires 1 wait state (`s_nop 0`).
 //! 2. `VALU write VGPR -> *_dpp read same VGPR`: requires 2 wait states (`s_nop 1`).
-//! 3. `MFMA write VGPR/AGPR -> dependent VALU/DS/VMEM or MFMA`: requires target MFMA pass wait states.
-//! 4. VALU write to a VGPR consumed by readlane or readfirstlane (1 wait state).
-//! 5. `VALU write VCC -> s_cbranch_vccz/nz` (1 wait state) and `VALU write EXEC -> s_cbranch_execz/nz` (4 wait states).
+//! 3. `VALU write VGPR -> MFMA read VGPR`: requires 2 wait states (`s_nop 1`).
+//! 4. `MFMA write VGPR/AGPR -> dependent VALU/DS/VMEM or MFMA`: requires target MFMA pass wait states.
+//! 5. VALU write to a VGPR consumed by readlane or readfirstlane (1 wait state).
+//! 6. `VALU write VCC -> s_cbranch_vccz/nz` (1 wait state) and `VALU write EXEC -> s_cbranch_execz/nz` (4 wait states).
 //!
 //! Insertion never reorders instructions; it inserts minimal `s_nop N` padding only where needed.
 
@@ -16,7 +17,7 @@ use mica_isa::{
     asm::{ParsedInstruction, ParsedOperand, RegFile as AsmRegFile},
     lookup_op,
     op::is_dpp_mnemonic,
-    OpClass, OpSpec,
+    OpClass, OpSpec, Target,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -34,10 +35,6 @@ struct ProducerEvent {
     states_elapsed: u32,
     producer_text: String,
     producer_line: Option<usize>,
-    mfma_passes: u8,
-    mfma_to_valu: u32,
-    mfma_to_ab: u32,
-    mfma_to_c: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +43,7 @@ enum ProducerKind {
     ValuVgpr,
     ValuVcc,
     ValuExec,
-    Mfma,
+    Mfma(OpSpec),
 }
 
 #[derive(Default)]
@@ -103,12 +100,12 @@ fn ir_needs(snap: &Snapshot, insert: bool) -> Vec<(usize, u32, &'static str, Str
             }
             let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
             let mut events = Vec::new();
-            record_ir_producer(
+            record_producer(
                 &mut events,
-                ins,
+                ins.source_line.map(|v| v as usize),
                 spec,
                 &ir_reg_sets(ins, spec).1,
-                ins.render(&prog.values).trim().to_owned(),
+                ins.render(&prog.values).trim(),
             );
             Site {
                 events,
@@ -129,7 +126,7 @@ fn ir_needs(snap: &Snapshot, insert: bool) -> Vec<(usize, u32, &'static str, Str
             &history(&sites, &snap.preds, &snap.reachable, i),
             &ins.mnemonic,
             spec,
-            is_dpp_mnemonic(&ins.mnemonic),
+            prog.target,
             &reads,
             &ab,
             &c,
@@ -200,6 +197,11 @@ pub fn insert_hazards(snap: &Snapshot) -> (Program, usize) {
 
 /// Check physical assembly along resolved control-flow edges.
 pub fn audit_asm_hazards(asm_text: &str) -> Vec<Diag> {
+    audit_asm_hazards_for_target(asm_text, Target::Gfx942)
+}
+
+/// Check physical dependencies with the target's matrix wait rules.
+pub fn audit_asm_hazards_for_target(asm_text: &str, target: Target) -> Vec<Diag> {
     let Ok(flow) = crate::flow::flow(asm_text) else {
         return Vec::new();
     };
@@ -209,7 +211,13 @@ pub fn audit_asm_hazards(asm_text: &str) -> Vec<Diag> {
         .map(|ins| {
             let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
             let mut events = Vec::new();
-            record_asm_producer(&mut events, ins, spec, &asm_reg_sets(ins, spec).1);
+            record_producer(
+                &mut events,
+                Some(ins.line),
+                spec,
+                &asm_reg_sets(ins, spec).1,
+                &ins.text,
+            );
             Site {
                 events,
                 step: asm_wait_states(ins, spec),
@@ -226,12 +234,11 @@ pub fn audit_asm_hazards(asm_text: &str) -> Vec<Diag> {
         let history = history(&sites, &flow.preds, &flow.reachable, instr_idx);
         let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
         let (reads, _, is_mfma_ab, is_mfma_c) = asm_reg_sets(ins, spec);
-        let dpp = is_dpp_mnemonic(&ins.mnemonic);
         if let Some((need, rule, prod_text)) = check_consumer_need(
             &history,
             &ins.mnemonic,
             spec,
-            dpp,
+            target,
             &reads,
             &is_mfma_ab,
             &is_mfma_c,
@@ -253,11 +260,39 @@ pub fn audit_asm_hazards(asm_text: &str) -> Vec<Diag> {
     diags
 }
 
+/// Manual wait-state rules evaluated along one executed wave path.
+#[derive(Default)]
+pub struct DynamicHazards(Vec<ProducerEvent>);
+
+impl DynamicHazards {
+    /// Return the most restrictive dependency and missing wait states.
+    pub fn issue(
+        &mut self,
+        target: Target,
+        ins: &ParsedInstruction,
+    ) -> Option<(&'static str, u32)> {
+        let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
+        if spec.is_some_and(|s| s.class == OpClass::Barrier) {
+            self.0.clear();
+            return None;
+        }
+        let (reads, writes, ab, c) = asm_reg_sets(ins, spec);
+        let hazard = check_consumer_need(&self.0, &ins.mnemonic, spec, target, &reads, &ab, &c);
+        let step = asm_wait_states(ins, spec);
+        self.0.retain_mut(|e| {
+            e.states_elapsed += step;
+            e.states_elapsed <= 16
+        });
+        record_producer(&mut self.0, Some(ins.line), spec, &writes, &ins.text);
+        hazard.map(|(n, rule, _)| (rule, n))
+    }
+}
+
 fn check_consumer_need(
     history: &[ProducerEvent],
     mnemonic: &str,
     spec: Option<&OpSpec>,
-    is_dpp: bool,
+    target: Target,
     reads: &HashSet<RegKey>,
     mfma_ab: &HashSet<RegKey>,
     mfma_c: &HashSet<RegKey>,
@@ -291,8 +326,15 @@ fn check_consumer_need(
                 {
                     consider(1, "VALU_WRITE_VGPR_TO_READLANE", prod);
                 }
-                if is_dpp && reads.iter().any(|r| prod.written.contains(r)) {
+                if is_dpp_mnemonic(mnemonic) && reads.iter().any(|r| prod.written.contains(r)) {
                     consider(2, "VALU_WRITE_VGPR_TO_DPP", prod);
+                }
+                if spec.is_some_and(|s| s.is_mfma())
+                    && reads.iter().any(|r| {
+                        matches!(r, RegKey::Phys(RegFile::V, _)) && prod.written.contains(r)
+                    })
+                {
+                    consider(2, "VALU_WRITE_VGPR_TO_MFMA", prod);
                 }
             }
             ProducerKind::ValuVcc => {
@@ -305,21 +347,20 @@ fn check_consumer_need(
                     consider(4, "VALU_WRITE_EXEC_TO_BRANCH", prod);
                 }
             }
-            ProducerKind::Mfma => {
+            ProducerKind::Mfma(matrix) => {
+                let (valu, ab, c) = matrix.matrix_waits(target);
                 if let Some(cspec) = spec.filter(|s| s.is_mfma()) {
                     if mfma_ab.iter().any(|r| prod.written.contains(r)) {
-                        consider(prod.mfma_to_ab, "MFMA_RAW_TO_MFMA_AB", prod);
+                        consider(ab, "MFMA_RAW_TO_MFMA_AB", prod);
                     }
-                    // On CDNA 3 (gfx942) and CDNA 4 (gfx950), same-pass-count MFMA -> MFMA SrcC
-                    // accumulator forwarding is hardware-pipelined (0 manual wait states).
-                    // Mismatched pass counts still require explicit wait states.
-                    if cspec.mfma_passes != prod.mfma_passes
+                    // Forwarding requires the entire accumulator range to match.
+                    if (cspec.mfma_passes != matrix.mfma_passes || mfma_c != &prod.written)
                         && mfma_c.iter().any(|r| prod.written.contains(r))
                     {
-                        consider(prod.mfma_to_c, "MFMA_RAW_TO_MFMA_C", prod);
+                        consider(c, "MFMA_RAW_TO_MFMA_C", prod);
                     }
                 } else if reads.iter().any(|r| prod.written.contains(r)) {
-                    consider(prod.mfma_to_valu, "MFMA_RAW_TO_VALU", prod);
+                    consider(valu, "MFMA_RAW_TO_VALU", prod);
                 }
             }
         }
@@ -367,145 +408,39 @@ fn asm_wait_states(ins: &ParsedInstruction, spec: Option<&OpSpec>) -> u32 {
     1
 }
 
-fn record_ir_producer(
+fn record_producer(
     history: &mut Vec<ProducerEvent>,
-    ins: &Instr,
+    line: Option<usize>,
     spec: Option<&OpSpec>,
     writes: &HashSet<RegKey>,
-    text: String,
+    text: &str,
 ) {
-    let Some(s) = spec else {
-        return;
+    let Some(s) = spec else { return };
+    let mut push = |kind| {
+        history.push(ProducerEvent {
+            kind,
+            written: writes.clone(),
+            states_elapsed: 0,
+            producer_text: text.to_owned(),
+            producer_line: line,
+        })
     };
-    let line = ins.source_line.map(|l| l as usize);
     match s.class {
-        OpClass::Salu if writes.contains(&RegKey::M0) => {
-            history.push(ProducerEvent {
-                kind: ProducerKind::SaluM0,
-                written: writes.clone(),
-                states_elapsed: 0,
-                producer_text: text,
-                producer_line: line,
-                mfma_passes: 0,
-                mfma_to_valu: 0,
-                mfma_to_ab: 0,
-                mfma_to_c: 0,
-            });
-        }
-        OpClass::Mfma => {
-            history.push(ProducerEvent {
-                kind: ProducerKind::Mfma,
-                written: writes.clone(),
-                states_elapsed: 0,
-                producer_text: text,
-                producer_line: line,
-                mfma_passes: s.mfma_passes,
-                mfma_to_valu: u32::from(s.mfma_to_valu_states),
-                mfma_to_ab: u32::from(s.mfma_to_mfma_ab_states),
-                mfma_to_c: u32::from(s.mfma_to_mfma_c_states),
-            });
-        }
+        OpClass::Salu if writes.contains(&RegKey::M0) => push(ProducerKind::SaluM0),
+        OpClass::Mfma => push(ProducerKind::Mfma(*s)),
         OpClass::Valu => {
             if writes.contains(&RegKey::Vcc) {
-                history.push(ProducerEvent {
-                    kind: ProducerKind::ValuVcc,
-                    written: writes.clone(),
-                    states_elapsed: 0,
-                    producer_text: text.clone(),
-                    producer_line: line,
-                    mfma_passes: 0,
-                    mfma_to_valu: 0,
-                    mfma_to_ab: 0,
-                    mfma_to_c: 0,
-                });
+                push(ProducerKind::ValuVcc)
             }
             if writes.contains(&RegKey::Exec) {
-                history.push(ProducerEvent {
-                    kind: ProducerKind::ValuExec,
-                    written: writes.clone(),
-                    states_elapsed: 0,
-                    producer_text: text.clone(),
-                    producer_line: line,
-                    mfma_passes: 0,
-                    mfma_to_valu: 0,
-                    mfma_to_ab: 0,
-                    mfma_to_c: 0,
-                });
+                push(ProducerKind::ValuExec)
             }
             if writes
                 .iter()
                 .any(|k| matches!(k, RegKey::Phys(RegFile::V, _)))
             {
-                history.push(ProducerEvent {
-                    kind: ProducerKind::ValuVgpr,
-                    written: writes.clone(),
-                    states_elapsed: 0,
-                    producer_text: text,
-                    producer_line: line,
-                    mfma_passes: 0,
-                    mfma_to_valu: 0,
-                    mfma_to_ab: 0,
-                    mfma_to_c: 0,
-                });
+                push(ProducerKind::ValuVgpr)
             }
-        }
-        _ => {}
-    }
-}
-
-fn record_asm_producer(
-    history: &mut Vec<ProducerEvent>,
-    ins: &ParsedInstruction,
-    spec: Option<&OpSpec>,
-    writes: &HashSet<RegKey>,
-) {
-    let Some(s) = spec else {
-        return;
-    };
-    let line = Some(ins.line);
-    match s.class {
-        OpClass::Salu if writes.contains(&RegKey::M0) => {
-            history.push(ProducerEvent {
-                kind: ProducerKind::SaluM0,
-                written: writes.clone(),
-                states_elapsed: 0,
-                producer_text: ins.text.clone(),
-                producer_line: line,
-                mfma_passes: 0,
-                mfma_to_valu: 0,
-                mfma_to_ab: 0,
-                mfma_to_c: 0,
-            });
-        }
-        OpClass::Mfma => {
-            history.push(ProducerEvent {
-                kind: ProducerKind::Mfma,
-                written: writes.clone(),
-                states_elapsed: 0,
-                producer_text: ins.text.clone(),
-                producer_line: line,
-                mfma_passes: s.mfma_passes,
-                mfma_to_valu: u32::from(s.mfma_to_valu_states),
-                mfma_to_ab: u32::from(s.mfma_to_mfma_ab_states),
-                mfma_to_c: u32::from(s.mfma_to_mfma_c_states),
-            });
-        }
-        OpClass::Valu
-            if writes
-                .iter()
-                .any(|k| matches!(k, RegKey::Phys(RegFile::V, _))) =>
-        {
-            history.push(ProducerEvent {
-                kind: ProducerKind::ValuVgpr,
-                written: writes.clone(),
-                states_elapsed: 0,
-                producer_text: ins.text.clone(),
-                producer_line: line,
-                mfma_passes: 0,
-                mfma_to_valu: 0,
-                mfma_to_ab: 0,
-                mfma_to_c: 0,
-            });
         }
         _ => {}
     }
@@ -531,7 +466,7 @@ fn ir_reg_sets(
     if spec.is_some_and(|s| s.is_mfma()) {
         for (i, op) in ins.srcs.iter().enumerate() {
             add_ir_op(op, &mut reads);
-            if i < 2 {
+            if i != 2 {
                 add_ir_op(op, &mut mfma_ab);
             } else {
                 add_ir_op(op, &mut mfma_c);
@@ -596,7 +531,7 @@ fn asm_reg_sets(
             }
             for (i, op) in ins.operands.iter().skip(1).enumerate() {
                 add_asm_op(op, &mut reads);
-                if i < 2 {
+                if i != 2 {
                     add_asm_op(op, &mut mfma_ab);
                 } else {
                     add_asm_op(op, &mut mfma_c);
@@ -682,5 +617,92 @@ mod tests {
         let diags = audit_asm_hazards(bad);
         assert_eq!(diags.len(), 1);
         assert!(diags[0].message.contains("VALU_WRITE_VGPR_TO_DPP"));
+        let mut dynamic = DynamicHazards::default();
+        let path = crate::flow::flow(bad).unwrap();
+        assert_eq!(dynamic.issue(Target::Gfx942, &path.instrs[0]), None);
+        assert_eq!(
+            dynamic.issue(Target::Gfx942, &path.instrs[1]),
+            Some(("VALU_WRITE_VGPR_TO_DPP", 2))
+        );
+        assert!(crate::flow::flow("s_setpc_b64 vcc").is_err());
+    }
+
+    #[test]
+    fn catches_valu_to_mfma_two_wait_state_hazard() {
+        for (gap, expected_need) in [("", Some(2)), ("s_nop 0\n", Some(1)), ("s_nop 1\n", None)] {
+            let asm = format!(
+                "v_mov_b32 v1, v0\n{gap}v_mfma_f32_16x16x16_bf16 a[0:3], v[0:1], v[0:1], 0\ns_endpgm"
+            );
+            let diags = audit_asm_hazards_for_target(&asm, Target::Gfx942);
+            let path = crate::flow::flow(&asm).unwrap();
+            let mut dynamic = DynamicHazards::default();
+            let mut dyn_hit = None;
+            for ins in &path.instrs {
+                if let Some(hit) = dynamic.issue(Target::Gfx942, ins) {
+                    dyn_hit = Some(hit);
+                }
+            }
+            match expected_need {
+                Some(need) => {
+                    assert_eq!(diags.len(), 1, "{asm}");
+                    assert!(diags[0].message.contains("VALU_WRITE_VGPR_TO_MFMA"));
+                    assert_eq!(dyn_hit, Some(("VALU_WRITE_VGPR_TO_MFMA", need)));
+                }
+                None => {
+                    assert!(diags.is_empty(), "{diags:?}");
+                    assert_eq!(dyn_hit, None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn enforces_cdna3_and_cdna4_mfma_raw_wait_states() {
+        for (target, valu4, ab4, c4, valu8) in [
+            (Target::Gfx942, 7u32, 7u32, 5u32, 11u32),
+            (Target::Gfx950, 8u32, 8u32, 6u32, 12u32),
+        ] {
+            let cases = [
+                (
+                    "v_mfma_f32_16x16x16_bf16 a[0:3], v[0:1], v[0:1], 0",
+                    "v_accvgpr_read v2, a0",
+                    valu4,
+                    "MFMA_RAW_TO_VALU",
+                ),
+                (
+                    "v_mfma_f32_16x16x16_bf16 v[4:7], v[0:1], v[0:1], 0",
+                    "v_mfma_f32_16x16x16_bf16 a[0:3], v[4:5], v[0:1], 0",
+                    ab4,
+                    "MFMA_RAW_TO_MFMA_AB",
+                ),
+                (
+                    "v_mfma_f32_16x16x16_bf16 a[0:3], v[0:1], v[0:1], 0",
+                    "v_mfma_f32_32x32x8_bf16 a[0:15], v[0:1], v[0:1], a[0:15]",
+                    c4,
+                    "MFMA_RAW_TO_MFMA_C",
+                ),
+                (
+                    "v_mfma_f32_32x32x8_bf16 a[0:15], v[0:1], v[0:1], 0",
+                    "v_accvgpr_read v2, a0",
+                    valu8,
+                    "MFMA_RAW_TO_VALU",
+                ),
+            ];
+            for (prod, cons, req, rule) in cases {
+                let tight = format!("{prod}\ns_nop {}\n{cons}\ns_endpgm", req - 2);
+                let diags = audit_asm_hazards_for_target(&tight, target);
+                assert_eq!(diags.len(), 1, "{target:?} {rule}: {diags:?}");
+                assert!(
+                    diags[0].message.contains(rule) && diags[0].message.contains("needs 1 more"),
+                    "{target:?} {rule}: {}",
+                    diags[0].message
+                );
+                let clean = format!("{prod}\ns_nop {}\n{cons}\ns_endpgm", req - 1);
+                assert!(
+                    audit_asm_hazards_for_target(&clean, target).is_empty(),
+                    "{target:?} {rule} should be clean with {req} states"
+                );
+            }
+        }
     }
 }

@@ -245,43 +245,37 @@ fn wait_summary(target: &WaitTarget, values: &[mica_ir::ValueDef]) -> String {
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct PhysReg {
-    file: AsmRegFile,
-    idx: u16,
+pub(crate) struct PhysReg {
+    pub(crate) file: AsmRegFile,
+    pub(crate) idx: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct InFlightOp {
-    younger: usize,
-    unordered: bool,
+pub(crate) struct InFlightOp {
+    pub(crate) younger: usize,
+    pub(crate) class: OpClass,
     /// Physical registers written by this pending load (empty for stores / LDS DMAs).
-    writes: Vec<PhysReg>,
-    /// True if this op is a VMEM-to-LDS DMA (`buffer_load_* ... lds`).
-    is_lds_dma: bool,
+    pub(crate) writes: Vec<PhysReg>,
     /// Producer instruction line/offset for crisp error reporting.
-    producer_line: usize,
-    producer_offset: Option<u64>,
-    producer_text: String,
+    pub(crate) producer_line: usize,
+    pub(crate) producer_offset: Option<u64>,
+    pub(crate) producer_text: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct AsmQueueState {
-    vm: Vec<InFlightOp>,
-    lgkm: Vec<InFlightOp>,
+pub(crate) struct AsmQueueState {
+    pub(crate) vm: Vec<InFlightOp>,
+    pub(crate) lgkm: Vec<InFlightOp>,
+    pub(crate) vm_saturated: bool,
+    pub(crate) lgkm_saturated: bool,
 }
 
-/// Independently verifies `s_waitcnt` coverage across every reachable CFG path of raw AMDGCN
-/// assembly text (`vmcnt` and `lgkmcnt` RAW, WAW, and unwaited LDS-DMA-before-barrier bugs).
-pub fn verify_asm_waits(asm_text: &str, target: Target) -> Vec<Diag> {
-    let crate::flow::Flow {
-        instrs,
-        preds,
-        reachable,
-    } = match crate::flow::flow(asm_text) {
-        Ok(f) => f,
-        Err(msg) => return vec![flow_error(msg)],
-    };
-    let n = instrs.len();
+/// Computes conservative in-flight queue states at each instruction entry.
+pub(crate) fn analyze_asm_queues(
+    flow: &crate::flow::Flow,
+    target: Target,
+) -> Result<Vec<AsmQueueState>, String> {
+    let n = flow.instrs.len();
     let max_vm = usize::from(target.spec().max_vmcnt);
     let max_lgkm = usize::from(target.spec().max_lgkmcnt);
 
@@ -295,19 +289,21 @@ pub fn verify_asm_waits(asm_text: &str, target: Target) -> Vec<Diag> {
         changed = false;
         iters += 1;
         for i in 0..n {
-            if !reachable[i] {
+            if !flow.reachable[i] {
                 continue;
             }
             let mut st = AsmQueueState::default();
-            for &p in &preds[i] {
-                if reachable[p] {
+            for &p in &flow.preds[i] {
+                if flow.reachable[p] {
                     merge_asm_queue(&mut st.vm, &out_q[p].vm);
                     merge_asm_queue(&mut st.lgkm, &out_q[p].lgkm);
+                    st.vm_saturated |= out_q[p].vm_saturated;
+                    st.lgkm_saturated |= out_q[p].lgkm_saturated;
                 }
             }
             in_q[i] = st.clone();
 
-            step_asm_queue(&instrs[i], &mut st, max_vm, max_lgkm);
+            step_asm_queue(&flow.instrs[i], &mut st, max_vm, max_lgkm);
             if st != out_q[i] {
                 out_q[i] = st;
                 changed = true;
@@ -316,8 +312,26 @@ pub fn verify_asm_waits(asm_text: &str, target: Target) -> Vec<Diag> {
     }
 
     if changed {
-        return vec![flow_error("assembly wait analysis did not converge".into())];
+        return Err("assembly wait analysis did not converge".into());
     }
+    Ok(in_q)
+}
+
+/// Independently verifies `s_waitcnt` coverage across every reachable CFG path of raw AMDGCN
+/// assembly text (`vmcnt` and `lgkmcnt` RAW, WAW, and unwaited LDS-DMA-before-barrier bugs).
+pub fn verify_asm_waits(asm_text: &str, target: Target) -> Vec<Diag> {
+    let flow = match crate::flow::flow(asm_text) {
+        Ok(f) => f,
+        Err(msg) => return vec![flow_error(msg)],
+    };
+    let in_q = match analyze_asm_queues(&flow, target) {
+        Ok(q) => q,
+        Err(msg) => return vec![flow_error(msg)],
+    };
+    let crate::flow::Flow {
+        instrs, reachable, ..
+    } = flow;
+    let n = instrs.len();
     // Check every reachable instruction against its converged incoming in-flight queues.
     let mut diags = Vec::new();
     for i in 0..n {
@@ -331,7 +345,7 @@ pub fn verify_asm_waits(asm_text: &str, target: Target) -> Vec<Diag> {
         // Check 1: s_barrier with unwaited VMEM-to-LDS DMA still in flight.
         if matches!(spec.map(|s| s.class), Some(OpClass::Barrier)) {
             for pending in &st.vm {
-                if pending.is_lds_dma {
+                if pending.class == OpClass::VmemLdsDma {
                     let younger = pending.younger;
                     diags.push(Diag {
                         severity: Severity::Error,
@@ -448,9 +462,15 @@ fn step_asm_queue(ins: &ParsedInstruction, st: &mut AsmQueueState, max_vm: usize
         let (vm, lgkm, _) = ins.wait_counts();
         if let Some(v) = vm.filter(|&v| usize::from(v) < max_vm) {
             st.vm.retain(|x| x.younger < usize::from(v));
+            if v == 0 {
+                st.vm_saturated = false;
+            }
         }
         if let Some(l) = lgkm.filter(|&l| usize::from(l) < max_lgkm) {
             st.lgkm.retain(|x| x.younger < usize::from(l));
+            if l == 0 {
+                st.lgkm_saturated = false;
+            }
         }
         return;
     }
@@ -461,30 +481,35 @@ fn step_asm_queue(ins: &ParsedInstruction, st: &mut AsmQueueState, max_vm: usize
     let (writes, _) = physical_rw_sets(ins, Some(spec.class));
     let op = InFlightOp {
         younger: 0,
-        unordered: spec.class == OpClass::Smem,
+        class: spec.class,
         writes,
-        is_lds_dma: spec.class == OpClass::VmemLdsDma,
         producer_line: ins.line,
         producer_offset: ins.byte_offset,
         producer_text: ins.text.clone(),
     };
 
-    let (pending, cap) = match spec.queue {
-        WaitQueue::Vmcnt => (&mut st.vm, max_vm),
-        WaitQueue::Lgkmcnt => (&mut st.lgkm, max_lgkm),
+    let (pending, saturated, cap) = match spec.queue {
+        WaitQueue::Vmcnt => (&mut st.vm, &mut st.vm_saturated, max_vm),
+        WaitQueue::Lgkmcnt => (&mut st.lgkm, &mut st.lgkm_saturated, max_lgkm),
         _ => return,
     };
     // SMEM completions cannot establish ordering for other LGKM events.
     pending.retain_mut(|old| {
-        if !(old.unordered || op.unordered) {
+        if old.class != OpClass::Smem && op.class != OpClass::Smem {
             old.younger += 1;
         }
-        old.younger < cap && old.producer_line != op.producer_line
+        // A loop can issue the same producer again before its previous issue
+        // retires. Deduplication loses the queue depth until a full drain.
+        if old.younger >= cap || old.producer_line == op.producer_line {
+            *saturated = true;
+            return false;
+        }
+        true
     });
     pending.push(op);
 }
 
-fn physical_rw_sets(
+pub(crate) fn physical_rw_sets(
     ins: &ParsedInstruction,
     class: Option<OpClass>,
 ) -> (Vec<PhysReg>, Vec<PhysReg>) {
@@ -534,15 +559,28 @@ fn physical_rw_sets(
                 || mnem.starts_with("s_mulk_")
                 || mnem.starts_with("v_fmac_")
                 || mnem.starts_with("v_mac_")
-                || mnem.starts_with("v_dot");
+                || mnem.starts_with("v_dot")
+                || mnem.starts_with("v_cvt_pk_fp8_")
+                || mnem.starts_with("v_cvt_pk_bf8_");
+            let has_sdst = (mnem == "v_add_co_u32_e64" && ins.operands.len() == 4)
+                || (mnem == "v_addc_co_u32_e64" && ins.operands.len() == 5);
             if let Some(op0) = ins.operands.first() {
                 expand_phys(op0, &mut writes);
                 if is_rmw {
                     expand_phys(op0, &mut reads);
                 }
             }
-            for op in ins.operands.iter().skip(1) {
-                expand_phys(op, &mut reads);
+            if has_sdst {
+                if let Some(op1) = ins.operands.get(1) {
+                    expand_phys(op1, &mut writes);
+                }
+                for op in ins.operands.iter().skip(2) {
+                    expand_phys(op, &mut reads);
+                }
+            } else {
+                for op in ins.operands.iter().skip(1) {
+                    expand_phys(op, &mut reads);
+                }
             }
         }
     }
@@ -558,6 +596,42 @@ fn expand_phys(op: &ParsedOperand, out: &mut Vec<PhysReg>) {
             });
         }
     }
+}
+
+/// Fold an uninterrupted run of explicit wait clauses. A raw immediate
+/// (including zero) has different defaults and must remain a boundary.
+pub fn fold_waits(run: &[Instr]) -> Option<Instr> {
+    let mut limits = std::collections::BTreeMap::<String, u8>::new();
+    for ins in run {
+        if ins.mnemonic != "s_waitcnt"
+            || ins.label.is_some()
+            || ins.mods.is_empty()
+            || !ins.srcs.is_empty()
+            || !ins.dsts.is_empty()
+        {
+            return None;
+        }
+        for m in &ins.mods {
+            let InstrMod::WaitCnt { counter, value } = m else {
+                return None;
+            };
+            limits
+                .entry(counter.clone())
+                .and_modify(|v| *v = (*v).min(*value))
+                .or_insert(*value);
+        }
+    }
+    (!run.is_empty()).then(|| {
+        Instr::op(
+            "s_waitcnt",
+            vec![],
+            vec![],
+            limits
+                .into_iter()
+                .map(|(counter, value)| InstrMod::WaitCnt { counter, value })
+                .collect(),
+        )
+    })
 }
 
 #[cfg(test)]
