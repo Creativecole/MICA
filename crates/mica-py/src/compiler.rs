@@ -7,13 +7,16 @@ use pyo3::types::PyBytes;
 use crate::{to_json, to_py_err};
 
 #[pyfunction]
+#[pyo3(signature=(program_json,insert_hazards,verify_waits,schedule=false))]
 fn compile_program_json(
     program_json: &str,
     insert_hazards: bool,
     verify_waits: bool,
+    schedule: bool,
 ) -> PyResult<String> {
     let prog: mica_ir::Program = serde_json::from_str(program_json).map_err(to_py_err)?;
     let opts = mica_codegen::CompileOptions {
+        schedule,
         insert_hazards,
         verify_waits,
         ..mica_codegen::CompileOptions::default()
@@ -46,6 +49,37 @@ fn assemble_external(
 }
 
 #[pyfunction]
+fn compact_waits<'py>(py: Python<'py>, image: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+    let bytes = mica_codegen::roundtrip::compact_waits(image).map_err(to_py_err)?;
+    Ok(PyBytes::new(py, &bytes))
+}
+
+#[pyfunction]
+fn optimize_waits<'py>(py: Python<'py>, image: &[u8]) -> PyResult<(Bound<'py, PyBytes>, String)> {
+    let art = mica_codegen::roundtrip::optimize_waits(image).map_err(to_py_err)?;
+    Ok((PyBytes::new(py, &art.image), to_json(&art.stats)?))
+}
+
+#[pyfunction]
+fn optimize_binary<'py>(py: Python<'py>, image: &[u8]) -> PyResult<(Bound<'py, PyBytes>, String)> {
+    let art = mica_codegen::roundtrip::optimize_binary(image).map_err(to_py_err)?;
+    Ok((PyBytes::new(py, &art.image), to_json(&art.stats)?))
+}
+
+#[pyfunction]
+fn analyze_binary(image: &[u8]) -> PyResult<String> {
+    let report = mica_codegen::roundtrip::analyze_binary(image).map_err(to_py_err)?;
+    to_json(&report)
+}
+
+#[pyfunction]
+fn verify_binary_equivalence(original: &[u8], candidate: &[u8]) -> PyResult<String> {
+    let report = mica_codegen::roundtrip::verify_binary_equivalence(original, candidate)
+        .map_err(to_py_err)?;
+    to_json(&report)
+}
+
+#[pyfunction]
 fn reencode_text<'py>(py: Python<'py>, listing: &str) -> PyResult<Bound<'py, PyBytes>> {
     let bytes = mica_codegen::roundtrip::reencode_text(listing).map_err(to_py_err)?;
     Ok(PyBytes::new(py, &bytes))
@@ -71,7 +105,23 @@ fn roundtrip_co<'py>(
     ))
 }
 
+#[pyfunction]
+#[pyo3(signature = (image, target=None))]
+fn instruction_coverage(
+    image: &[u8],
+    target: Option<&str>,
+) -> PyResult<std::collections::BTreeMap<String, [usize; 2]>> {
+    let expected = target.map(crate::parse_target).transpose()?;
+    mica_codegen::roundtrip::instruction_coverage(image, expected).map_err(to_py_err)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(instruction_coverage, m)?)?;
+    m.add_function(wrap_pyfunction!(compact_waits, m)?)?;
+    m.add_function(wrap_pyfunction!(optimize_waits, m)?)?;
+    m.add_function(wrap_pyfunction!(optimize_binary, m)?)?;
+    m.add_function(wrap_pyfunction!(analyze_binary, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_binary_equivalence, m)?)?;
     m.add_function(wrap_pyfunction!(reencode_text, m)?)?;
     m.add_function(wrap_pyfunction!(roundtrip_co, m)?)?;
     m.add_function(wrap_pyfunction!(assemble_external, m)?)?;

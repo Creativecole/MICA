@@ -39,6 +39,12 @@ def reencode_text(listing: str) -> bytes:
     return _native.reencode_text(listing)
 
 
+def instruction_coverage(image: bytes, *, target: str | None = None) -> dict[str, tuple[int, int]]:
+    """Return `{mnemonic: (decoded, exact)}` counts for an ELF or offload bundle."""
+    raw = _native.instruction_coverage(bytes(image), target)
+    return {mnem: (counts[0], counts[1]) for mnem, counts in raw.items()}
+
+
 def _reencode(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="mica reencode", description="Assemble a MICA disasm listing.")
     parser.add_argument("path", type=Path)
@@ -99,3 +105,63 @@ def main(argv: list[str]) -> int:
         print(f"PASS {result.target} .text: {len(result.text)} bytes identical, "
               f"{result.instructions} instructions. Non-code ELF bytes preserved.")
     return 0
+
+
+def compact_waits(image: bytes) -> bytes:
+    """Fold consecutive explicit waits in a single-entry ELF and verify the result."""
+    return _native.compact_waits(image)
+
+
+@dataclass(frozen=True)
+class WaitOptResult:
+    """Rewritten ELF bytes and static optimization counts from `optimize_waits`."""
+
+    rebuilt: bytes
+    before_instrs: int
+    after_instrs: int
+    before_waits: int
+    after_waits: int
+    waits_eliminated: int
+    waits_merged: int
+    instructions_sunk: int
+
+
+def optimize_waits(image: bytes) -> WaitOptResult:
+    """Eliminate redundant waits, sink waits inside basic blocks, and merge adjacent waits."""
+    rebuilt, stats_json = _native.optimize_waits(bytes(image))
+    stats = json.loads(stats_json)
+    return WaitOptResult(
+        rebuilt=rebuilt,
+        before_instrs=stats["before_instrs"],
+        after_instrs=stats["after_instrs"],
+        before_waits=stats["before_waits"],
+        after_waits=stats["after_waits"],
+        waits_eliminated=stats["waits_eliminated"],
+        waits_merged=stats["waits_merged"],
+        instructions_sunk=stats["instructions_sunk"],
+    )
+
+
+@dataclass(frozen=True)
+class BinaryOptResult(WaitOptResult):
+    branch_waits_moved: int
+    load_slots_hoisted: int
+    scheduled_ops_moved: int
+    hazard_slots_filled: int
+    waits_relaxed: int
+    alias_queries: int
+    no_alias_proven: int
+    nops_removed: int
+    nops_shrunk: int
+    nop_wait_states_saved: int
+
+
+def optimize_binary(image: bytes) -> BinaryOptResult:
+    """Schedule physical loads, trim/shrink NOPs, and optimize waits in a single-entry ELF."""
+    rebuilt, stats = _native.optimize_binary(bytes(image))
+    return BinaryOptResult(rebuilt=rebuilt, **json.loads(stats))
+
+
+def analyze_binary(image: bytes) -> dict:
+    """Return static instruction mix, stall-cycle proxy, register pressure, and occupancy."""
+    return json.loads(_native.analyze_binary(bytes(image)))

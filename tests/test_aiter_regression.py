@@ -1,0 +1,123 @@
+"""Offline and cache/online-gated AITER compatibility and regression tests."""
+from __future__ import annotations
+
+import json
+import os
+import re
+from pathlib import Path
+
+import pytest
+
+from kernels.decode_gemv import build_decode_gemv
+from kernels.gemm_v2_lds_mfma import build_gemm_v2_lds_mfma
+from kernels.gemm_v3_swizzle_db import build_gemm_v3_swizzle_db
+from kernels.vadd import build_vadd
+from mica import compile, instruction_coverage
+from tools import check_co_compat, run_aiter_kernels
+
+MANIFEST_PATH = Path(__file__).resolve().parent.parent / "tools" / "aiter_samples.json"
+MANIFEST = json.loads(MANIFEST_PATH.read_text())
+
+
+def _aiter_source() -> tuple[Path | None, bool]:
+    cache = os.environ.get("MICA_AITER_CACHE")
+    online = os.environ.get("MICA_AITER_ONLINE") == "1"
+    if cache:
+        return Path(cache), online
+    return None, online
+
+
+def _require_aiter_source() -> tuple[Path | None, bool]:
+    cache_dir, online = _aiter_source()
+    if cache_dir is not None and cache_dir.is_dir():
+        return cache_dir, online
+    if online:
+        return None, True
+    pytest.skip("set MICA_AITER_CACHE=<dir> or MICA_AITER_ONLINE=1 to run AITER tests")
+
+
+def test_aiter_manifest_integrity():
+    assert len(MANIFEST["files"]) == 80
+    gfx942 = [p for p in MANIFEST["files"] if "/gfx942/" in p]
+    gfx950 = [p for p in MANIFEST["files"] if "/gfx950/" in p]
+    assert len(gfx942) == 28
+    assert len(gfx950) == 52
+    for digest in MANIFEST["files"].values():
+        assert re.fullmatch(r"[0-9a-f]{64}", digest)
+
+
+@pytest.mark.parametrize("builder", [
+    build_vadd,
+    build_decode_gemv,
+    build_gemm_v2_lds_mfma,
+    build_gemm_v3_swizzle_db,
+])
+def test_mica_kernels_instruction_coverage_is_complete(builder):
+    image = compile(builder()).emit_co()
+    cov = instruction_coverage(image)
+    assert cov
+    assert all(exact == total for exact, total in cov.values())
+
+
+def test_check_co_compat_cli_on_local_code_objects(tmp_path):
+    vadd_path = tmp_path / "vadd.co"
+    vadd_path.write_bytes(compile(build_vadd()).emit_co())
+    out_path = tmp_path / "compat.json"
+    exit_code = check_co_compat.main([str(vadd_path), "-o", str(out_path)])
+    assert exit_code == 0
+    payload = json.loads(out_path.read_text())
+    summary = payload["summary"]
+    assert summary["files_total"] == 1
+    assert summary["roundtrip_ok"] == 1
+    assert summary["audit_decoded_ok"] == 1
+    assert summary["coverage_pct"] == 100.0
+    assert summary["top_missing"] == []
+
+
+def test_aiter_80_sample_compat_and_coverage(tmp_path):
+    cache_dir, online = _require_aiter_source()
+    out_path = tmp_path / "aiter_compat.json"
+    argv = ["--manifest", str(MANIFEST_PATH), "-o", str(out_path)]
+    if cache_dir is not None:
+        argv += ["--cache-dir", str(cache_dir)]
+    if online:
+        argv += ["--download"]
+    check_co_compat.main(argv)
+    payload = json.loads(out_path.read_text())
+    summary = payload["summary"]
+    assert summary["files_total"] == 80
+    assert summary["roundtrip_ok"] == 80
+    assert summary["audit_decoded_ok"] == 80
+    assert summary["instructions_exact"] == summary["instructions_decoded"] == 152034
+    assert summary["coverage_pct"] == 100.0
+    assert summary["unique_mnemonics"] == 327
+    assert summary["top_missing"] == []
+
+
+def test_aiter_all_6_families_cpu_regression():
+    cache_dir, online = _require_aiter_source()
+    summary = run_aiter_kernels.run_suite("all", cache_dir=cache_dir, download=online)
+    assert summary["passed"] is True
+    assert summary["unique_files"] == 27
+    assert summary["runs"] == 31
+    assert len(summary["families"]) == 6
+    assert "pa_gqa8" in summary["families"]
+
+
+def test_mhc_seam_wait_experiment():
+    from tools.aiter_seam import FILE, run
+
+    cache, online = _require_aiter_source()
+    image = run_aiter_kernels._load_image(FILE, cache_dir=cache, download=online)
+    result = run(image, 7, drain=True)
+    assert result["passed"] and result["original_sha256"] != result["co_sha256"]
+
+
+@pytest.mark.parametrize("m", [1, 2])
+def test_aiter_compact_waits(m):
+    from tools.compact_aiter import measure
+
+    cache, online = _require_aiter_source()
+    row = measure(cache, m, 7, download=online)
+    assert row["passed"]
+    assert row["before"]["instructions"] - row["after"]["instructions"] == 1

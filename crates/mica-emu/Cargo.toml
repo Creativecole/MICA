@@ -1,0 +1,16 @@
+[package]
+name = "mica-emu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Wave64 functional execution of MICA code objects on CPU"
+
+[dependencies]
+mica-passes.workspace = true
+mica-isa.workspace = true
+mica-audit.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

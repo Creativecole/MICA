@@ -73,6 +73,9 @@ pub struct KernelEntry {
     pub code_size: usize,
     /// Decoded 64-byte AMDHSA kernel descriptor, when `<name>.kd` is present.
     pub descriptor: Option<KernelDescInfo>,
+    /// Descriptor address and original bytes for consumers that validate the launch ABI.
+    #[serde(skip)]
+    pub descriptor_image: Option<(u64, [u8; 64])>,
     /// Metadata map from `amdhsa.kernels`, when present.
     pub metadata: Option<MpValue>,
 }
@@ -205,6 +208,18 @@ pub fn text_range(img: &[u8]) -> Result<(Target, std::ops::Range<usize>), ElfErr
     ))
 }
 
+pub(crate) fn enclosing_text<'a>(image: &'a [u8], k: &KernelEntry) -> Option<(&'a [u8], usize)> {
+    let (_, range) = text_range(image).ok()?;
+    let section = section_table(image)
+        .ok()?
+        .2
+        .into_iter()
+        .find(|s| s.offset == range.start as u64 && s.flags & 4 != 0)?;
+    let start = usize::try_from(k.vaddr.checked_sub(section.addr)?).ok()?;
+    let code = image.get(range)?;
+    (code.get(start..start.checked_add(k.code_size)?)? == k.code_bytes).then_some((code, start))
+}
+
 /// Parses an ELF64 AMDGPU code object from raw bytes.
 pub fn read_code_object(img: &[u8]) -> Result<CodeObject, ElfError> {
     let (target, e_flags, sections) = section_table(img)?;
@@ -308,7 +323,7 @@ pub fn read_code_object(img: &[u8]) -> Result<CodeObject, ElfError> {
                 let file_off = sec.offset as usize + rel;
                 if let Some(raw_kd) = img.get(file_off..file_off + 64) {
                     let kd: [u8; 64] = raw_kd.try_into().expect("64 bytes");
-                    descriptors.insert(kname.to_owned(), decode_kernel_descriptor(&kd));
+                    descriptors.insert(kname.to_owned(), (s.value, kd));
                 }
             }
         }
@@ -353,7 +368,10 @@ pub fn read_code_object(img: &[u8]) -> Result<CodeObject, ElfError> {
             .get(file_off..file_off + code_len)
             .unwrap_or(&[])
             .to_vec();
-        let descriptor = descriptors.get(&s.name).cloned();
+        let descriptor_image = descriptors.get(&s.name).copied();
+        let descriptor = descriptor_image
+            .as_ref()
+            .map(|(_, kd)| decode_kernel_descriptor(kd));
         let meta = kernel_meta.get(&s.name).cloned();
         kernels.push(KernelEntry {
             name: s.name.clone(),
@@ -361,6 +379,7 @@ pub fn read_code_object(img: &[u8]) -> Result<CodeObject, ElfError> {
             code_size: code_bytes.len(),
             code_bytes,
             descriptor,
+            descriptor_image,
             metadata: meta,
         });
     }
@@ -442,4 +461,23 @@ fn r_u64(b: &[u8], at: usize) -> Result<u64, ElfError> {
 
 const fn align4(n: usize) -> usize {
     (n + 3) & !3
+}
+
+/// Restrict in-place text rewrites to a linked image with one entry and no relocations.
+pub fn single_entry_text(image: &[u8]) -> Result<(), ElfError> {
+    let obj = read_code_object(image)?;
+    let [k] = obj.kernels.as_slice() else {
+        return Err(ElfError("expected one kernel".into()));
+    };
+    if !matches!(enclosing_text(image,k),Some((bytes,0)) if bytes.len()==k.code_size)
+        || section_table(image)?
+            .2
+            .iter()
+            .any(|s| matches!(s.kind, 4 | 9) && s.size != 0)
+    {
+        return Err(ElfError(
+            "expected one full text symbol without relocations".into(),
+        ));
+    }
+    Ok(())
 }

@@ -2,9 +2,9 @@
 
 **Machine Instruction Compiler & Analyzer for AMD CDNA GPUs**
 
-MICA compiles an instruction-level Python DSL to AMDGPU assembly and inspects compiled kernels for missing waits, instruction hazards, and selected address and resource issues. The Rust backend targets CDNA 3 (`gfx942`) and CDNA 4 (`gfx950`). Compilation and static analysis run on a CPU.
+MICA compiles an instruction-level Python DSL to AMDGPU assembly, verifies layout, address, and register-allocation properties, emulates Wave64 code objects on the CPU, and rewrites compiled `.co` binaries with static and equivalence checks. The Rust backend targets CDNA 3 (`gfx942`) and CDNA 4 (`gfx950`). Compilation, formal verification, CPU emulation, and binary rewriting run without a GPU.
 
-**Status** — Experimental. The test suite compares five examples on both architectures against LLVM. GPU execution and numerical accuracy require separate hardware tests. GEMM v1 is an FP32 baseline with CPU reference checks and an opt-in ROCm test. GEMM v2 and v3 have CPU coverage for full BF16 tiles. FP32 decode GEMV has CPU checks for batched output indexing, tail loads and wave reductions. GPU correctness and throughput remain unverified.
+**Status** — Experimental. On CPU, the test suite checks five native kernels on both architectures against LLVM 22, runs Lean 4 layout proofs (48 kernel-audited theorems), Z3 BitVec address proofs, and independent register-allocation validation, and exercises Wave64 dual-schedule (`check_async=True`) emulation and binary rewriting with equivalence verification across native kernels, 32 fuzz kernels, and 27 cached AITER `.co` binaries. MI300X preflight checks pass on CPU (`hardware=NOT_RUN`); GPU execution correctness, numerical accuracy on hardware, and real GPU timing/stall reductions remain unverified until MI300X measurement.
 
 ## Quickstart
 
@@ -18,6 +18,277 @@ uv run mica vadd.co --strict
 ```
 
 The last command should report `vadd_f32` on `Gfx942` with status `PASS`. This checks the binary with MICA's static rules. It does not execute the kernel. The example builders in `kernels/` are part of the source checkout.
+
+## Run VADD, Decode GEMV and GEMM on the CPU
+
+The experimental [Wave64 interpreter](crates/mica-emu) decodes the emitted
+machine code. This example runs two workgroups without ROCm or a GPU.
+
+```python
+from array import array
+from kernels.vadd import build_vadd, vadd_grid
+from mica import compile
+
+n = 257
+x = array("f", range(n))
+y = array("f", [2]) * n
+z = array("f", [0]) * n
+kernel = compile(build_vadd(target="gfx942"))
+report = kernel.emulate(grid=vadd_grid(n), args=(x, y, z, n))
+assert z == array("f", range(2, n + 2))
+assert report["waves"] == 8 and report["stores"] == n
+```
+
+For a saved native image, call `mica.emu.emulate_co(image_bytes, symbol="vadd_f32", grid=vadd_grid(n), args=(x, y, z, n))` after importing `mica.emu`.
+Use writable, contiguous numeric buffers and raw 32-bit integer scalars.
+Python copies buffers back on success. Repeated views of the same byte range
+share storage. Partial overlaps are rejected.
+
+Decode GEMV uses an XY grid with one workgroup per output. The last
+argument is the row size in bytes. This example uses small integers so
+FP32 products and sums are exact even with different reduction orders.
+
+```python
+import numpy as np
+from kernels.decode_gemv import build_decode_gemv, decode_grid
+from mica import compile
+
+m, n, k = 2, 3, 4099
+rng = np.random.default_rng(7)
+x, w = [rng.integers(-4, 5, (rows, k)).astype(np.float32) for rows in (m, n)]
+y = np.zeros((m, n), dtype=np.float32)
+kernel = compile(build_decode_gemv(target="gfx942"))
+report = kernel.emulate(grid=decode_grid(m, n, k), args=(x, w, y, n, 4*k))
+np.testing.assert_array_equal(y, x @ w.T)
+assert report["barriers"] == m*n and report["loads"] == 2*m*n*k
+```
+
+GEMM v2 and v3 read packed BF16 rows of A and B and write FP32 A @ B.T.
+`bf16_bits` uses NumPy to round FP32 inputs to nearest BF16 with ties to even.
+Use the kernel's grid helper to validate full tiles before launch. The sixth
+argument counts 32-element steps for v2 and pairs of 64-element steps for v3.
+
+```python
+import numpy as np
+from kernels.gemm_v2_lds_mfma import build_gemm_v2_lds_mfma, gemm_v2_grid
+from kernels.gemm_v3_swizzle_db import build_gemm_v3_swizzle_db, gemm_v3_grid
+from mica import compile
+from mica.emu import bf16_bits
+
+m, n, k = 128, 128, 256
+rng = np.random.default_rng(7)
+a, b = [rng.integers(-8, 9, (rows, k)).astype(np.float32) / 4 for rows in (m, n)]
+for build, grid, step in (
+    (build_gemm_v2_lds_mfma, gemm_v2_grid, 32),
+    (build_gemm_v3_swizzle_db, gemm_v3_grid, 128),
+):
+    out = np.full((m, n), np.nan, dtype=np.float32)
+    report = compile(build()).emulate(
+        grid=grid(m, n, k),
+        args=(bf16_bits(a), bf16_bits(b), out, m, n, k // step, 2*k),
+    )
+    np.testing.assert_array_equal(out, a @ b.T)
+    assert report["stores"] == m*n
+```
+
+The interpreter uses MICA's fixed 1-D local size and X, XY or XYZ workgroup IDs
+on gfx942 and gfx950. Each wave executes up to one million instructions,
+including scalar branches. VM waits retire accesses in issue order.
+By default global stores take effect immediately. A zero LGKM wait completes scalar
+loads, lane gathers and LDS operations. Each workgroup publishes completed
+LDS writes across waves when all waves reach a barrier. The report counts
+barrier generations per workgroup and instructions per wave.
+
+Pass `check_async=True` to `kernel.emulate` or `emulate_co` to run a second
+schedule on private buffers. It reverses workgroup and wave order and holds
+global stores until VM retirement or program exit. It also checks overlapping
+DS and VM-to-LDS accesses and scalar reads against VM stores within a wave.
+A conflict or different final buffer byte raises `ValueError` before Python
+copies results back. Counters and traces describe the first run. The check
+samples two schedules and cannot exclude all races. Partial LGKM waits
+support DS reads only.
+
+```sh
+uv run python -m tools.run_emu_diff --target gfx942 --check-async -o replay.json
+uv run python -m tools.run_aiter_kernels --cache-dir target/aiter --check-async --seed 29 -o aiter-replay.json
+```
+
+The kernel descriptor selects FP32 input and output denormal handling
+independently. FP32 addition, subtraction, multiplication, FMA and integer
+conversion to FP32 support the four rounding directions. The default
+descriptor flushes FP32 subnormals to signed zero and rounds to nearest,
+ties to even. Half and double mode fields must retain their default settings.
+Unsupported directed rounding on matrix and transcendental ops raises an error.
+
+The full-wave MFMA model groups eight FP16 or BF16 products or sixteen
+FP8 or BF8 products. On gfx942 it aligns the subtotal with the accumulator.
+On gfx950 it rounds each group with the accumulator at the product scale.
+The gfx950 F8F6F4 forms add eight-product subtotals to FP32 accumulators.
+An independent NumPy reference checks BF16 GEMM. Agreement with a CPU model
+does not establish the rounding behavior of physical hardware.
+
+GEMM v2 defaults to BF16. Pass the same `dtype` to `build_gemm_v2_lds_mfma`
+and `gemm_v2_grid` for other formats. Each K iteration reads 64 bytes per row.
+
+| dtype | Input storage | k_iters | stride_bytes |
+|---|---|---|---|
+| bf16 | `bf16_bits(x)` | K / 32 | 2K |
+| fp16 | contiguous NumPy float16 | K / 32 | 2K |
+| fp8 | `fp8_bits(x, target)` | K / 64 | K |
+
+`mica.emu.fp8_bits` packs E4M3 FNUZ on gfx942 and E4M3 OCP on gfx950.
+It rounds ties to even, saturates overflow and infinities to finite extrema,
+and maps NaNs to a canonical code. GEMM v3 accepts BF16 only.
+
+## Trace execution and compare backends
+
+Run from the checkout with the dev extra. The CPU suite uses VADD, Decode
+GEMV, GEMM v2 in all three formats and BF16 GEMM v3. Each case compares the
+FP32 output to NumPy and checks the trailing 64 guard elements.
+
+```sh
+uv run python -m tools.run_emu_diff --target gfx942 --trace -o cpu.json
+uv run python -m tools.run_emu_diff --target gfx950 --kernel gemm_v3 --trace --wave 2 --lane 9 -o trace.json
+uv run python -m tools.trace_view cpu.json trace.json -o trace.html
+```
+
+Open `trace.html` locally. Select a capture, filter instructions by PC or
+opcode, then step through register changes. The viewer shows registers
+observed since the first event. The heatmap counts distinct dwords for
+the selected LDS phase. Hover over a bank to inspect byte addresses.
+Grid totals include waves outside the capture.
+
+Pass `trace=True` to `kernel.emulate` or `emulate_co` to record the first
+wave. For a specific lane, pass `trace=TraceConfig(group=(0, 0), wave=2,
+lane=9, limit=4096)` from `mica.emu`. The CLI accepts `--group X Y`,
+`--wave`, `--lane` and `--limit` with `--trace`. The limit caps events
+(1 to 100000). A truncated trace still executes the entire grid.
+
+- `report["trace"]["events"]` records kernel-relative byte PCs, next PCs,
+  decoded instructions, EXEC, VCC, SCC and outstanding VM operations. Register changes
+  give the state and raw 32-bit value after issue. Global accesses identify
+  the buffer, byte offset and suppression status for the selected lane.
+- `report["lds"]` aggregates all waves, with per-instruction counts under
+  `by_pc`. An issue is a DS read, DS write or direct VM-to-LDS transfer.
+  Lane shuffles do not touch LDS. Each phase contains up to 32 or 64 dwords
+  on gfx942 or gfx950 respectively. The model counts distinct dwords per
+  bank, deduplicating identical addresses. `ways` is a histogram of phase
+  maxima. A maximum of zero means no accesses. These are model counts.
+- Each traced LDS event includes the byte addresses of all active lanes,
+  access width and phase maxima for comparison with `analyze_lds_banks`.
+  Masked lanes have null offsets. Empty phases contribute no bank accesses.
+
+On an AMD host with ROCm PyTorch installed in the active environment, run
+`python -m tools.run_emu_diff --hardware --target gfx942 -o gpu.json`.
+The runner checks the current device architecture, launches the same native
+image with the same input bytes and compares GPU output to both CPU results.
+The exact comparisons rely on the suite's small binary fractions. The
+runner exits nonzero for mismatches, guard changes or unavailable requested
+hardware. CPU-only results leave hardware marked `NOT_RUN`.
+
+### External code objects
+
+`uv run python -m tools.check_co_compat *.co -o compatibility.json` reports
+per-kernel decoding, checks exact reconstruction of each code object's `.text`
+section (including uncompressed `__CLANG_OFFLOAD_BUNDLE__` entries), and
+aggregates instruction coverage and missing mnemonics. Any failure returns a
+nonzero exit code after processing all files. The probe does not launch kernels
+or infer argument layouts. For execution coverage,
+`uv run pytest tests/test_code_objects.py -k emulate_llvm` runs the six MICA
+cases through LLVM assembly, linking and CPU emulation on both targets. It
+requires AMDGPU LLVM tools and LLD.
+
+```sh
+uv run python -m tools.check_co_compat --manifest tools/aiter_samples.json --download --cache-dir /tmp/mica_aiter_cache -o aiter_compat.json
+```
+
+Measured across the 80 pinned ROCm/aiter code objects in
+[tools/aiter_samples.json](tools/aiter_samples.json) (revision `04fea636`,
+28 `gfx942` and 52 `gfx950`, including 2 Clang offload bundles):
+
+| Metric | Before | After |
+|---|---|---|
+| Exact `.text` round trip | 16 / 80 | 80 / 80 |
+| Static instruction coverage | 94,411 / 146,585 (64.41%) | 152,034 / 152,034 (100.0%) |
+| Unique mnemonics fully covered | 50 / 287 | 327 / 327 |
+| Static audit `decoded_ok` | 76 / 80 | 80 / 80 |
+
+Two reduce kernels branch outside the entry symbol. The audit uses the
+enclosing text section and resolves the PC-relative add/addc sequence.
+Two MLA kernels save a return address in VCC before a direct branch into
+a packed VALU leaf. The CFG includes all matching return sites. Unknown
+indirect targets still fail recovery. This count measures CFG recovery only.
+
+### Schedule and wave diagnostics
+
+```sh
+uv run python -m tools.compare_schedule -o target/emu-reports/schedule.json
+uv run python -m tools.aiter_seam --cache target/aiter -o target/emu-reports/seam-original.json
+uv run python -m tools.aiter_seam --cache target/aiter --drain -o target/emu-reports/seam-drain.json
+```
+
+The opt-in scheduler increased the static overlap count from 0 to 6
+for GEMM v2 and 0 to 3 for Decode GEMV on gfx942 and gfx950. The four
+outputs matched bitwise and passed independent verification. No GPU timing
+was measured.
+
+The original gfx942 MHC Seam v4s fails strict emulation at +0xa58 on a
+pending load. The second experiment replaces nine raw 0xcf7f waits with
+vmcnt(0) in memory. Seed 7 with two tokens matched NumPy for both BF16 outputs and the FP32 statistics. This modified image
+is excluded from the original binary count. The gfx950 emulator accepts scaled and unscaled
+16×16×128 and 32×32×64 MX forms, including mixed FP8, BF8, FP6 and FP4
+widths. Scaled forms select the two E8M0 bytes independently with
+`op_sel` and `op_sel_hi`. Hardware validation remains open.
+
+### Run AITER kernels on CPU
+
+The single-kernel runner reads the original [gfx950 A16W8 GEMM code object](https://github.com/ROCm/aiter/blob/04fea636d4b324b90309d156760992f7c2435a42/hsa/gfx950/a16w8gemm/a16w8gemm_bf16_fp8_n8192_k2048_m1.co),
+verifies the SHA-256 digest and all 171 instructions, and checks wave masks,
+output bits, trailing guard elements, input hashes and workgroup counts. Use
+`--co path/to/kernel.co` instead of `--download` for offline runs.
+
+```sh
+uv run python -m tools.run_aiter_gemm --download --wave 0 -o wave0.json
+uv run python -m tools.run_aiter_gemm --download --wave 1 --lane 63 -o wave1.json
+uv run python -m tools.trace_view wave0.json wave1.json -o aiter.html
+```
+
+The multi-family regression runner executes 6 pinned AITER kernel families
+(27 `.co` files, 31 runs across `gfx942` and `gfx950`) on CPU against
+independent NumPy references and checks trailing guard elements and input
+SHA-256 hashes on every run:
+
+```sh
+uv run python -m tools.run_aiter_kernels --case all --download --cache-dir /tmp/mica_aiter_cache -o aiter_regression.json
+MICA_AITER_CACHE=/tmp/mica_aiter_cache uv run pytest tests/test_aiter_regression.py -v
+```
+
+| Family | Target | Binaries | Reference check |
+|---|---|---|---|
+| `a16w8gemm` | `gfx950` | 16 (`M1..M8`, `N4608_K8192` and `N8192_K2048`) | Bit-exact BF16 (`mismatches == 0`) |
+| `mhc_seam_gates` | `gfx942` | 1 (`mhc_seam_gates_b40.co`) | FP64 ref, `atol=1e-5, rtol=1e-5` (max abs err `<= 3.02e-7`) |
+| `fmha_bwd_odo` | `gfx950` | 1 (`bwd_hd256_odo_bf16_group.co`) | Bit-exact FP32 (`mismatches == 0`) |
+| `fmha_bwd_dq_shuffle` | `gfx950` | 1 (`bwd_hd128_dq_shuffle.co`) | Bit-exact dword de-swizzle (`mismatches == 0`) |
+| `topksoftmax` | `gfx942`, `gfx950` | 4 (`f32` and `bf16`, `renormalize=0` and `1`) | Exact top-4 indices; weights `atol=1e-5, rtol=1e-5` (max abs err `<= 3.06e-8`) |
+| `pa_gqa8` | `gfx942`, `gfx950` | 4 (`pa_{bf16,fp16}_pertokenFp8_gqa8_2tg_4w.co`, `CL=19` and `275`) | FP64 attention ref, `atol=0.05, rtol=0.05` (max abs err `<= 0.0295`, dynamic per-head FP8 Q and P quantization) |
+
+The interpreter supports Wave64 kernels with X, XY or XYZ workgroup IDs and
+ABI version 4 padded kernarg layouts (zero-filled `by_value` `pad` / `*_pad`
+slots of 4, 8 or 12 bytes). When descriptor kernarg size is zero, the last
+metadata entry must end at `.kernarg_segment_size`. Supported extensions
+include SMEM global loads, `global_* ... off` 64-bit VGPR pointers,
+`v_add_co_u32` / `v_addc_co_u32`, `v_cvt_pk_fp8_f32` with `op_sel`,
+`v_cvt_f32_f16`, `buffer_load_short_d16`, `buffer_{load,store}_dword{,x2,x4}`,
+`v_readlane_b32` / `v_writelane_b32`, `s_set_gpr_idx_on` / `s_set_gpr_idx_off`
+(mode 8 on `v_writelane_b32`), general DPP16 row/quad/bank/broadcast controls
+with `bound_ctrl`/`fi`, FP32 `abs`/`neg` source modifiers, and unpublished-LDS
+poison propagation that still fails if poisoned values reach stores, addresses,
+or comparisons. `bwd_hd256_odo_bf16_group.co` bounds rows only against
+`total_q`, so tiles crossing a batch boundary redundantly write the same row
+values. CPU FP32 transcendentals (`v_exp_f32`, `v_rcp_f32`, `v_rsq_f32`,
+`v_log_f32`) use host arithmetic and do not validate hardware rounding on
+arbitrary inputs. Larger AITER GEMM, FMHA, FMOE and MLA kernels still need
+additional instruction and modifier coverage.
 
 ## Verify a bit-for-bit round trip
 
@@ -222,3 +493,108 @@ Inspired by [rumisle/thin](https://github.com/rumisle/thin).
 ## License
 
 MICA is licensed under [Apache-2.0](LICENSE). The decoder tables are generated from AMD's MIT-licensed [GPU ISA specifications](https://gpuopen.com/machine-readable-isa/). See [NOTICE](NOTICE) for attribution and license terms.
+
+### Optional PyTorch inference
+
+```sh
+uv run --with torch python -m pytest tests/test_linear.py -ra
+```
+
+```python
+import torch
+from inference_bench.linear import linear
+
+x = torch.ones((19, 39), dtype=torch.bfloat16)
+w = torch.ones((17, 39), dtype=torch.bfloat16)
+y = linear(x, w)
+```
+
+Importing the module registers `torch.ops.mica.linear`. Both inputs must
+be inference tensors on the same device with the same dtype. CPU runs
+the gfx942 emulator. ROCm uses the current stream. Output is FP32.
+Auto dispatch selects FP32 decode for M up to 16, BF16 v2 through 64
+and BF16 v3 above 64. These thresholds are unbenchmarked. Decode promotes
+BF16 to FP32. Larger FP32 inputs require explicit `"decode"` or `"v1"`.
+The MFMA paths zero-pad inputs and crop outputs.
+
+For seed 7 on the gfx942 CPU model, v3 plain and XOR at 128×128×256
+matched NumPy. Conflicted LDS phases were 2,560/3,584 and 0/3,584.
+See the [MI300X runner](docs/ROOFLINE_GUIDE.md) for GPU measurements.
+
+### Binary rewriting and optimization
+
+```sh
+mica optimize original.co -o optimized.co [--waits-only] [--json]
+mica verify --equivalence original.co optimized.co [--case CASE] [--seed SEED] [--json]
+mica benchmark original.co optimized.co [--case gemm_v2] [--aiter-case CASE --aiter-cache target/aiter] [--gpu] [--json]
+uv run python -m tools.compact_aiter --cache target/aiter -o target/emu-reports/compact.json
+uv run python -m tools.optimize_waits_eval --aiter-cache target/aiter -o target/emu-reports/optimize-waits.json
+uv run python -m tools.optimize_waits_eval --binary --aiter-cache target/aiter -o target/emu-reports/optimize-binary.json
+```
+
+`mica.compact_waits(image)` folds consecutive explicit wait regions.
+`mica.optimize_waits(image)` runs fixed-point CFG-aware wait elimination,
+wait-count relaxation, intra-block wait sinking, and adjacent wait merging
+gated by `verify_flow_waits` and `audit_flow_hazards` on a zero-reparse
+`Flow` IR. `mica.optimize_binary(image)` layers the full rewrite pipeline on
+top:
+
+- Explicit and implicit register dependency model (`SCC`, `VCC`, `EXEC`, `M0`,
+  and control/sync fences).
+- Sound alias-aware memory analysis (`Kernarg`, `Global`, `Lds`, `Scratch`,
+  and `Unknown` address spaces, intra-block value-versioned base and
+  constant-offset interval checks, and `v_xor_b32` constant-mask separation
+  for XOR-swizzled double buffers).
+- Pressure-guarded dependency-DAG list scheduling that hoists loads while
+  preserving same-queue FIFO issue order, avoiding peak live VGPR/SGPR
+  regressions, and preserving `s_clause` atomic bundles while still optimizing
+  surrounding instructions.
+- Hazard-slot filling (`fill_nop_slots`), cross-basic-block wait motion across
+  single-predecessor unconditional and asymmetric conditional branches, and
+  `s_nop` removal and binary-search wait-state shrinking checked against a
+  local 16-state `HazardModel`.
+- CFG register-pressure and occupancy analysis (`mica.analyze_binary`),
+  enriched with ELF kernel descriptor allocations and LDS size.
+- Independent equivalence verification (`mica.verify_equivalence`) checking
+  non-`.text` ELF byte identity, CFG block/edge/terminator equality, FIFO
+  non-sync instruction multiset matching, all register/special/fence/alias
+  dependency edges, and wait/hazard audits.
+
+All rewrite passes require one full-text kernel without relocations or
+indirect control flow and keep ELF file size fixed by padding the tail with
+`s_code_end`. Raw wait immediates and `expcnt` remain strict fences.
+`tests/test_binary_rewrite_fuzz.py` exercises 32 deterministic fuzz kernels
+across `gfx942` and `gfx950` (with dual-schedule `check_async=True` replay)
+plus 10 negative mutation cases rejected by `verify_equivalence`.
+
+Seed 7 evaluation via `tools.optimize_waits_eval --binary` passed 47/47 runs
+(16 MICA launches and 31 AITER runs across 27 unique `.co` files) with
+bit-identical outputs under dual-wave-order `check_async=True` replay, passing
+NumPy references, and zero audit errors:
+
+- Across the 27 cached AITER binaries: 22,220 to 22,044 static instructions
+  (-176), 516 to 499 waits (16 redundant waits eliminated, 1 merged, 4 relaxed,
+  157 wait slots sunk), 3 hazard slots filled, 14,768 load slots hoisted,
+  5,911 scheduled ops moved, 1,122 of 1,138 alias queries proven `NoAlias`,
+  159 `s_nop`s removed, 59 `s_nop`s shrunk, and 347 NOP wait states saved.
+- `pa_bf16_pertokenFp8_gqa8_2tg_4w.co` (`gfx942`): 2,787 to 2,760 instructions,
+  4,169 load slots hoisted, 1,242 ops moved, 1 wait relaxed, 436/440 `NoAlias`,
+  27 `s_nop`s removed, 14 shrunk, 54 wait states saved, static stall proxy
+  376 to 160 (57.45% reduction), peak 198 live VGPRs (2 waves/SIMD,
+  VGPR-limited), independently verified across 42 blocks and 29,136 dependency
+  edges (`optimize_binary` 4.44 s, `verify_equivalence` 0.16 s).
+- `pa_bf16_pertokenFp8_gqa8_2tg_4w.co` (`gfx950`): 2,547 to 2,520 instructions,
+  1,221 load slots hoisted, 1,070 ops moved, 1 wait relaxed, 124/128 `NoAlias`,
+  27 `s_nop`s removed, 14 shrunk, 52 wait states saved (`optimize_binary`
+  8.04 s, `verify_equivalence` 0.12 s).
+- `a16w8gemm_bf16_fp8_n8192_k2048_m1.co`: 171 to 168 instructions, 8 to 7
+  waits, 34 load slots hoisted, 25 ops moved, 2 `s_nop`s removed (7 wait states
+  saved; `optimize_binary` 0.02 s, `verify_equivalence` 0.003 s).
+- `mhc_seam_gates_b40.co`: 266 to 259 instructions, 14 load slots hoisted, 35
+  ops moved, 3 hazard slots filled, 7 `s_nop`s removed, 3 shrunk (11 wait
+  states saved; `optimize_binary` 0.10 s, `verify_equivalence` 0.006 s).
+- `tools.mi300x --preflight --binary --aiter-cache target/aiter` passed 23
+  native and 14 AITER CPU checks (`hardware=NOT_RUN`).
+
+GPU timing (`mica benchmark --gpu`) and stall reduction remain unverified
+until MI300X measurement.

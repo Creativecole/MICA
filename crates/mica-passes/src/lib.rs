@@ -1,12 +1,14 @@
 //! Pure, deterministic compiler passes and independent verifiers for CDNA 3/4 IR.
 //!
-//! No pass reorders, fuses, or removes user-authored instructions. Each transform reads an
+//! Only the opt-in scheduler reorders instructions. Each transform reads an
 //! immutable [`mica_ir::Snapshot`] and produces a new [`mica_ir::Program`] or diagnostic list.
 
 pub mod checks;
 mod flow;
 pub mod hazards;
 pub mod regalloc;
+pub mod rewrite;
+pub mod schedule;
 pub mod waitcnt;
 
 pub use checks::{audit_program, StaticAuditOptions};

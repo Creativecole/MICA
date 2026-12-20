@@ -4,7 +4,7 @@ use std::fmt::Write;
 
 use mica_isa::{table_decoder::decode_text_section, Target};
 
-use crate::elf::assemble_text_body;
+use crate::elf::assemble_text_body_for_target;
 
 /// A listing is returned only after re-parsing and re-encoding its instructions.
 pub struct VerifiedText {
@@ -29,7 +29,7 @@ pub fn reencode_text(listing: &str) -> Result<Vec<u8>, String> {
         .and_then(|s| s.trim().strip_prefix("// "))
         .ok_or("expected MICA listing header // gfx942 or // gfx950")?;
     let target = Target::parse(arch)?;
-    let bytes = assemble_text_body(listing)?;
+    let bytes = assemble_text_body_for_target(listing, target)?;
     let checked = verify(&bytes, target, 0)?;
     fn lines(text: &str) -> impl Iterator<Item = &str> {
         text.lines()
@@ -42,9 +42,11 @@ pub fn reencode_text(listing: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Read one AMDGPU ELF and verify its complete .text section.
+/// Read one AMDGPU ELF (or Clang offload bundle) and verify its complete .text section.
 pub fn roundtrip_co(image: &[u8], expected: Option<Target>) -> Result<VerifiedText, String> {
-    let (target, range) = mica_audit::elf::text_range(image).map_err(|e| e.to_string())?;
+    let (elf, base) =
+        mica_audit::select_bundle_slice(image, expected).map_err(|e| e.to_string())?;
+    let (target, range) = mica_audit::elf::text_range(elf).map_err(|e| e.to_string())?;
     if let Some(hint) = expected {
         if hint != target {
             return Err(format!(
@@ -54,7 +56,7 @@ pub fn roundtrip_co(image: &[u8], expected: Option<Target>) -> Result<VerifiedTe
             ));
         }
     }
-    verify(&image[range.clone()], target, range.start)
+    verify(&elf[range.clone()], target, base + range.start)
 }
 
 fn verify(code: &[u8], target: Target, offset: usize) -> Result<VerifiedText, String> {
@@ -92,7 +94,7 @@ fn verify(code: &[u8], target: Target, offset: usize) -> Result<VerifiedText, St
         }
         writeln!(assembly, "\t{} // +{:#x}", word.text, word.offset).unwrap();
     }
-    let encoded = assemble_text_body(&assembly)?;
+    let encoded = assemble_text_body_for_target(&assembly, target)?;
     if encoded != code {
         let pos = encoded
             .iter()
@@ -119,6 +121,270 @@ fn verify(code: &[u8], target: Target, offset: usize) -> Result<VerifiedText, St
         assembly,
         encoded,
     })
+}
+
+/// Static instructions by mnemonic, excluding linker padding. Each pair counts
+/// decoded occurrences and exact local encodings. Whole-object verification
+/// separately validates branch destinations and layout.
+pub fn instruction_coverage(
+    image: &[u8],
+    expected: Option<Target>,
+) -> Result<std::collections::BTreeMap<String, [usize; 2]>, String> {
+    use mica_isa::{encode_instruction_for_target, parse_asm, AsmItem};
+    let (elf, _) = mica_audit::select_bundle_slice(image, expected).map_err(|e| e.to_string())?;
+    let (target, range) = mica_audit::elf::text_range(elf).map_err(|e| e.to_string())?;
+    if let Some(hint) = expected {
+        if hint != target {
+            return Err(format!(
+                "target mismatch: ELF is {}, requested {}",
+                target.name(),
+                hint.name()
+            ));
+        }
+    }
+    let code = &elf[range];
+    let mut counts = std::collections::BTreeMap::new();
+    for word in decode_text_section(code, target).map_err(|e| e.to_string())? {
+        if word.text == "s_code_end" {
+            continue;
+        }
+        let mnemonic = word
+            .text
+            .split_whitespace()
+            .next()
+            .ok_or("empty instruction")?;
+        let entry = counts.entry(mnemonic.to_owned()).or_insert([0, 0]);
+        entry[0] += 1;
+        let Ok(items) = parse_asm(&word.text) else {
+            continue;
+        };
+        let [AsmItem::Instruction(ins)] = items.as_slice() else {
+            continue;
+        };
+        let rel = if mnemonic == "s_branch" || mnemonic.starts_with("s_cbranch_") {
+            let Some(dest) = word
+                .text
+                .split_whitespace()
+                .last()
+                .and_then(|s| s.strip_prefix(".L"))
+                .and_then(|s| i64::from_str_radix(s, 16).ok())
+            else {
+                continue;
+            };
+            let bytes = dest - word.offset as i64 - 4;
+            if bytes % 4 != 0 {
+                continue;
+            }
+            let Ok(dwords) = i16::try_from(bytes / 4) else {
+                continue;
+            };
+            Some(dwords)
+        } else {
+            None
+        };
+        if let Ok(bytes) = encode_instruction_for_target(ins, rel, target) {
+            entry[1] += usize::from(bytes == code[word.offset..word.offset + word.size]);
+        }
+    }
+    Ok(counts)
+}
+
+/// Lift explicit wait regions into IR. Labels, raw immediates and every
+/// other instruction are fences. Reassemble branches after compaction.
+pub fn compact_waits(image: &[u8]) -> Result<Vec<u8>, String> {
+    use mica_ir::{Instr, InstrMod};
+    use mica_isa::{parse_asm, AsmItem, ParsedMod};
+    mica_audit::elf::single_entry_text(image).map_err(|e| e.0)?;
+    let original = roundtrip_co(image, None)?;
+    let mut body = String::new();
+    let mut run = vec![];
+    let mut ended = false;
+    let flush = |run: &mut Vec<Instr>, body: &mut String| {
+        if let Some(wait) = mica_passes::waitcnt::fold_waits(run) {
+            writeln!(body, "{}", wait.render(&[])).unwrap();
+            run.clear();
+        }
+    };
+    for item in parse_asm(&original.assembly).map_err(|e| e.to_string())? {
+        match item {
+            AsmItem::Directive { .. } => continue,
+            AsmItem::Label { name, .. } => {
+                flush(&mut run, &mut body);
+                writeln!(body, "{name}:").unwrap();
+            }
+            AsmItem::Instruction(ins) => {
+                if ins.mnemonic == "s_code_end" && ended {
+                    continue;
+                }
+                if ended
+                    || ins.mnemonic.contains("pc_")
+                    || ins.mnemonic.starts_with("s_call")
+                    || ins.mnemonic.starts_with("s_rfe")
+                {
+                    return Err(format!("unsupported control flow at {}", ins.text));
+                }
+                if ins.mnemonic == "s_waitcnt" && ins.operands.is_empty() && !ins.mods.is_empty() {
+                    let mods = ins
+                        .mods
+                        .into_iter()
+                        .map(|m| match m {
+                            ParsedMod::WaitCount { counter, value } => {
+                                Ok(InstrMod::WaitCnt { counter, value })
+                            }
+                            _ => Err("unexpected wait modifier"),
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    run.push(Instr::op(ins.mnemonic, vec![], vec![], mods));
+                    continue;
+                }
+                flush(&mut run, &mut body);
+                ended = ins.mnemonic == "s_endpgm";
+                writeln!(body, "{}", ins.text).unwrap();
+            }
+        }
+    }
+    if !ended {
+        return Err("expected terminal s_endpgm".into());
+    }
+    let mut code = assemble_text_body_for_target(&body, original.target)?;
+    let padding = original
+        .encoded
+        .len()
+        .checked_sub(code.len())
+        .ok_or("text grew")?;
+    for _ in 0..padding / 4 {
+        code.extend(0xbf9f0000u32.to_le_bytes());
+    }
+    let checked = verify(&code, original.target, original.offset)?;
+    if !mica_passes::verify_asm_waits(&checked.assembly, original.target).is_empty()
+        || !mica_passes::hazards::audit_asm_hazards_for_target(&checked.assembly, checked.target)
+            .is_empty()
+    {
+        return Err("post-pass wait or hazard diagnostics".into());
+    }
+    let mut result = image.to_vec();
+    result[original.offset..original.offset + original.encoded.len()].copy_from_slice(&code);
+    Ok(result)
+}
+
+/// Output ELF image and rewrite statistics from [`optimize_waits`].
+#[derive(Clone, Debug)]
+pub struct WaitOptArtifact {
+    /// Rewritten ELF image with identical size and preserved non-`.text` bytes.
+    pub image: Vec<u8>,
+    /// Static counts recorded during wait optimization.
+    pub stats: mica_passes::rewrite::WaitOptStats,
+}
+
+/// Optimize explicit waits in a single-entry ELF and verify wait/hazard safety.
+pub fn optimize_waits(image: &[u8]) -> Result<WaitOptArtifact, String> {
+    rewrite_image(image, mica_passes::rewrite::optimize_asm_waits)
+}
+
+/// Apply scheduling and wait optimization to a single-entry code object.
+pub fn optimize_binary(image: &[u8]) -> Result<WaitOptArtifact, String> {
+    rewrite_image(image, mica_passes::rewrite::optimize_binary_asm)
+}
+
+fn rewrite_image(
+    image: &[u8],
+    pass: fn(&str, Target) -> Result<mica_passes::rewrite::WaitRewrite, String>,
+) -> Result<WaitOptArtifact, String> {
+    mica_audit::elf::single_entry_text(image).map_err(|e| e.0)?;
+    let original = roundtrip_co(image, None)?;
+    let rewritten = pass(&original.assembly, original.target)?;
+    let mut code = assemble_text_body_for_target(&rewritten.assembly, original.target)?;
+    let padding = original
+        .encoded
+        .len()
+        .checked_sub(code.len())
+        .ok_or("text grew")?;
+    for _ in 0..padding / 4 {
+        code.extend(0xbf9f0000u32.to_le_bytes());
+    }
+    let checked = verify(&code, original.target, original.offset)?;
+    if !mica_passes::verify_asm_waits(&checked.assembly, original.target).is_empty()
+        || !mica_passes::hazards::audit_asm_hazards_for_target(&checked.assembly, checked.target)
+            .is_empty()
+    {
+        return Err("post-pass wait or hazard diagnostics".into());
+    }
+    let mut result = image.to_vec();
+    result[original.offset..original.offset + original.encoded.len()].copy_from_slice(&code);
+    Ok(WaitOptArtifact {
+        image: result,
+        stats: rewritten.stats,
+    })
+}
+
+/// Combined static analysis report for a verified AMDGPU code object.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct BinaryAnalysis {
+    /// Target architecture name (`"gfx942"` or `"gfx950"`).
+    pub target: &'static str,
+    /// Size of the `.text` section in bytes.
+    pub text_bytes: usize,
+    /// Static instruction mix, stall-cycle proxy, and register pressure metrics.
+    pub metrics: mica_passes::rewrite::metrics::StaticMetrics,
+}
+
+/// Analyze static instruction mix, stall proxy, register pressure, and occupancy.
+pub fn analyze_binary(image: &[u8]) -> Result<BinaryAnalysis, String> {
+    let listing = roundtrip_co(image, None)?;
+    let mut metrics =
+        mica_passes::rewrite::metrics::analyze_asm_metrics(&listing.assembly, listing.target)?;
+    if let Ok(co) = mica_audit::elf::read_code_object(image) {
+        if co.kernels.len() == 1 {
+            if let Some(desc) = &co.kernels[0].descriptor {
+                let wgsize = co.kernels[0].metadata.as_ref().and_then(|m| {
+                    let mica_audit::MpValue::Array(s) = m.get(".reqd_workgroup_size")? else {
+                        return None;
+                    };
+                    let x = s.first()?.as_u64()? as u32;
+                    let y = s.get(1).and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                    let z = s.get(2).and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                    Some(x.saturating_mul(y).saturating_mul(z))
+                });
+                mica_passes::rewrite::pressure::enrich_occupancy(
+                    &mut metrics.pressure,
+                    desc.allocated_unified_vgprs,
+                    desc.vgpr_split,
+                    desc.agpr_count,
+                    desc.allocated_sgprs,
+                    desc.lds_bytes,
+                    wgsize,
+                );
+            }
+        }
+    }
+    Ok(BinaryAnalysis {
+        target: listing.target.name(),
+        text_bytes: listing.encoded.len(),
+        metrics,
+    })
+}
+
+/// Independently verify binary rewrite equivalence over ELF layout, CFG, dependencies, and hazards.
+pub fn verify_binary_equivalence(
+    original: &[u8],
+    candidate: &[u8],
+) -> Result<mica_passes::rewrite::equiv::EquivalenceReport, String> {
+    let before = roundtrip_co(original, None)?;
+    let after = roundtrip_co(candidate, Some(before.target))?;
+    let start = before.offset;
+    let end = before.offset + before.encoded.len();
+    if after.offset != start
+        || after.encoded.len() != before.encoded.len()
+        || original[..start] != candidate[..start]
+        || original[end..] != candidate[end..]
+    {
+        return Err("ELF metadata or section layout changed".into());
+    }
+    mica_passes::rewrite::equiv::verify_asm_equivalence(
+        &before.assembly,
+        &after.assembly,
+        before.target,
+    )
 }
 
 #[cfg(test)]

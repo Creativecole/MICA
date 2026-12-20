@@ -6,10 +6,11 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from mica import _native
 from mica.dsl import KernelDef
+from mica.emu import TraceConfig, emulate_co
 
 
 class CompileError(Exception):
@@ -47,6 +48,13 @@ class CompiledKernel:
         """Emits a self-contained AMDGPU ELF64 `.co` code object via the native Rust codec."""
         return bytes(_native.emit_code_object_bytes(self._artifact_json))
 
+    def emulate(
+        self, *, grid: tuple[int, int, int], args: Sequence[Any], trace: TraceConfig | bool = False,
+        check_async: bool = False,
+    ) -> dict[str, Any]:
+        """Execute the emitted machine code on the CPU and return wave and memory counts."""
+        return emulate_co(self.emit_co(), symbol=self.name, grid=grid, args=args, trace=trace, check_async=check_async)
+
     def emit_llvm(self) -> bytes:
         """Assemble and link with an AMDGPU-enabled LLVM toolchain on PATH."""
         with TemporaryDirectory(prefix="mica-") as directory:
@@ -79,13 +87,14 @@ def compile(
     *,
     insert_hazards: bool = True,
     verify_waits: bool = True,
+    schedule: bool = False,
     **kwargs: Any,
 ) -> CompiledKernel:
     """Compiles a [`KernelDef`] (or kernel generator callable) via the Rust backend."""
     kdef = kernel(**kwargs) if callable(kernel) and not isinstance(kernel, KernelDef) else kernel
     ir_json = json.dumps(kdef.build_ir())
     try:
-        artifact_json = _native.compile_program_json(ir_json, insert_hazards, verify_waits)
+        artifact_json = _native.compile_program_json(ir_json, insert_hazards, verify_waits, schedule)
     except ValueError as exc:
         raw = str(exc)
         try:
