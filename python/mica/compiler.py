@@ -86,13 +86,14 @@ def compile(
     *,
     insert_hazards: bool = True,
     verify_waits: bool = True,
+    schedule: bool = False,
     **kwargs: Any,
 ) -> CompiledKernel:
     """Compiles a [`KernelDef`] (or kernel generator callable) via the Rust backend."""
     kdef = kernel(**kwargs) if callable(kernel) and not isinstance(kernel, KernelDef) else kernel
     ir_json = json.dumps(kdef.build_ir())
     try:
-        artifact_json = _native.compile_program_json(ir_json, insert_hazards, verify_waits)
+        artifact_json = _native.compile_program_json(ir_json, insert_hazards, verify_waits, schedule)
     except ValueError as exc:
         raw = str(exc)
         try:
