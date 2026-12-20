@@ -1,0 +1,271 @@
+"""Static/CPU/GPU configuration autotuner and Pareto frontier selector for MICA kernels."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from dataclasses import asdict, dataclass, field
+from typing import Any, Callable
+
+from mica.binary import verify_equivalence
+from mica.compiler import CompileError, CompiledKernel, compile
+from mica.roundtrip import analyze_binary, optimize_binary
+
+
+@dataclass(frozen=True)
+class TuneCandidate:
+    """Measured or modeled result for one kernel configuration."""
+
+    config: dict[str, Any]
+    target: str
+    status: str  # "ok" | "rejected" | "failed"
+    error: str | None = None
+    instructions: int = 0
+    vgprs: int = 0
+    agprs: int = 0
+    sgprs: int = 0
+    lds_bytes: int = 0
+    waves_per_simd: int = 0
+    occupancy_limiter: str = ""
+    estimated_stall_cycles: int = 0
+    load_to_wait_alu_slots: int = 0
+    optimized: bool = False
+    equivalence_verified: bool | None = None
+    cpu_verified: bool | None = None
+    gpu_ms: float | None = None
+
+
+@dataclass(frozen=True)
+class TuneReport:
+    """Aggregate report from [`autotune_kernel`]."""
+
+    target: str
+    hardware: str  # "NOT_RUN" | "RAN"
+    candidates: tuple[TuneCandidate, ...]
+    pareto_indices: tuple[int, ...] = field(default_factory=tuple)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "target": self.target,
+            "hardware": self.hardware,
+            "pareto_indices": list(self.pareto_indices),
+            "candidates": [asdict(c) for c in self.candidates],
+        }
+
+
+def _dominates(a: TuneCandidate, b: TuneCandidate) -> bool:
+    """True if `a` is at least as good as `b` on every metric and strictly better on one."""
+    if a.gpu_ms is not None and b.gpu_ms is not None:
+        return a.gpu_ms < b.gpu_ms
+    a_key = (a.waves_per_simd, a.load_to_wait_alu_slots, -a.estimated_stall_cycles, -a.instructions)
+    b_key = (b.waves_per_simd, b.load_to_wait_alu_slots, -b.estimated_stall_cycles, -b.instructions)
+    return all(x >= y for x, y in zip(a_key, b_key)) and any(x > y for x, y in zip(a_key, b_key))
+
+
+def _pareto_front(candidates: list[TuneCandidate]) -> tuple[int, ...]:
+    ok_indices = [i for i, c in enumerate(candidates) if c.status == "ok"]
+    return tuple(
+        i for i in ok_indices if not any(_dominates(candidates[j], candidates[i]) for j in ok_indices if j != i)
+    )
+
+
+def autotune_kernel(
+    build_fn: Callable[[dict[str, Any], str], Any],
+    configs: list[dict[str, Any]],
+    *,
+    target: str = "gfx942",
+    optimize: bool = False,
+    validate_fn: Callable[[CompiledKernel, bytes, dict[str, Any]], bool] | None = None,
+    gpu: bool = False,
+    gpu_bench_fn: Callable[[CompiledKernel, bytes, dict[str, Any]], float] | None = None,
+) -> TuneReport:
+    """Evaluate kernel configurations across static occupancy, rewrite, CPU, and optional GPU timing."""
+    if gpu and gpu_bench_fn is None:
+        raise ValueError("gpu=True requires a gpu_bench_fn callback")
+    results: list[TuneCandidate] = []
+    for cfg in configs:
+        schedule = bool(cfg.get("schedule", False))
+        try:
+            kdef = build_fn(cfg, target)
+            compiled = compile(kdef, schedule=schedule)
+            image = compiled.emit_co()
+        except (CompileError, ValueError, TypeError) as exc:
+            results.append(TuneCandidate(config=dict(cfg), target=target, status="rejected", error=str(exc)))
+            continue
+
+        eq_ok: bool | None = None
+        did_opt = False
+        if optimize or cfg.get("optimize_binary", False):
+            try:
+                opt = optimize_binary(image)
+                eq = verify_equivalence(image, opt.rebuilt)
+                eq_ok = bool(eq["verified"])
+                if not eq_ok:
+                    results.append(
+                        TuneCandidate(
+                            config=dict(cfg),
+                            target=target,
+                            status="failed",
+                            error="binary equivalence verification failed",
+                            optimized=True,
+                            equivalence_verified=False,
+                        )
+                    )
+                    continue
+                image = opt.rebuilt
+                did_opt = True
+            except (ValueError, RuntimeError) as exc:
+                results.append(
+                    TuneCandidate(
+                        config=dict(cfg),
+                        target=target,
+                        status="failed",
+                        error=f"optimize_binary: {exc}",
+                        optimized=True,
+                    )
+                )
+                continue
+
+        analysis = analyze_binary(image)
+        metrics = analysis["metrics"]
+        pressure = metrics["pressure"]
+        cpu_ok: bool | None = None
+        if validate_fn is not None:
+            try:
+                cpu_ok = bool(validate_fn(compiled, image, cfg))
+            except Exception as exc:
+                results.append(
+                    TuneCandidate(
+                        config=dict(cfg),
+                        target=target,
+                        status="failed",
+                        error=f"validate_fn: {exc}",
+                        optimized=did_opt,
+                        equivalence_verified=eq_ok,
+                        cpu_verified=False,
+                    )
+                )
+                continue
+            if not cpu_ok:
+                results.append(
+                    TuneCandidate(
+                        config=dict(cfg),
+                        target=target,
+                        status="failed",
+                        error="validation returned False",
+                        optimized=did_opt,
+                        equivalence_verified=eq_ok,
+                        cpu_verified=False,
+                    )
+                )
+                continue
+
+        gpu_ms: float | None = None
+        if gpu and gpu_bench_fn is not None:
+            gpu_ms = float(gpu_bench_fn(compiled, image, cfg))
+
+        results.append(
+            TuneCandidate(
+                config=dict(cfg),
+                target=target,
+                status="ok",
+                instructions=int(metrics["instructions"]),
+                vgprs=int(pressure["allocated_unified_vgprs"]),
+                agprs=int(pressure["agpr_count"]),
+                sgprs=int(pressure["allocated_sgprs"]),
+                lds_bytes=int(pressure["lds_bytes"]),
+                waves_per_simd=int(pressure["estimated_waves_per_simd"]),
+                occupancy_limiter=str(pressure["occupancy_limiter"]),
+                estimated_stall_cycles=int(metrics["estimated_stall_cycles"]),
+                load_to_wait_alu_slots=int(metrics["load_to_wait_alu_slots"]),
+                optimized=did_opt,
+                equivalence_verified=eq_ok,
+                cpu_verified=cpu_ok,
+                gpu_ms=gpu_ms,
+            )
+        )
+    return TuneReport(
+        target=target,
+        hardware="RAN" if gpu else "NOT_RUN",
+        candidates=tuple(results),
+        pareto_indices=_pareto_front(results),
+    )
+
+
+def gemm_config_space(target: str = "gfx942") -> list[dict[str, Any]]:
+    """Return a default configuration sweep across built-in BF16 GEMM kernels."""
+    del target
+    return [
+        {"kernel": "gemm_v2", "swizzle": False, "schedule": False, "optimize_binary": False},
+        {"kernel": "gemm_v2", "swizzle": False, "schedule": True, "optimize_binary": False},
+        {"kernel": "gemm_v3", "swizzle": False, "schedule": False, "optimize_binary": False},
+        {"kernel": "gemm_v3", "swizzle": True, "schedule": False, "optimize_binary": False},
+        {"kernel": "gemm_v3", "swizzle": True, "schedule": False, "optimize_binary": True},
+    ]
+
+
+def _build_builtin_gemm(cfg: dict[str, Any], target: str) -> Any:
+    from kernels.gemm_v2_lds_mfma import build_gemm_v2_lds_mfma
+    from kernels.gemm_v3_swizzle_db import build_gemm_v3_swizzle_db
+
+    if cfg["kernel"] == "gemm_v2":
+        return build_gemm_v2_lds_mfma(target=target)
+    if cfg["kernel"] == "gemm_v3":
+        return build_gemm_v3_swizzle_db(target=target, swizzle=bool(cfg.get("swizzle", True)))
+    raise ValueError(f"unknown kernel {cfg['kernel']!r}")
+
+
+def _validate_builtin_gemm(compiled: CompiledKernel, image: bytes, cfg: dict[str, Any]) -> bool:
+    import numpy as np
+    from kernels.gemm_v2_lds_mfma import gemm_v2_grid
+    from kernels.gemm_v3_swizzle_db import gemm_v3_grid
+    from mica.emu import bf16_bits, emulate_co
+
+    m, n, k = 128, 128, 128
+    rng = np.random.default_rng(7)
+    a, b = [rng.integers(-4, 5, (rows, k)).astype(np.float32) / 4 for rows in (m, n)]
+    out = np.zeros((m, n), dtype=np.float32)
+    grid = gemm_v2_grid(m, n, k) if cfg["kernel"] == "gemm_v2" else gemm_v3_grid(m, n, k)
+    step = 32 if cfg["kernel"] == "gemm_v2" else 128
+    emulate_co(
+        image,
+        symbol=compiled.name,
+        grid=grid,
+        args=(bf16_bits(a), bf16_bits(b), out, m, n, k // step, 2 * k),
+        check_async=True,
+    )
+    return bool(np.array_equal(out, a @ b.T))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", choices=("gfx942", "gfx950"), default="gfx942")
+    parser.add_argument("--optimize-binary", action="store_true")
+    parser.add_argument("--validate", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    report = autotune_kernel(
+        _build_builtin_gemm,
+        gemm_config_space(args.target),
+        target=args.target,
+        optimize=args.optimize_binary,
+        validate_fn=_validate_builtin_gemm if args.validate else None,
+    )
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        print(f"target={report.target} hardware={report.hardware} pareto={list(report.pareto_indices)}")
+        for idx, c in enumerate(report.candidates):
+            star = "*" if idx in report.pareto_indices else " "
+            print(
+                f"{star} [{idx}] {c.status:8s} {c.config} instrs={c.instructions} "
+                f"occ={c.waves_per_simd}w ({c.occupancy_limiter}) stall={c.estimated_stall_cycles} "
+                f"alu_slots={c.load_to_wait_alu_slots} eq={c.equivalence_verified} cpu={c.cpu_verified}"
+            )
+    return 0 if any(c.status == "ok" for c in report.candidates) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+__all__ = ["TuneCandidate", "TuneReport", "autotune_kernel", "gemm_config_space"]

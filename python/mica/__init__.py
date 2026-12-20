@@ -6,10 +6,13 @@ from __future__ import annotations
 
 from typing import Any
 
+from mica.autotune import TuneCandidate, TuneReport, autotune_kernel, gemm_config_space
 from mica.binary import benchmark_binary, verify_equivalence
 from mica.compiler import CompileError, CompiledKernel, compile
-from mica.dsl import Args, Builder, KernelDef, LdsRegion, Val, cdiv
+from mica.dsl import Args, Builder, KernelDef, LaneCond, LdsRegion, ScalarCond, Val, cdiv
 from mica.layout import BankConflictReport, Layout, Swizzle, SwizzledLayout, analyze_lds_banks
+from mica.ops import O, OpCall
+from mica.primitives import DoubleBufferPipeline, xcd_swizzle_2d, xcd_swizzle_coords
 from mica.roundtrip import (
     BinaryOptResult,
     RoundtripResult,
@@ -52,12 +55,23 @@ __all__ = [
     "Builder",
     "CompileError",
     "CompiledKernel",
+    "DoubleBufferPipeline",
     "KernelDef",
+    "LaneCond",
     "Layout",
     "LdsRegion",
+    "O",
+    "OpCall",
     "RooflinePoint",
     "RoundtripResult",
+    "ScalarCond",
+    "TuneCandidate",
+    "TuneReport",
     "WaitOptResult",
+    "autotune_kernel",
+    "gemm_config_space",
+    "xcd_swizzle_2d",
+    "xcd_swizzle_coords",
     "instruction_coverage",
     "compact_waits",
     "BinaryOptResult",

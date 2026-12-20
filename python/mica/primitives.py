@@ -1,0 +1,182 @@
+"""Composable kernel primitives: XCD-aware 2D tile swizzling and double-buffered LDS pipelines."""
+
+from __future__ import annotations
+
+from typing import Callable
+
+from mica.dsl import Builder, LdsRegion, Val
+
+
+def _s_const(b: Builder, value: int) -> Val | int:
+    """Keep small inline constants direct; materialize larger values via `s_mov_b32`."""
+    if 0 <= value <= 64:
+        return value
+    return b.S.u32(value)
+
+
+def _s_min_const(b: Builder, x: Val, c: int) -> Val:
+    c_op = _s_const(b, c)
+    out = b.S.u32()
+    b.emit("s_cmp_lt_u32", srcs=[x, c_op])
+    b.emit("s_cselect_b32", dsts=[out], srcs=[x, c_op])
+    return out
+
+
+def _s_divmod_const(b: Builder, x: Val, d: int) -> tuple[Val, Val]:
+    """Exact unsigned 32-bit `(x // d, x % d)` without hardware division."""
+    if d <= 0:
+        raise ValueError(f"divisor must be positive, got {d}")
+    if d == 1:
+        return x, b.S.u32(0)
+    if d & (d - 1) == 0:
+        shift = d.bit_length() - 1
+        q = x >> shift
+        r = x & _s_const(b, d - 1)
+        return q, r
+    shift = (d - 1).bit_length()
+    m = ((1 << (32 + shift)) + d - 1) // d
+    m_reg = b.S.u32(m & 0xFFFF_FFFF)
+    t = b.S.u32()
+    b.emit("s_mul_hi_u32", dsts=[t], srcs=[x, m_reg])
+    if m < (1 << 32):
+        q = (t >> shift) if shift > 0 else t
+    else:
+        diff = x - t
+        half = diff >> 1
+        sumv = half + t
+        q = (sumv >> (shift - 1)) if shift > 1 else sumv
+    r = x - (q * _s_const(b, d))
+    return q, r
+
+
+def xcd_swizzle_coords(
+    wx: int,
+    wy: int,
+    gx: int,
+    gy: int,
+    *,
+    xcds: int = 8,
+    group_m: int = 8,
+) -> tuple[int, int]:
+    """Bijective 2D workgroup remapping combining XCD round-robin and group-M tiling."""
+    if min(gx, gy, xcds, group_m) < 1:
+        raise ValueError(f"grid/xcds/group_m must be >= 1, got {(gx, gy, xcds, group_m)}")
+    if not (0 <= wx < gx and 0 <= wy < gy):
+        raise ValueError(f"workgroup {(wx, wy)} out of bounds for grid {(gx, gy)}")
+    total = gx * gy
+    pid = wy * gx + wx
+    if xcds > 1 and total >= xcds:
+        xcd = pid % xcds
+        local = pid // xcds
+        base = total // xcds
+        extra = total % xcds
+        p = xcd * base + min(xcd, extra) + local
+    else:
+        p = pid
+    eff_gm = min(group_m, gy)
+    panel = eff_gm * gx
+    gid = p // panel
+    rem = p % panel
+    first_m = gid * eff_gm
+    gm = min(eff_gm, gy - first_m)
+    sw_y = first_m + (rem % gm)
+    sw_x = rem // gm
+    return sw_x, sw_y
+
+
+def xcd_swizzle_2d(
+    b: Builder,
+    wgid_x: Val,
+    wgid_y: Val,
+    *,
+    gx: int,
+    gy: int,
+    xcds: int = 8,
+    group_m: int = 8,
+) -> tuple[Val, Val]:
+    """Emit scalar CDNA instructions computing the exact [`xcd_swizzle_coords`] bijection."""
+    if min(gx, gy, xcds, group_m) < 1:
+        raise ValueError(f"grid/xcds/group_m must be >= 1, got {(gx, gy, xcds, group_m)}")
+    total = gx * gy
+    if total >= (1 << 32):
+        raise ValueError(f"grid size {total} exceeds 32-bit unsigned range")
+
+    pid = (wgid_y * _s_const(b, gx)) + wgid_x
+    if xcds > 1 and total >= xcds:
+        local, xcd = _s_divmod_const(b, pid, xcds)
+        base = total // xcds
+        extra = total % xcds
+        p = (xcd * _s_const(b, base)) + local
+        if extra:
+            p = p + _s_min_const(b, xcd, extra)
+    else:
+        p = pid
+
+    eff_gm = min(group_m, gy)
+    panel = eff_gm * gx
+    gid, rem = _s_divmod_const(b, p, panel)
+    first_m = gid * _s_const(b, eff_gm)
+    tail_gm = gy % eff_gm
+    if tail_gm == 0:
+        sw_x, dy = _s_divmod_const(b, rem, eff_gm)
+        return sw_x, first_m + dy
+
+    # Compute full-panel mapping first, then overwrite in a scalar branch for the tail panel.
+    last_first_m = (gy // eff_gm) * eff_gm
+    sw_x, dy = _s_divmod_const(b, rem, eff_gm)
+    with b.if_scc(first_m.eq(_s_const(b, last_first_m))):
+        tx, tdy = _s_divmod_const(b, rem, tail_gm)
+        b.emit("s_mov_b32", dsts=[sw_x], srcs=[tx])
+        b.emit("s_mov_b32", dsts=[dy], srcs=[tdy])
+    return sw_x, first_m + dy
+
+
+class DoubleBufferPipeline:
+    """Explicit multi-stage LDS buffer allocator and unrolled ping-pong scheduler.
+
+    Callers remain responsible for emitting `b.wait_lds(...)` and `b.barrier()` inside
+    `prefetch` and `compute` so synchronization stays visible in kernel source.
+    """
+
+    def __init__(
+        self,
+        b: Builder,
+        name: str,
+        stage_bytes: int,
+        *,
+        align: int = 16,
+        count: int = 2,
+    ) -> None:
+        if count < 2:
+            raise ValueError(f"DoubleBufferPipeline requires count >= 2, got {count}")
+        if stage_bytes <= 0:
+            raise ValueError(f"stage_bytes must be positive, got {stage_bytes}")
+        self._regions = tuple(
+            b.alloc_lds(f"{name}_s{i}", stage_bytes, align=align) for i in range(count)
+        )
+
+    @property
+    def regions(self) -> tuple[LdsRegion, ...]:
+        return self._regions
+
+    def stage(self, index: int) -> LdsRegion:
+        return self._regions[index % len(self._regions)]
+
+    def unrolled(
+        self,
+        stages: int,
+        *,
+        prefetch: Callable[[int, LdsRegion], None],
+        compute: Callable[[int, LdsRegion], None],
+    ) -> None:
+        """Emit prologue prefetch, overlapped steady-state stages, and final compute."""
+        if stages <= 0:
+            raise ValueError(f"stages must be positive, got {stages}")
+        prefetch(0, self.stage(0))
+        for step in range(stages - 1):
+            prefetch(step + 1, self.stage(step + 1))
+            compute(step, self.stage(step))
+        compute(stages - 1, self.stage(stages - 1))
+
+
+__all__ = ["DoubleBufferPipeline", "xcd_swizzle_2d", "xcd_swizzle_coords"]

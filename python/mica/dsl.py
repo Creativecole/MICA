@@ -11,8 +11,9 @@ Authoring model:
 from __future__ import annotations
 
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 
 def cdiv(n: int, d: int) -> int:
@@ -73,6 +74,138 @@ class Args:
         return ((end + 7) // 8) * 8
 
 
+def _is_scalar_like(x: Any) -> bool:
+    if isinstance(x, (int, float)):
+        return True
+    if isinstance(x, Val):
+        return x.file == "S"
+    if isinstance(x, ValSlice):
+        return x.base.file == "S"
+    return False
+
+
+def _is_float_like(x: Any) -> bool:
+    if isinstance(x, float):
+        return True
+    if isinstance(x, Val):
+        return x.dtype == "f32"
+    if isinstance(x, ValSlice):
+        return x.base.dtype == "f32"
+    return False
+
+
+def _is_signed_like(x: Any) -> bool:
+    if isinstance(x, Val):
+        return x.dtype == "i32"
+    if isinstance(x, ValSlice):
+        return x.base.dtype == "i32"
+    return False
+
+
+def _infer_cmp_dtype(lhs: Any, rhs: Any) -> str:
+    if _is_float_like(lhs) or _is_float_like(rhs):
+        return "f32"
+    if _is_signed_like(lhs) or _is_signed_like(rhs):
+        return "i32"
+    return "u32"
+
+
+@dataclass(frozen=True)
+class LaneCond:
+    """Per-lane comparison compiled to `v_cmp_<op>_<dtype>_e64`."""
+
+    op: str
+    dtype: str
+    lhs: Any
+    rhs: Any
+
+
+@dataclass(frozen=True)
+class ScalarCond:
+    """Uniform wave comparison compiled to `s_cmp_<op>_<dtype>`."""
+
+    op: str
+    dtype: str
+    lhs: Any
+    rhs: Any
+
+
+def _make_cond(op: str, lhs: Any, rhs: Any) -> LaneCond | ScalarCond:
+    dtype = _infer_cmp_dtype(lhs, rhs)
+    if _is_scalar_like(lhs) and _is_scalar_like(rhs):
+        return ScalarCond(op=op, dtype=dtype, lhs=lhs, rhs=rhs)
+    return LaneCond(op=op, dtype=dtype, lhs=lhs, rhs=rhs)
+
+
+def _vop2_order(lhs: Any, rhs: Any, *, sub: bool = False) -> tuple[bool, Any, Any]:
+    """Return `(swapped, src0, src1)` so `src1` is always a VGPR for VOP2."""
+    lhs_v = isinstance(lhs, Val) and lhs.file == "V" or isinstance(lhs, ValSlice) and lhs.base.file == "V"
+    rhs_v = isinstance(rhs, Val) and rhs.file == "V" or isinstance(rhs, ValSlice) and rhs.base.file == "V"
+    if not rhs_v and lhs_v:
+        return (sub, rhs, lhs)
+    return (False, lhs, rhs)
+
+
+def _emit_binop(
+    b: Builder,
+    op: str,
+    lhs: Any,
+    rhs: Any,
+    *,
+    dst: Val | None = None,
+) -> Val:
+    scalar = _is_scalar_like(lhs) and _is_scalar_like(rhs)
+    is_fp = _is_float_like(lhs) or _is_float_like(rhs)
+    is_signed = _is_signed_like(lhs) or _is_signed_like(rhs)
+    dtype = "f32" if is_fp else ("i32" if is_signed else "u32")
+    if dst is None:
+        if scalar:
+            if is_fp:
+                raise TypeError("scalar FP32 arithmetic is not supported; use a vector register")
+            dst = b._tmp("S", dtype=dtype)
+        else:
+            dst = b._tmp("V", dtype=dtype)
+    if scalar:
+        if is_fp:
+            raise TypeError("scalar FP32 arithmetic is not supported; use a vector register")
+        sop = {
+            "+": "s_add_u32",
+            "-": "s_sub_u32",
+            "*": "s_mul_i32",
+            "&": "s_and_b32",
+            "|": "s_or_b32",
+            "^": "s_xor_b32",
+            "<<": "s_lshl_b32",
+            ">>": "s_ashr_i32" if is_signed else "s_lshr_b32",
+        }[op]
+        b.emit(sop, dsts=[dst], srcs=[lhs, rhs])
+        return dst
+    if op in {"<<", ">>"}:
+        vop = "v_lshlrev_b32" if op == "<<" else ("v_ashrrev_i32" if is_signed else "v_lshrrev_b32")
+        b.emit(vop, dsts=[dst], srcs=[rhs, lhs])
+        return dst
+    if op == "*":
+        if is_fp:
+            _, s0, s1 = _vop2_order(lhs, rhs)
+            b.emit("v_mul_f32", dsts=[dst], srcs=[s0, s1])
+        else:
+            _, s0, s1 = _vop2_order(lhs, rhs)
+            b.emit("v_mul_lo_u32", dsts=[dst], srcs=[s0, s1])
+        return dst
+    swapped, s0, s1 = _vop2_order(lhs, rhs, sub=(op == "-"))
+    if op == "+":
+        mnem = "v_add_f32" if is_fp else "v_add_u32"
+    elif op == "-":
+        if is_fp:
+            mnem = "v_subrev_f32" if swapped else "v_sub_f32"
+        else:
+            mnem = "v_subrev_u32" if swapped else "v_sub_u32"
+    else:
+        mnem = {"&": "v_and_b32", "|": "v_or_b32", "^": "v_xor_b32"}[op]
+    b.emit(mnem, dsts=[dst], srcs=[s0, s1])
+    return dst
+
+
 @dataclass(frozen=True)
 class Val:
     """Virtual register handle allocated in a [`Builder`]."""
@@ -82,6 +215,13 @@ class Val:
     file: str  # "V", "S", or "A"
     dwords: int
     align: int
+    dtype: str = "u32"
+    _builder: Builder | None = field(default=None, repr=False, compare=False, hash=False)
+
+    def _require_builder(self) -> Builder:
+        if self._builder is None:
+            raise ValueError(f"register '{self.name}' is not attached to a Builder")
+        return self._builder
 
     def slice(self, offset: int, dwords: int = 1) -> ValSlice:
         """Selects a sub-range `[offset : offset + dwords]` of this virtual register tuple."""
@@ -93,6 +233,90 @@ class Val:
 
     def to_operand(self) -> dict[str, Any]:
         return {"Virt": self.id}
+
+    def eq(self, other: Any) -> LaneCond | ScalarCond:
+        return _make_cond("eq", self, other)
+
+    def ne(self, other: Any) -> LaneCond | ScalarCond:
+        return _make_cond("ne", self, other)
+
+    def __lt__(self, other: Any) -> LaneCond | ScalarCond:
+        return _make_cond("lt", self, other)
+
+    def __le__(self, other: Any) -> LaneCond | ScalarCond:
+        return _make_cond("le", self, other)
+
+    def __gt__(self, other: Any) -> LaneCond | ScalarCond:
+        return _make_cond("gt", self, other)
+
+    def __ge__(self, other: Any) -> LaneCond | ScalarCond:
+        return _make_cond("ge", self, other)
+
+    def __add__(self, other: Any) -> Val:
+        return _emit_binop(self._require_builder(), "+", self, other)
+
+    def __radd__(self, other: Any) -> Val:
+        return _emit_binop(self._require_builder(), "+", other, self)
+
+    def __sub__(self, other: Any) -> Val:
+        return _emit_binop(self._require_builder(), "-", self, other)
+
+    def __rsub__(self, other: Any) -> Val:
+        return _emit_binop(self._require_builder(), "-", other, self)
+
+    def __mul__(self, other: Any) -> Val:
+        return _emit_binop(self._require_builder(), "*", self, other)
+
+    def __rmul__(self, other: Any) -> Val:
+        return _emit_binop(self._require_builder(), "*", other, self)
+
+    def __and__(self, other: Any) -> Val:
+        return _emit_binop(self._require_builder(), "&", self, other)
+
+    def __rand__(self, other: Any) -> Val:
+        return _emit_binop(self._require_builder(), "&", other, self)
+
+    def __or__(self, other: Any) -> Val:
+        return _emit_binop(self._require_builder(), "|", self, other)
+
+    def __ror__(self, other: Any) -> Val:
+        return _emit_binop(self._require_builder(), "|", other, self)
+
+    def __xor__(self, other: Any) -> Val:
+        return _emit_binop(self._require_builder(), "^", self, other)
+
+    def __rxor__(self, other: Any) -> Val:
+        return _emit_binop(self._require_builder(), "^", other, self)
+
+    def __lshift__(self, other: Any) -> Val:
+        return _emit_binop(self._require_builder(), "<<", self, other)
+
+    def __rshift__(self, other: Any) -> Val:
+        return _emit_binop(self._require_builder(), ">>", self, other)
+
+    def __iadd__(self, other: Any) -> Val:
+        return _emit_binop(self._require_builder(), "+", self, other, dst=self)
+
+    def __isub__(self, other: Any) -> Val:
+        return _emit_binop(self._require_builder(), "-", self, other, dst=self)
+
+    def __imul__(self, other: Any) -> Val:
+        return _emit_binop(self._require_builder(), "*", self, other, dst=self)
+
+    def __iand__(self, other: Any) -> Val:
+        return _emit_binop(self._require_builder(), "&", self, other, dst=self)
+
+    def __ior__(self, other: Any) -> Val:
+        return _emit_binop(self._require_builder(), "|", self, other, dst=self)
+
+    def __ixor__(self, other: Any) -> Val:
+        return _emit_binop(self._require_builder(), "^", self, other, dst=self)
+
+    def __ilshift__(self, other: Any) -> Val:
+        return _emit_binop(self._require_builder(), "<<", self, other, dst=self)
+
+    def __irshift__(self, other: Any) -> Val:
+        return _emit_binop(self._require_builder(), ">>", self, other, dst=self)
 
 
 @dataclass(frozen=True)
@@ -130,7 +354,12 @@ def _to_operand(x: Any) -> dict[str, Any]:
     if isinstance(x, int):
         return {"Int": x}
     if isinstance(x, float):
-        return {"Float": repr(x)}
+        import struct
+
+        # Native encoder handles inline float literals {0.5..4.0}; encode 0.0 and others as u32 bits.
+        if x in {0.5, -0.5, 1.0, -1.0, 2.0, -2.0, 4.0, -4.0}:
+            return {"Float": repr(x)}
+        return {"Int": struct.unpack("<I", struct.pack("<f", x))[0]}
     if isinstance(x, str):
         low = x.lower()
         if low in {
@@ -160,6 +389,54 @@ def _caller_line() -> int | None:
         return None
 
 
+class _RegFactory:
+    """Typed register allocator namespace (`b.V` and `b.S`)."""
+
+    def __init__(self, builder: Builder, file: str) -> None:
+        self._b = builder
+        self._file = file
+
+    def _make(self, init: Any, dtype: str, dwords: int = 1, name: str | None = None) -> Val:
+        if isinstance(init, Val) and init.file == self._file and init.dwords == dwords and name is None:
+            if init.dtype == dtype:
+                return init
+            return Val(
+                id=init.id,
+                name=init.name,
+                file=init.file,
+                dwords=init.dwords,
+                align=init.align,
+                dtype=dtype,
+                _builder=self._b,
+            )
+        reg = (
+            self._b._tmp(self._file, dtype=dtype, dwords=dwords)
+            if name is None
+            else self._b._alloc(name, self._file, dwords=dwords, dtype=dtype)
+        )
+        if init is not None:
+            mov = "v_mov_b32" if self._file == "V" else ("s_mov_b64" if dwords == 2 else "s_mov_b32")
+            self._b.emit(mov, dsts=[reg], srcs=[init])
+        return reg
+
+    def u32(self, init: Any = None, *, name: str | None = None) -> Val:
+        return self._make(init, "u32", dwords=1, name=name)
+
+    def i32(self, init: Any = None, *, name: str | None = None) -> Val:
+        return self._make(init, "i32", dwords=1, name=name)
+
+    def b32(self, init: Any = None, *, name: str | None = None) -> Val:
+        return self._make(init, "b32", dwords=1, name=name)
+
+    def b64(self, init: Any = None, *, name: str | None = None) -> Val:
+        return self._make(init, "b64", dwords=2, name=name)
+
+    def f32(self, init: Any = None, *, name: str | None = None) -> Val:
+        if self._file != "V":
+            raise TypeError("scalar FP32 registers are not supported; use b.V.f32()")
+        return self._make(init, "f32", dwords=1, name=name)
+
+
 class Builder:
     """Deterministic instruction builder emitting immutable IR rows for the Rust compiler."""
 
@@ -185,6 +462,9 @@ class Builder:
         self._lds_cursor = 0
         self._lds_regions: dict[str, LdsRegion] = {}
         self._label_seq = 0
+        self._tmp_seq = 0
+        self.V = _RegFactory(self, "V")
+        self.S = _RegFactory(self, "S")
 
         # Pre-allocate hardware ABI entry values (pinned physical registers).
         self.kernarg = self._alloc("kernarg_ptr", "S", dwords=2, align=2, pinned=0, entry_live=True)
@@ -210,6 +490,11 @@ class Builder:
         )
         self.tid_x = self._alloc("tid_x", "V", dwords=1, align=1, pinned=0, entry_live=True)
 
+    def _tmp(self, file: str, *, dtype: str = "u32", dwords: int = 1) -> Val:
+        name = f"_{file.lower()}t{self._tmp_seq}"
+        self._tmp_seq += 1
+        return self._alloc(name, file, dwords=dwords, dtype=dtype)
+
     def _alloc(
         self,
         name: str,
@@ -219,6 +504,7 @@ class Builder:
         align: int | None = None,
         pinned: int | None = None,
         entry_live: bool = False,
+        dtype: str = "u32",
     ) -> Val:
         vid = len(self._values)
         al = align if align is not None else (4 if dwords >= 4 else (2 if dwords == 2 else 1))
@@ -233,15 +519,15 @@ class Builder:
                 "entry_live": entry_live,
             }
         )
-        return Val(id=vid, name=name, file=file, dwords=dwords, align=al)
+        return Val(id=vid, name=name, file=file, dwords=dwords, align=al, dtype=dtype, _builder=self)
 
-    def v(self, name: str, dwords: int = 1, *, align: int | None = None) -> Val:
+    def v(self, name: str, dwords: int = 1, *, align: int | None = None, dtype: str = "u32") -> Val:
         """Allocates a virtual VGPR (or aligned VGPR tuple)."""
-        return self._alloc(name, "V", dwords=dwords, align=align)
+        return self._alloc(name, "V", dwords=dwords, align=align, dtype=dtype)
 
-    def s(self, name: str, dwords: int = 1, *, align: int | None = None) -> Val:
+    def s(self, name: str, dwords: int = 1, *, align: int | None = None, dtype: str = "u32") -> Val:
         """Allocates a virtual SGPR (or aligned SGPR tuple)."""
-        return self._alloc(name, "S", dwords=dwords, align=align)
+        return self._alloc(name, "S", dwords=dwords, align=align, dtype=dtype)
 
     def a(self, name: str, dwords: int = 4, *, align: int = 4) -> Val:
         """Allocates a virtual AGPR matrix accumulator tuple."""
@@ -275,6 +561,14 @@ class Builder:
         )
         return out
 
+    def load_args(self, *names: str, wait: bool = True) -> tuple[Val, ...]:
+        """Loads all declared kernel arguments (or `names`) and optionally waits for them."""
+        selected = names if names else tuple(spec.name for spec in self.args.specs)
+        vals = tuple(self.load_arg(name) for name in selected)
+        if wait and vals:
+            self.wait(*vals)
+        return vals
+
     def make_buffer_rsrc(
         self,
         name: str,
@@ -292,7 +586,7 @@ class Builder:
 
     def emit(
         self,
-        mnemonic: str,
+        mnemonic: Any,
         *,
         dsts: list[Any] | None = None,
         srcs: list[Any] | None = None,
@@ -301,7 +595,16 @@ class Builder:
         comment: str | None = None,
         store_order: bool = False,
     ) -> None:
-        """Appends one explicit instruction to the kernel stream."""
+        """Appends one explicit instruction (or typed `OpCall`) to the kernel stream."""
+        if not isinstance(mnemonic, str):
+            op = mnemonic
+            mnemonic = op.mnemonic
+            dsts = list(op.dsts)
+            srcs = list(op.srcs)
+            mods = list(op.mods)
+            lds_access = op.lds_access
+            comment = op.comment if comment is None else comment
+            store_order = op.store_order
         self._instrs.append(
             {
                 "mnemonic": mnemonic,
@@ -511,6 +814,140 @@ class Builder:
         self.emit(
             op,
             srcs=[vaddr, data],
+            mods=mods,
+            lds_access=region.write(byte_range),
+            comment=comment,
+            store_order=True,
+        )
+
+    def _emit_vcmp(self, cond: LaneCond) -> None:
+        mnem = f"v_cmp_{'neq' if (cond.op == 'ne' and cond.dtype == 'f32') else cond.op}_{cond.dtype}_e64"
+        self.emit(mnem, dsts=["vcc"], srcs=[cond.lhs, cond.rhs])
+
+    def _emit_scmp(self, cond: ScalarCond) -> None:
+        sop_map = {"eq": "eq", "ne": "lg", "lt": "lt", "le": "le", "gt": "gt", "ge": "ge"}
+        if cond.dtype == "f32":
+            raise TypeError("scalar FP32 comparison is not supported")
+        mnem = f"s_cmp_{sop_map[cond.op]}_{cond.dtype}"
+        self.emit(mnem, srcs=[cond.lhs, cond.rhs])
+
+    @contextmanager
+    def lanes(self, cond: LaneCond, *, skip_if_empty: bool = False) -> Iterator[Val]:
+        """Masks EXEC to lanes satisfying `cond` and restores EXEC on exit."""
+        if not isinstance(cond, LaneCond):
+            raise TypeError(f"b.lanes() requires a LaneCond, got {type(cond).__name__}")
+        saved = self._tmp("S", dtype="b64", dwords=2)
+        self._emit_vcmp(cond)
+        self.emit("s_and_saveexec_b64", dsts=[saved], srcs=["vcc"])
+        end_lbl = None
+        if skip_if_empty:
+            end_lbl = f".Llanes_end_{self._label_seq}"
+            self._label_seq += 1
+            self.emit("s_cbranch_execz", srcs=[end_lbl])
+        yield saved
+        if end_lbl is not None:
+            self.label(end_lbl)
+        self.emit("s_mov_b64", dsts=["exec"], srcs=[saved])
+
+    @contextmanager
+    def if_scc(self, cond: ScalarCond) -> Iterator[None]:
+        """Runs the body only when uniform `ScalarCond` evaluates true."""
+        if not isinstance(cond, ScalarCond):
+            raise TypeError(f"b.if_scc() requires a ScalarCond, got {type(cond).__name__}")
+        end_lbl = f".Lif_end_{self._label_seq}"
+        self._label_seq += 1
+        self._emit_scmp(cond)
+        self.emit("s_cbranch_scc0", srcs=[end_lbl])
+        yield
+        self.label(end_lbl)
+
+    @contextmanager
+    def loop(self, count: Val | int, *, skip_zero: bool = True) -> Iterator[Val]:
+        """Counted scalar loop decrementing `ctr` down to zero."""
+        ctr = self._tmp("S", dtype="u32")
+        self.emit("s_mov_b32", dsts=[ctr], srcs=[count])
+        head_lbl = f".Lloop_{self._label_seq}"
+        self._label_seq += 1
+        end_lbl = f".Lloop_end_{self._label_seq}"
+        self._label_seq += 1
+        if skip_zero:
+            self.emit("s_cmp_eq_u32", srcs=[ctr, 0])
+            self.emit("s_cbranch_scc1", srcs=[end_lbl])
+        self.label(head_lbl)
+        yield ctr
+        self.emit("s_sub_u32", dsts=[ctr], srcs=[ctr, 1])
+        self.emit("s_cmp_lg_u32", srcs=[ctr, 0])
+        self.emit("s_cbranch_scc1", srcs=[head_lbl])
+        self.label(end_lbl)
+
+    def select(self, cond: LaneCond, true_val: Any, false_val: Any, *, dst: Val | None = None) -> Val:
+        """Per-lane ternary select using `v_cmp_*_e64` and `v_cndmask_b32_e64`."""
+        if not isinstance(cond, LaneCond):
+            raise TypeError(f"b.select() requires a LaneCond, got {type(cond).__name__}")
+        if dst is None:
+            dtype = "f32" if (_is_float_like(true_val) or _is_float_like(false_val)) else "u32"
+            dst = self._tmp("V", dtype=dtype)
+        self._emit_vcmp(cond)
+        self.emit("v_cndmask_b32_e64", dsts=[dst], srcs=[false_val, true_val, "vcc"])
+        return dst
+
+    def setprio(self, level: int) -> None:
+        """Emits `s_setprio` hint (`0..=3`)."""
+        if not 0 <= level <= 3:
+            raise ValueError(f"s_setprio level must be in 0..=3, got {level}")
+        self.emit("s_setprio", srcs=[level])
+
+    @contextmanager
+    def priority(self, level: int, *, restore: int = 0) -> Iterator[None]:
+        """Raises wave scheduling priority for the block and restores it on exit."""
+        self.setprio(level)
+        yield
+        self.setprio(restore)
+
+    def ds_read2(
+        self,
+        dst: Val,
+        vaddr: Val,
+        region: LdsRegion,
+        *,
+        width: int = 64,
+        offset0: int = 0,
+        offset1: int = 0,
+        byte_range: tuple[int, int] | None = None,
+        comment: str | None = None,
+    ) -> None:
+        """Emits `ds_read2_b32` or `ds_read2_b64` with LDS region tracking."""
+        op = {32: "ds_read2_b32", 64: "ds_read2_b64"}[width]
+        mods: list[dict[str, Any]] = []
+        if offset0:
+            mods.append({"KeyVal": {"key": "offset0", "value": str(offset0)}})
+        if offset1:
+            mods.append({"KeyVal": {"key": "offset1", "value": str(offset1)}})
+        self.emit(op, dsts=[dst], srcs=[vaddr], mods=mods, lds_access=region.read(byte_range), comment=comment)
+
+    def ds_write2(
+        self,
+        vaddr: Val,
+        data0: Val,
+        data1: Val,
+        region: LdsRegion,
+        *,
+        width: int = 64,
+        offset0: int = 0,
+        offset1: int = 0,
+        byte_range: tuple[int, int] | None = None,
+        comment: str | None = None,
+    ) -> None:
+        """Emits `ds_write2_b32` or `ds_write2_b64` with LDS region tracking."""
+        op = {32: "ds_write2_b32", 64: "ds_write2_b64"}[width]
+        mods: list[dict[str, Any]] = []
+        if offset0:
+            mods.append({"KeyVal": {"key": "offset0", "value": str(offset0)}})
+        if offset1:
+            mods.append({"KeyVal": {"key": "offset1", "value": str(offset1)}})
+        self.emit(
+            op,
+            srcs=[vaddr, data0, data1],
             mods=mods,
             lds_access=region.write(byte_range),
             comment=comment,

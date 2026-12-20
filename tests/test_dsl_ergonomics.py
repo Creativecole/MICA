@@ -1,0 +1,202 @@
+"""End-to-end tests for typed ops (`O.*`), `Val` operators, structured control flow, and new ISA ops."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+
+import numpy as np
+import pytest
+
+from mica import (
+    Args,
+    KernelDef,
+    O,
+    audit_code_object,
+    cdiv,
+    compile,
+    optimize_binary,
+    reencode_text,
+    roundtrip_co,
+    verify_equivalence,
+)
+
+
+def _check_all(kernel, *, grid, args, target):
+    image = kernel.emit_co()
+    assert roundtrip_co(image).rebuilt == image
+    errors = [
+        f
+        for r in audit_code_object(image, target_hint=target)
+        for f in r["findings"]
+        if f["severity"] == "Error"
+    ]
+    assert not errors, errors
+    kernel.emulate(grid=grid, args=args, check_async=True)
+    return image
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_ergonomic_vadd_roundtrip_emulate_and_optimize(target: str) -> None:
+    def body(b):
+        x, y, z, n = b.load_args()
+        n_bytes = n << 2
+        rx = b.make_buffer_rsrc("rx", x, n_bytes)
+        ry = b.make_buffer_rsrc("ry", y, n_bytes)
+        rz = b.make_buffer_rsrc("rz", z, n_bytes)
+        i = (b.wgid_x * 256) + b.tid_x
+        with b.lanes(i < n, skip_if_empty=True):
+            off = i << 2
+            a, c = b.V.f32(), b.V.f32()
+            b.emit(O.buffer_load(a, off, rx))
+            b.emit(O.buffer_load(c, off, ry))
+            b.wait(a, c)
+            a += c
+            b.emit(O.buffer_store(a, off, rz))
+            b.wait_queue("vmcnt", 0)
+        b.endpgm()
+
+    n = 300
+    rng = np.random.default_rng(11)
+    x, y = rng.integers(-8, 9, (2, n)).astype(np.float32) / 4
+    z = np.full(n, -9.0, dtype=np.float32)
+    z_opt = np.full(n, -9.0, dtype=np.float32)
+    kdef = KernelDef("vadd_ergo", Args(x="ptr", y="ptr", z="ptr", n="u32"), body, wgsize=256, target=target)
+    kernel = compile(kdef, verify_waits=True)
+    orig = _check_all(kernel, grid=(cdiv(n, 256), 1, 1), args=(x, y, z, n), target=target)
+    np.testing.assert_array_equal(z, x + y)
+
+    opt = optimize_binary(orig)
+    assert verify_equivalence(orig, opt.rebuilt)["verified"] is True
+    from mica.emu import emulate_co
+
+    emulate_co(opt.rebuilt, symbol="vadd_ergo", grid=(cdiv(n, 256), 1, 1), args=(x, y, z_opt, n), check_async=True)
+    np.testing.assert_array_equal(z_opt, x + y)
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+@pytest.mark.parametrize("iters", [0, 5])
+def test_loop_if_scc_select_priority_and_subrev_ashr(target: str, iters: int) -> None:
+    def body(b):
+        out, k, flag = b.load_args()
+        r_out = b.make_buffer_rsrc("r_out", out, 64 * 4)
+        off = b.tid_x << 2
+        acc = b.V.f32(1.0)
+        with b.priority(2):
+            with b.loop(k, skip_zero=True):
+                acc += 2.0
+        # Test v_subrev_f32 for both `v - imm` and `imm - v`.
+        base_20 = b.V.f32(20.0)
+        flipped = base_20 - acc
+        # Test `b.select` with `LaneCond`.
+        chosen = b.select(b.tid_x < 16, acc, flipped)
+        # Test `b.if_scc` with `ScalarCond`.
+        with b.if_scc(flag.eq(1)):
+            chosen += 4.0
+        b.emit(O.buffer_store(chosen, off, r_out))
+        b.wait_queue("vmcnt", 0)
+        b.endpgm()
+
+    for flag in (0, 1):
+        out = np.zeros(64, dtype=np.float32)
+        kdef = KernelDef(
+            "ctrl_ops",
+            Args(out="ptr", k="u32", flag="u32"),
+            body,
+            wgsize=64,
+            target=target,
+        )
+        kernel = compile(kdef)
+        _check_all(kernel, grid=(1, 1, 1), args=(out, iters, flag), target=target)
+        expected_acc = 1.0 + 2.0 * iters
+        expected_flip = 20.0 - expected_acc
+        bonus = 4.0 if flag == 1 else 0.0
+        expected = np.where(np.arange(64) < 16, expected_acc, expected_flip) + bonus
+        np.testing.assert_array_equal(out, expected)
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_signed_ashr_and_ds2_roundtrip_emulate(target: str) -> None:
+    def body(b):
+        lds = b.alloc_lds("buf", 64 * 8 * 2)
+        (out,) = b.load_args()
+        r_out = b.make_buffer_rsrc("r_out", out, 64 * 16)
+        sval = b.V.i32(-16)
+        shifted = sval >> 2  # v_ashrrev_i32 -> -4
+        d0 = b.v("d0", dwords=2)
+        d1 = b.v("d1", dwords=2)
+        b.emit(O.v_mov_b32(d0.slice(0, 1), shifted))
+        b.emit(O.v_mov_b32(d0.slice(1, 1), b.tid_x))
+        b.emit(O.v_mov_b32(d1.slice(0, 1), b.tid_x + 100))
+        b.emit(O.v_mov_b32(d1.slice(1, 1), b.tid_x + 200))
+        laddr = b.tid_x << 3
+        b.ds_write2(laddr, d0, d1, lds, width=64, offset0=0, offset1=64)
+        b.wait_lds(lds)
+        b.barrier()
+        got = b.v("got", dwords=4)
+        b.ds_read2(got, laddr, lds, width=64, offset0=0, offset1=64)
+        b.wait(got)
+        b.emit(O.buffer_store(got, b.tid_x << 4, r_out, dwords=4))
+        b.wait_queue("vmcnt", 0)
+        b.endpgm()
+
+    out = np.zeros((64, 4), dtype=np.uint32)
+    kernel = compile(KernelDef("ds2_smoke", Args(out="ptr"), body, wgsize=64, target=target))
+    _check_all(kernel, grid=(1, 1, 1), args=(out,), target=target)
+    tids = np.arange(64, dtype=np.uint32)
+    assert np.all(out[:, 0].view(np.int32) == -4)
+    assert np.array_equal(out[:, 1], tids)
+    assert np.array_equal(out[:, 2], tids + 100)
+    assert np.array_equal(out[:, 3], tids + 200)
+
+
+def test_val_hashable_and_typed_op_validation() -> None:
+    def body(b):
+        a = b.v("a")
+        c = b.v("c")
+        s = b.s("s")
+        assert len({a, c, a}) == 2
+        assert a.eq(c).op == "eq" and a.ne(c).op == "ne"
+        with pytest.raises(ValueError, match="register file"):
+            O.s_add_u32(a, s, 1)
+        with pytest.raises(ValueError, match="dword"):
+            O.buffer_load(b.v("wide", dwords=2), a, b.srsrc("r"), dwords=1)
+        with pytest.raises(ValueError, match="0..=3"):
+            O.s_setprio(4)
+        with pytest.raises(TypeError, match="LaneCond"):
+            with b.lanes(s < 4):  # type: ignore[arg-type]
+                pass
+        b.endpgm()
+
+    KernelDef("validate_only", Args(), body, wgsize=64).build_ir()
+
+
+def test_new_ops_match_llvm_mc_bytes() -> None:
+    llvm_mc = shutil.which("llvm-mc")
+    if llvm_mc is None:
+        if os.getenv("MICA_REQUIRE_LLVM") == "1":
+            pytest.fail("llvm-mc not found on PATH")
+        pytest.skip("llvm-mc not installed")
+    cases = [
+        ("gfx942", "s_setprio 0x1"),
+        ("gfx942", "s_sleep 0x1"),
+        ("gfx942", "v_cndmask_b32_e64 v2, v0, v1, vcc"),
+        ("gfx942", "ds_read2_b64 v[8:11], v0 offset0:1 offset1:3"),
+        ("gfx942", "ds_write2_b64 v0, v[4:5], v[6:7] offset0:1 offset1:3"),
+        ("gfx942", "v_subrev_f32 v2, v0, v1"),
+        ("gfx942", "v_ashrrev_i32 v2, 4, v1"),
+    ]
+    for target, text in cases:
+        ours = reencode_text(f"// {target}\n.text\n{text}\n")
+        res = subprocess.run(
+            [llvm_mc, "-triple=amdgcn-amd-amdhsa", f"-mcpu={target}", "-show-encoding"],
+            input=text + "\n",
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        enc_line = next(ln for ln in res.stdout.splitlines() if "encoding:" in ln)
+        hex_list = enc_line.split("encoding:")[1].strip().strip("[]").split(",")
+        theirs = bytes(int(tok.strip(), 16) for tok in hex_list)
+        assert ours == theirs, f"{target} {text}: ours={ours.hex()} llvm={theirs.hex()}"
