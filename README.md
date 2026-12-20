@@ -1,77 +1,92 @@
 # MICA
 
-AMDGPU compiler, static/formal verifier, Wave64 CPU emulator, and binary rewriter targeting CDNA 3 (`gfx942`) and CDNA 4 (`gfx950`). Compilation, formal verification, CPU emulation, and binary rewriting run without a GPU.
+**Write, verify, emulate, and rewrite CDNA kernels on the CPU.**
 
-MI300X preflight passes on CPU (`hardware=NOT_RUN`). Real GPU correctness, numerical accuracy on hardware, and timing/stall reductions remain unverified until MI300X measurement.
+MICA is an instruction-level Python DSL and Rust toolchain for AMD CDNA GPUs: deterministic compilation to ELF64, formal layout/address/regalloc verification, Wave64 CPU emulation, and equivalence-checked binary rewriting.
 
-## Requirements
+Targets: **gfx942** (CDNA 3 / MI300X) and **gfx950** (CDNA 4 / MI350X); both CPU-verified, awaiting hardware runs.
 
-- Rust 1.86+, Python 3.12+, and [uv](https://docs.astral.sh/uv/)
-- Optional: LLVM 22 (`llvm-mc`, `llvm-objdump`, `ld.lld`), Lean 4 + Z3 (`--extra verify`), PyTorch (`--with torch`), and ROCm MI300X (`rocprofv3`)
-
-## Quickstart
+## Install
 
 ```sh
 uv sync --locked --extra dev
 uv run maturin develop --release
-uv run python -c "from mica import compile; from kernels.vadd import build_vadd; compile(build_vadd()).save_co('vadd.co')"
-uv run mica vadd.co --strict
 ```
 
-The last line reports `vadd_f32` on `Gfx942` with status `PASS` under MICA's static rules. It does not execute on a GPU.
+Requires Rust 1.86+, Python 3.12+, and [uv](https://docs.astral.sh/uv/). Optional tools: LLVM 22 (`llvm-mc`, `llvm-objdump`, `ld.lld`), Lean 4 and Z3 (`--extra verify`), and PyTorch (`--with torch`).
 
-Run the emitted code object on the CPU Wave64 interpreter:
+## Example
 
 ```python
-from array import array
-from kernels.vadd import build_vadd, vadd_grid
-from mica import compile
+import numpy as np
+from mica import Args, cdiv, compile, KernelDef
+
+
+def body(b):
+    x, y, z, n = [b.load_arg(name) for name in ("x", "y", "z", "n")]
+    b.wait(x, y, z, n)
+    n_bytes = b.s("n_bytes")
+    b.emit("s_lshl_b32", dsts=[n_bytes], srcs=[n, 2])
+    rx, ry, rz = [b.make_buffer_rsrc(k, p, n_bytes) for k, p in (("rx", x), ("ry", y), ("rz", z))]
+
+    base, gid, off = b.s("base"), b.v("gid"), b.v("off")
+    b.emit("s_lshl_b32", dsts=[base], srcs=[b.wgid_x, 8])
+    b.emit("v_add_u32", dsts=[gid], srcs=[base, b.tid_x])
+    b.emit("v_lshlrev_b32", dsts=[off], srcs=[2, gid])
+
+    a, c, out = b.v("a"), b.v("c"), b.v("out")
+    b.buffer_load(a, off, rx)
+    b.buffer_load(c, off, ry)
+    b.wait(a, c)
+    b.emit("v_add_f32", dsts=[out], srcs=[a, c])
+    b.buffer_store(out, off, rz)
+    b.wait_queue("vmcnt", 0)
+    b.endpgm()
+
 
 n = 257
-x, y, z = array("f", range(n)), array("f", [2]) * n, array("f", [0]) * n
-report = compile(build_vadd(target="gfx942")).emulate(grid=vadd_grid(n), args=(x, y, z, n))
-assert z == array("f", range(2, n + 2)) and report["waves"] == 8
+x, y = np.random.default_rng(0).standard_normal((2, n)).astype(np.float32)
+z = np.zeros(n, np.float32)
+vadd = KernelDef("vadd_f32", Args(x="ptr", y="ptr", z="ptr", n="u32"), body, wgsize=256)
+kernel = compile(vadd)
+kernel.emulate(grid=(cdiv(n, 256), 1, 1), args=(x, y, z, n), check_async=True)
+assert np.array_equal(z, x + y)
 ```
 
-## CLI
+`compile` lowers waits, allocates registers, pads hazards, checks invariants, and emits a native `.co`. `emulate(..., check_async=True)` runs the emitted machine code on the CPU across two wave orders with deferred global stores.
+
+The same code objects work from the CLI:
 
 ```sh
-uv run mica path/to/kernel.co --strict
-uv run mica disasm vadd.co -o vadd.disasm.s
-uv run mica reencode vadd.disasm.s -o vadd.text.bin
-uv run mica roundtrip vadd.co --json -o vadd.rebuilt.co
+uv run mica vadd.co --strict
 uv run mica optimize original.co -o optimized.co
 uv run mica verify --equivalence original.co optimized.co --case vadd
-uv run mica benchmark original.co optimized.co --case gemm_v2 [--gpu]
-uv run mica verify --all --json -o formal/artifacts/full_report.json
 ```
 
-## Documentation
-
-| Doc | What |
-| --- | --- |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Core compiler invariants, compilation pipeline, and module boundaries. |
-| [`docs/KERNELS.md`](docs/KERNELS.md) | Five native kernels (`vadd`, `gemm_v1..v3`, `decode_gemv`), roundtrip/audit CLI, optional PyTorch op, and ROCm GPU tests. |
-| [`docs/EMULATION.md`](docs/EMULATION.md) | Wave64 CPU emulator, `check_async` replay, MFMA/MX models, tracing, 80/80 AITER `.text` round trip, and 27-binary regressions. |
-| [`docs/BINARY_REWRITE.md`](docs/BINARY_REWRITE.md) | Alias-aware DAG scheduler, wait/hazard-slot/NOP passes, equivalence verifier, 32-kernel fuzz suite, and 47/47 eval results. |
-| [`docs/FORMAL_VERIFICATION.md`](docs/FORMAL_VERIFICATION.md) | Lean 4 layout/swizzle proofs (48 kernel-audited theorems), Z3 BitVec address checks, and `mica-verify` regalloc validation. |
-| [`docs/VERIFICATION_THREAT_MODEL.md`](docs/VERIFICATION_THREAT_MODEL.md) | Threat model, trusted computing base, untrusted passes, and protected verification surface. |
-| [`docs/ROOFLINE_GUIDE.md`](docs/ROOFLINE_GUIDE.md) | MI300X preflight (`23 native, 14 AITER, hardware=NOT_RUN`), validation, timing protocol, and `rocprofv3` counters. |
+See [kernels][kernels], [emulation][emulation], [binary rewriting][rewrite], and [formal verification][formal].
 
 ## Development
 
-See [AGENTS.md](AGENTS.md).
+    cargo test --workspace --exclude mica-py
+    uv run python -m tools.check_binding
+    uv run pytest -ra
 
-```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --exclude mica-py --all-targets -- -D warnings
-cargo test --workspace --exclude mica-py
-uv run python -m tools.check_binding
-uv run pytest -ra
-```
+See [AGENTS.md][agents] for the repository map and invariants. Design notes live in [architecture][arch], [threat model][threat], [MI300X profiling][roofline], and [docs/][docs].
 
 ## License
 
-Apache-2.0 ([LICENSE](LICENSE)). Decoder tables are generated from AMD's MIT-licensed [GPU ISA specifications](https://gpuopen.com/machine-readable-isa/); see [NOTICE](NOTICE).
+Apache-2.0 ([LICENSE][license]). Decoder tables are generated from AMD's MIT-licensed [GPU ISA specifications](https://gpuopen.com/machine-readable-isa/); see [NOTICE][notice].
 
 Inspired by [rumisle/thin](https://github.com/rumisle/thin).
+
+[license]: LICENSE
+[notice]: NOTICE
+[agents]: AGENTS.md
+[docs]: docs
+[arch]: docs/ARCHITECTURE.md
+[kernels]: docs/KERNELS.md
+[emulation]: docs/EMULATION.md
+[rewrite]: docs/BINARY_REWRITE.md
+[formal]: docs/FORMAL_VERIFICATION.md
+[threat]: docs/VERIFICATION_THREAT_MODEL.md
+[roofline]: docs/ROOFLINE_GUIDE.md
