@@ -2,9 +2,9 @@
 
 **Machine Instruction Compiler & Analyzer for AMD CDNA GPUs**
 
-MICA compiles an instruction-level Python DSL to AMDGPU assembly and inspects compiled kernels for missing waits, instruction hazards, and selected address and resource issues. The Rust backend targets CDNA 3 (`gfx942`) and CDNA 4 (`gfx950`). Compilation and static analysis run on a CPU.
+MICA compiles an instruction-level Python DSL to AMDGPU assembly, verifies layout, address, and register-allocation properties, emulates Wave64 code objects on the CPU, and rewrites compiled `.co` binaries with static and equivalence checks. The Rust backend targets CDNA 3 (`gfx942`) and CDNA 4 (`gfx950`). Compilation, formal verification, CPU emulation, and binary rewriting run without a GPU.
 
-**Status** — Experimental. The test suite compares five examples on both architectures against LLVM. GPU execution and numerical accuracy require separate hardware tests. GEMM v1 is an FP32 baseline with CPU reference checks and an opt-in ROCm test. GEMM v2 and v3 have CPU coverage for full BF16 tiles. FP32 decode GEMV has CPU checks for batched output indexing, tail loads and wave reductions. GPU correctness and throughput remain unverified.
+**Status** — Experimental. On CPU, the test suite checks five native kernels on both architectures against LLVM 22, runs Lean 4 layout proofs (48 kernel-audited theorems), Z3 BitVec address proofs, and independent register-allocation validation, and exercises Wave64 dual-schedule (`check_async=True`) emulation and binary rewriting with equivalence verification across native kernels, 32 fuzz kernels, and 27 cached AITER `.co` binaries. MI300X preflight checks pass on CPU (`hardware=NOT_RUN`); GPU execution correctness, numerical accuracy on hardware, and real GPU timing/stall reductions remain unverified until MI300X measurement.
 
 ## Quickstart
 
