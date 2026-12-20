@@ -730,7 +730,7 @@ impl Wave {
             if let Some(base) = op.strip_suffix("_sdwa") {
                 return self.sdwa(base, i);
             }
-            if op.starts_with("v_mfma_scale_") && i.op_sext == 0 {
+            if op.starts_with("v_mfma_") && op.ends_with("_f8f6f4") && i.op_sext == 0 {
                 return self.scaled(i);
             }
         }
@@ -759,6 +759,7 @@ impl Wave {
                 | "v_cvt_scalef32_pk_bf16_fp8"
                 | "v_dot2_f32_bf16"
                 | "v_cvt_pk_bf16_f32"
+                | "v_cvt_pk_bf8_f32"
                 | "v_cvt_pk_fp8_f32"
                 | "v_cvt_pkrtz_f16_f32"
                 | "v_add3_u32"
@@ -1181,61 +1182,26 @@ impl Wave {
                     self.v[d][lane].write(Word::Ready(self.a[a][lane].read()?))?
                 }
             }
-            ("v_mfma_f32_16x16x32_bf16" | "v_mfma_f32_16x16x32_f16", [d, a, b, c])
-                if self.target == mica_isa::Target::Gfx950 =>
-            {
-                self.mfma::<16, 32, 4>(
-                    d,
-                    a,
-                    b,
-                    c,
-                    if op.ends_with("_bf16") {
-                        matrix::bf16
-                    } else {
-                        matrix::fp16
-                    },
-                )?
-            }
-            ("v_mfma_f32_32x32x16_bf16" | "v_mfma_f32_32x32x16_f16", [d, a, b, c])
-                if self.target == mica_isa::Target::Gfx950 =>
-            {
-                self.mfma::<32, 16, 4>(
-                    d,
-                    a,
-                    b,
-                    c,
-                    if op.ends_with("_bf16") {
-                        matrix::bf16
-                    } else {
-                        matrix::fp16
-                    },
-                )?
-            }
-            ("v_mfma_f32_32x32x8_bf16", [d, a, b, c]) => {
-                self.mfma::<32, 8, 2>(d, a, b, c, matrix::bf16)?
-            }
-            ("v_mfma_f32_32x32x8_f16", [d, a, b, c]) => {
-                self.mfma::<32, 8, 2>(d, a, b, c, matrix::fp16)?
-            }
-            ("v_mfma_f32_32x32x16_fp8_fp8", [d, a, b, c]) => {
-                let decode = match self.target {
-                    mica_isa::Target::Gfx942 => matrix::fnuz,
-                    mica_isa::Target::Gfx950 => matrix::ocp,
-                };
-                self.mfma::<32, 16, 2>(d, a, b, c, decode)?;
-            }
-            ("v_mfma_f32_16x16x16_bf16", [d, a, b, c]) => {
-                self.mfma::<16, 16, 2>(d, a, b, c, matrix::bf16)?
-            }
-            ("v_mfma_f32_16x16x16_f16", [d, a, b, c]) => {
-                self.mfma::<16, 16, 2>(d, a, b, c, matrix::fp16)?
-            }
-            ("v_mfma_f32_16x16x32_fp8_fp8", [d, a, b, c]) => {
-                let decode = match self.target {
-                    mica_isa::Target::Gfx942 => matrix::fnuz,
-                    mica_isa::Target::Gfx950 => matrix::ocp,
-                };
-                self.mfma::<16, 32, 2>(d, a, b, c, decode)?;
+            (name, [d, a, b, c]) if name.starts_with("v_mfma_f32_") => {
+                let (shape, kind) = name[11..].split_once('_').ok_or("missing MFMA format")?;
+                let wide = self.target == mica_isa::Target::Gfx950;
+                match (shape, kind) {
+                    ("16x16x16", "bf16" | "f16") => self.mfma::<16, 16, 2>(d, a, b, c, kind)?,
+                    ("32x32x8", "bf16" | "f16") => self.mfma::<32, 8, 2>(d, a, b, c, kind)?,
+                    ("16x16x32", "bf16" | "f16") if wide => {
+                        self.mfma::<16, 32, 4>(d, a, b, c, kind)?
+                    }
+                    ("32x32x16", "bf16" | "f16") if wide => {
+                        self.mfma::<32, 16, 4>(d, a, b, c, kind)?
+                    }
+                    ("16x16x32", "fp8_fp8" | "fp8_bf8" | "bf8_fp8" | "bf8_bf8") => {
+                        self.mfma::<16, 32, 2>(d, a, b, c, kind)?
+                    }
+                    ("32x32x16", "fp8_fp8" | "fp8_bf8" | "bf8_fp8" | "bf8_bf8") => {
+                        self.mfma::<32, 16, 2>(d, a, b, c, kind)?
+                    }
+                    _ => return Err(format!("unsupported MFMA {name}")),
+                }
             }
             ("v_mov_b32", [dst, a]) => {
                 let d = reg(dst, V, 1)?;

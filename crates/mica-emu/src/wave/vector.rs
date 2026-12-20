@@ -108,6 +108,30 @@ fn pack_fp8_ocp(x: f32) -> u8 {
     }
 }
 
+// E5M2 and E5M2FNUZ have different biases and exceptional codes.
+fn pack_bf8(x: f32, fnuz: bool) -> u8 {
+    let sign = ((x.to_bits() >> 24) & 128) as u8;
+    if x.is_nan() {
+        return if fnuz { 128 } else { 0xfe };
+    }
+    let v = x.abs();
+    let bias = if fnuz { 16 } else { 15 };
+    let e = ((v.to_bits() >> 23) as i32 - 127).max(1 - bias);
+    if e > 31 - bias {
+        return if fnuz { 128 } else { sign | 124 };
+    }
+    let step = f32::from_bits(((e + 127 - 2) as u32) << 23);
+    let code = ((e + bias - 1) * 4) as u8 + (v / step).round_ties_even() as u8;
+    if fnuz {
+        match code {
+            0 | 128 => code,
+            _ => sign | code,
+        }
+    } else {
+        sign | code.min(124)
+    }
+}
+
 fn dpp_peer(ctrl: u32, lane: usize) -> Option<usize> {
     let row = lane & !15;
     let col = lane & 15;
@@ -294,7 +318,15 @@ impl Wave {
                     .wrapping_mul(y & 0xffffff)
                     .wrapping_add(self.value(z, lane)?),
                 ("v_cvt_scalef32_pk_bf16_fp8", []) if self.target == mica_isa::Target::Gfx950 => {
-                    let pair = if i.mods.is_empty() { x } else { x >> 16 };
+                    let pair = match i.mods.as_slice() {
+                        [] => x,
+                        [ParsedMod::KeyValue { key, value }]
+                            if key == "op_sel" && value == "[1,0,0]" =>
+                        {
+                            x >> 16
+                        }
+                        _ => return Err("unsupported scale conversion selector".into()),
+                    };
                     let scale = f32::from_bits(y);
                     let convert = |v| pack_bf16(matrix::ocp(v & 255) * scale);
                     convert(pair) | (convert(pair >> 8) << 16)
@@ -302,21 +334,27 @@ impl Wave {
                 ("v_cvt_pk_bf16_f32", []) => {
                     pack_bf16(f32::from_bits(x)) | (pack_bf16(f32::from_bits(y)) << 16)
                 }
-                ("v_cvt_pk_fp8_f32", []) => {
+                ("v_cvt_pk_fp8_f32" | "v_cvt_pk_bf8_f32", []) => {
                     let hi_half = match i.mods.as_slice() {
                         [] => false,
                         [ParsedMod::KeyValue { key, value }] if key == "op_sel" => {
                             match value.as_str() {
                                 "[0,0,0]" => false,
                                 "[0,0,1]" => true,
-                                _ => return Err("unsupported v_cvt_pk_fp8_f32 modifier".into()),
+                                _ => return Err("unsupported packed FP8/BF8 modifier".into()),
                             }
                         }
-                        _ => return Err("unsupported v_cvt_pk_fp8_f32 modifier".into()),
+                        _ => return Err("unsupported packed FP8/BF8 modifier".into()),
                     };
-                    let pack = match self.target {
-                        mica_isa::Target::Gfx942 => pack_fp8_fnuz,
-                        mica_isa::Target::Gfx950 => pack_fp8_ocp,
+                    let pack = |value: f32| {
+                        if op == "v_cvt_pk_bf8_f32" {
+                            pack_bf8(value, self.target == mica_isa::Target::Gfx942)
+                        } else {
+                            (match self.target {
+                                mica_isa::Target::Gfx942 => pack_fp8_fnuz,
+                                mica_isa::Target::Gfx950 => pack_fp8_ocp,
+                            })(value)
+                        }
                     };
                     let b0 = u32::from(pack(f32::from_bits(x)));
                     let b1 = u32::from(pack(f32::from_bits(y)));
@@ -545,5 +583,38 @@ impl Wave {
             self.write_sgpr64(d, mask)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bf8_roundtrip_and_midpoint_ties() {
+        for fnuz in [false, true] {
+            let decode = if fnuz {
+                matrix::bf8_fnuz
+            } else {
+                matrix::bf8_ocp
+            };
+            for bits in 0..256u32 {
+                let x = decode(bits);
+                let expected = if x.is_nan() {
+                    if fnuz {
+                        128
+                    } else {
+                        254
+                    }
+                } else {
+                    bits as u8
+                };
+                assert_eq!(pack_bf8(x, fnuz), expected);
+                if bits < if fnuz { 127 } else { 123 } {
+                    let mid = (x + decode(bits + 1)) * 0.5;
+                    assert_eq!(pack_bf8(mid, fnuz), (bits + bits % 2) as u8);
+                }
+            }
+        }
     }
 }
