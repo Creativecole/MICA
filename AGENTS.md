@@ -1,0 +1,68 @@
+# Working on MICA
+
+For people and agents changing MICA. User-facing installation and CLI usage are in [README.md](README.md).
+
+```text
+Python DSL (python/mica, kernels/)
+  -> mica-ir -> mica-passes (waits, regalloc, hazards, audit)
+  -> mica-codegen (native ELF64 .co or LLVM 22)
+  -> mica-audit | mica-emu (Wave64 CPU) | mica-passes/rewrite (+ equiv.rs)
+```
+
+Python authors kernels and orchestrates tools. Rust implements IR snapshots, ISA tables, passes, codegen, binary auditing, Wave64 emulation, and independent register-allocation validation.
+
+## Layout
+
+| Path | What |
+| --- | --- |
+| `crates/mica-isa` | AMD CDNA 3 (`gfx942`) and CDNA 4 (`gfx950`) ISA tables, decoder, native encoder, and target specs. |
+| `crates/mica-ir` | Immutable IR schema and `Snapshot` CFG builder. |
+| `crates/mica-passes` | Wait lowering/verification, regalloc, hazard padding, static checks, compiler schedule, and `rewrite/` binary optimizer + `equiv.rs`. |
+| `crates/mica-codegen` | AMDHSA assembly/metadata rendering, native ELF64 emitter, roundtrip verifier, and optional LLVM driver. |
+| `crates/mica-audit` | ELF64 and uncompressed Clang offload bundle parser plus static `.co` / `.s` auditor. |
+| `crates/mica-emu` | CPU Wave64 interpreter with `check_async` dual-schedule replay, FP32 rounding/denorm modes, MFMA/MX models, and tracing. |
+| `crates/mica-verify` | Independent register-allocation translation validator (zero dependency on `mica-passes`). |
+| `crates/mica-py` | PyO3 binding layer only; no compiler logic or business branching. |
+| `python/mica` | DSL, layouts, compiler API, HIP runtime, `mica` CLI (`audit.py`, `binary.py`, `verify_cli.py`), and Z3 address verifier. |
+| `kernels/` | Five native kernels: `vadd`, `gemm_v1_naive`, `gemm_v2_lds_mfma`, `gemm_v3_swizzle_db`, `decode_gemv`. |
+| `inference_bench/` | Optional PyTorch linear op (`linear.py`), MI300X dry-run sweep, and rocBLAS harness (`rocblas.cpp`). |
+| `formal/` | Lean 4 layout/swizzle/regalloc proofs (`formal/lean`), spec locks (`formal/specs`), and negative fixtures. |
+| `tests/` | Unit, LLVM 22, property, mutation, formal, emulation, AITER regression, and binary rewrite fuzz suites. |
+| `tools/` | `check_binding`, `check_proof_policy`, `check_co_compat`, `run_emu_diff`, `run_aiter_*`, `optimize_waits_eval`, `mi300x`. |
+
+## Docs
+
+| Doc | What |
+| --- | --- |
+| `docs/ARCHITECTURE.md` | Core compiler invariants, compilation pipeline, and module boundaries. |
+| `docs/KERNELS.md` | Native compilation, five kernel specs/argument contracts, roundtrip/audit CLI, optional PyTorch op, and ROCm GPU tests. |
+| `docs/EMULATION.md` | Wave64 CPU execution model, `check_async` replay, arithmetic models, tracing, 80-binary compatibility, and AITER regressions. |
+| `docs/BINARY_REWRITE.md` | Binary rewrite pipeline, alias/DAG/NOP passes, equivalence verifier, fuzzing, and 47-run evaluation numbers. |
+| `docs/FORMAL_VERIFICATION.md` | Verification taxonomy, Lean 4 / Z3 / `mica-verify` specs, and exit codes. |
+| `docs/VERIFICATION_THREAT_MODEL.md` | Threat model, TCB components, untrusted passes, and protected verification surface. |
+| `docs/ROOFLINE_GUIDE.md` | MI300X preflight, validation, timing protocol, `rocprofv3` counters, and roofline inputs. |
+
+## Build and Test
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --exclude mica-py --all-targets -- -D warnings
+cargo test --workspace --exclude mica-py
+env -u CONDA_PREFIX uv run --no-sync maturin develop --release
+uv run --no-sync python -m tools.check_binding
+uv run --no-sync python -m tools.check_proof_policy --skip-lean-kernel
+uv run --no-sync pytest -ra
+```
+
+- Unset `CONDA_PREFIX` when running `maturin develop` inside an environment where Conda is active.
+- Run `uv run --no-sync python -m tools.check_proof_policy` (without `--skip-lean-kernel`) when Lean 4 is installed.
+- Set `MICA_REQUIRE_LLVM=1` to fail instead of skip when `llvm-mc`, `llvm-objdump`, or `ld.lld` are missing.
+- Optional suites: `MICA_AITER_CACHE=<dir> uv run --no-sync pytest tests/test_aiter_regression.py tests/test_mi300x_validation.py -ra` and `uv run --with torch python -m pytest tests/test_linear.py -ra`.
+
+## Invariants
+
+- `crates/mica-py` must pass `tools.check_binding` (`tools/binding-check`): flat layout, no business loops/branches, max 40 lines per function and 400 per file.
+- `crates/mica-verify` must keep zero dependency on `crates/mica-passes` (checked in CI via `cargo tree --locked -p mica-verify`).
+- The default compiler path never reorders, fuses, or silently spills instructions; binary reordering lives exclusively under `crates/mica-passes/src/rewrite/` and is gated by `equiv.rs` and wait/hazard checks.
+- Changes under the protected surface listed in `docs/VERIFICATION_THREAT_MODEL.md` require human maintainer review; `tools.check_proof_policy --diff-base origin/main` flags them on PRs.
+- Keep CPU validation distinct from hardware validation. MI300X GPU correctness, `mica benchmark --gpu` timings, and hardware stall counts remain `NOT_RUN` / unverified until executed on physical hardware.

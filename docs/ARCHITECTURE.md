@@ -22,7 +22,7 @@
 6. **Wave64 CPU Emulation & Binary Rewriting (`crates/mica-emu`, `crates/mica-passes/src/rewrite/`)**
    - `crates/mica-emu` executes decoded CDNA 3/4 ELF64 code objects on CPU with strict `vmcnt`/`lgkmcnt` tracking, deferred stores and dual-wave-order replay (`check_async=True`), dynamic hazard auditing, FP32 rounding/denormal descriptor modes, grouped MFMA accumulation, and structured traces.
    - `crates/mica-passes/src/rewrite/` provides an explicit/implicit register dependency model (`SCC`/`VCC`/`EXEC`/`M0`), sound alias-aware memory analysis (`Kernarg`/`Global`/`Lds`/`Scratch` plus intra-block offset intervals and power-of-2 XOR-swizzled high-region separation), CFG backward liveness register pressure/occupancy estimation, static stall-cycle proxy metrics, `s_clause`-respecting pressure-guarded DAG list scheduling, hazard-slot filling, cross-basic-block wait motion, wait relaxation, incremental local-window `s_nop` removal/shrinking, and an independent CFG+DAG rewrite equivalence verifier (`equiv.rs`).
-   - Exposed via `mica optimize`, `mica verify --equivalence`, and `mica benchmark`.
+   - Exposed via `mica optimize`, `mica verify --equivalence`, and `mica benchmark`. See [EMULATION.md](EMULATION.md) and [BINARY_REWRITE.md](BINARY_REWRITE.md).
 
 ## Compilation Pipeline
 

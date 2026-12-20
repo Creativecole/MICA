@@ -11,9 +11,10 @@ run only native MICA cases. The optional cache must already contain the
 pinned files under `hsa/gfx942`.
 
 ```sh
-uv run --no-sync python -m tools.mi300x --preflight --aiter-cache target/aiter
-uv run --no-sync python -m tools.mi300x --validate-only --aiter-cache target/aiter
-uv run --no-sync python -m tools.mi300x --output target/mi300x --aiter-cache target/aiter
+uv run --no-sync python -m tools.mi300x --preflight [--binary] --aiter-cache target/aiter
+uv run --no-sync python -m tools.mi300x --validate-only [--binary] --aiter-cache target/aiter
+uv run --no-sync python -m tools.mi300x --output target/mi300x [--binary] --aiter-cache target/aiter
+mica benchmark original.co optimized.co --case gemm_v2 --gpu
 ```
 
 Each invocation creates its own run directory. The first command runs

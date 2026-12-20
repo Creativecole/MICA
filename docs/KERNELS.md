@@ -1,0 +1,167 @@
+# Kernels, Roundtrip, and Audit
+
+Covers compiling the five native CDNA kernels, verifying bit-for-bit ELF `.text` round trips, auditing `.co` / `.s` inputs, running the optional PyTorch operator, and invoking ROCm hardware tests.
+
+## Compile and Emit
+
+```python
+from kernels.vadd import build_vadd
+from mica import compile
+
+kernel = compile(build_vadd(target="gfx942", wgsize=256))
+print(kernel.summary)
+kernel.save_asm("vadd.s")
+kernel.save_co("vadd.co")
+print(kernel.audit()["findings"])
+```
+
+- `emit_co()` uses the native Rust encoder and ELF writer. It supports a subset of the instructions the auditor can decode.
+- `emit_llvm()` invokes AMDGPU-enabled Clang or `llvm-mc`, then `ld.lld` from `PATH`. This is the default path for `HipModule.from_compiled()`. Pass `native=True` to test native loading.
+- Use the argument specs from `KernelDef.build_ir()["args"]` with `pack_kernargs`. Scalar specs require their declared `dtype`; integer arguments reject floats and out-of-range values. Synchronize outstanding work before closing a `HipModule` or leaving its context manager.
+
+## Kernel Specifications
+
+### `vadd_f32` ([`kernels/vadd.py`](../kernels/vadd.py))
+
+Call `vadd_grid(n, wgsize)` to validate 32-bit buffer limits, including lanes in the final workgroup.
+
+### `gemm_v1_naive` ([`kernels/gemm_v1_naive.py`](../kernels/gemm_v1_naive.py))
+
+Computes row-major `C[M,N] = A[M,K] × B[K,N]`. Each lane accumulates one output using separate FP32 multiply and add instructions. Grid Y selects the row; grid X and lane select the column. A bounded C descriptor suppresses stores past N.
+
+```python
+from kernels.gemm_v1_naive import build_gemm_v1_naive, gemm_grid
+from mica import compile
+
+m, n, k = 5, 259, 9
+grid = gemm_grid(m, n, k)  # (2, 5, 1)
+kernel = compile(build_gemm_v1_naive(target="gfx942"))
+```
+
+Constraints: positive dimensions with `M <= 65,535`. A and B accept padded rows; pass the same byte strides to `gemm_grid` and kernel args (`lda_bytes=4*k`, `ldb_bytes=4*n` for contiguous inputs). C must be contiguous. Use the same workgroup size for the grid helper and builder. The helper checks that the B span and padded lane offsets fit 32 bits; A and C use 64-bit row addresses.
+
+[`tests/test_gemm_v1.py`](../tests/test_gemm_v1.py) checks small representable inputs, K tails, partial workgroups, and addresses crossing 4 GiB on CPU. It does not model hardware scheduling or FP32 edge cases.
+
+### `gemm_v2_lds_mfma` ([`kernels/gemm_v2_lds_mfma.py`](../kernels/gemm_v2_lds_mfma.py))
+
+Computes `A @ B.T` with contiguous inputs `[M,K]` and `[N,K]` and contiguous FP32 output `[M,N]`. Each 256-thread workgroup stages 8 KiB in LDS per K iteration; four wave64s each produce 16 rows and 64 columns.
+
+```python
+from kernels.gemm_v2_lds_mfma import build_gemm_v2_lds_mfma, gemm_v2_grid
+from mica import compile
+
+m, n, k = 128, 192, 96
+grid = gemm_v2_grid(m, n, k)  # (3, 2, 1)
+kernel = compile(build_gemm_v2_lds_mfma(target="gfx942"))
+```
+
+Call `gemm_v2_grid` before launch and pass `k_iters=k//32`, `stride_bytes=2*k` (for BF16/FP16). M and N must be positive multiples of 64, K a positive multiple of 32. The helper checks grid limits, signed 24-bit multiply operands, and 32-bit buffer limits (< 4 GiB per tensor). Binary audits still report `AddrOverflow32` because host checks live outside the `.co`.
+
+Default `dtype` is BF16; pass the same `dtype` to builder and grid helper. Each K iteration reads 64 bytes per row:
+
+| dtype | Input storage | `k_iters` | `stride_bytes` |
+| --- | --- | --- | --- |
+| `bf16` | `bf16_bits(x)` | `K / 32` | `2K` |
+| `fp16` | contiguous NumPy `float16` | `K / 32` | `2K` |
+| `fp8` | `fp8_bits(x, target)` | `K / 64` | `K` |
+
+[`tests/test_gemm_v2.py`](../tests/test_gemm_v2.py) checks LDS coverage, unique output stores, and NumPy agreement on small integer inputs.
+
+### `gemm_v3_swizzle_db` ([`kernels/gemm_v3_swizzle_db.py`](../kernels/gemm_v3_swizzle_db.py))
+
+BF16 only. Computes `A @ B.T` with FP32 output over a 128×128 tile across four waves. Call `gemm_v3_grid(m, n, k)` with positive multiples of 128 and pass `k_pairs=k//128`, `stride_bytes=2*k`. Grid orders N before M. Zero-pad inputs and crop outputs outside the kernel, and validate padded dimensions before launch.
+
+Prologue fills the first 32 KiB buffer. Steady state issues 32 DMA ops to the alternate buffer and runs 64 MFMA ops before waiting on DMA and synchronizing. The final stage drains the prefetched tile without reading past K. For each 128-byte LDS row, the kernel XORs the 8-byte chunk index with the low four row bits. Under contiguous `ds_read_b64` groups (16 lanes / 32 banks on `gfx942`, 32 lanes / 64 banks on `gfx950`), the worst conflict factor drops from 16 to 1 on `gfx942` and 8 to 1 on `gfx950`. Two buffers use 64 KiB LDS per workgroup (estimated 1 resident WG/CU on `gfx942`, 2 on `gfx950`). Real bank conflicts and speedup require [hardware profiling](ROOFLINE_GUIDE.md).
+
+[`tests/test_gemm_v3.py`](../tests/test_gemm_v3.py) checks ordering and simulates one and three K pairs.
+
+### `decode_gemv_stream` ([`kernels/decode_gemv.py`](../kernels/decode_gemv.py))
+
+Computes `Y = X @ W.T` for contiguous FP32 `X[M,K]`, `W[N,K]`, `Y[M,N]`, one workgroup per output element. Grid X selects the weight row; grid Y selects the batch row.
+
+```python
+from kernels.decode_gemv import build_decode_gemv, decode_grid
+from mica import compile
+
+m, n, k = 4, 19, 259
+grid = decode_grid(m, n, k)  # (19, 4, 1)
+kernel = compile(build_decode_gemv(target="gfx942"))
+```
+
+Argument order is `x, w, y, n, row_bytes` with `row_bytes=4*K` (replacing the older `k_chunks` argument). Pass the same `wgsize` and `unroll` to `decode_grid` and the builder. Row starts use 64-bit pointer arithmetic; six XOR gather steps reduce each wave, multi-wave groups combine through LDS in a fixed order, and a 4-byte descriptor restricts the store to thread zero. [`tests/test_decode_gemv.py`](../tests/test_decode_gemv.py) checks load coverage, address carry, and unique output stores.
+
+## Bit-for-Bit Round Trip
+
+```sh
+uv run mica disasm vadd.co -o vadd.disasm.s
+uv run mica reencode vadd.disasm.s -o vadd.text.bin
+uv run mica roundtrip vadd.co --json -o vadd.rebuilt.co
+```
+
+- `disasm` writes a verified listing (stdout if `-o` is omitted) with reconstructed branch labels and explicit `s_code_end` padding.
+- `reencode` accepts only canonical MICA listings (including the target header) and outputs raw machine code.
+- `roundtrip` checks every byte of `.text` after native reassembly. With `-o`, it splices reassembled bytes back into the original ELF layout while preserving descriptors, symbols, and metadata verbatim.
+
+Constraints: standalone ELF outside any offload bundle, single nonempty uncompressed executable `.text` section, target inferred from `e_flags` (enforce with `--target gfx942|gfx950`). Unsupported encodings, invalid branch targets, byte mismatches, or existing output paths exit with code `2`. There is no raw-byte fallback.
+
+```python
+from pathlib import Path
+from mica import reencode_text, roundtrip_co
+
+original = Path("vadd.co").read_bytes()
+result = roundtrip_co(original)
+assert reencode_text(result.assembly) == result.text
+assert result.rebuilt == original
+```
+
+[`tests/test_roundtrip.py`](../tests/test_roundtrip.py) tests all five examples on both targets with an empty tool search path. [`tests/test_code_objects.py`](../tests/test_code_objects.py) compares exported listings against LLVM 22 and externally linked code objects.
+
+## Static Kernel Auditing
+
+```sh
+uv run mica path/to/kernel.co --json
+uv run mica path/to/kernel.s --target gfx950
+uv run mica path/to/bundle.co --target gfx942 --strict
+uv run mica path/to/directory --strict
+uv run mica path/to/flydsl --scan-flydsl
+```
+
+Also runnable as `python -m mica.audit`. For uncompressed Clang offload bundles, `--target` selects the first matching architecture (feature suffixes ignored). Directory scans cover `.co`, `.s`, and `.asm`. `--scan-flydsl` extracts inline assembly from Python and JSON statically (cannot resolve arbitrary dynamic strings).
+
+| Mode | Exit behavior |
+| --- | --- |
+| Default | Print findings. Input errors return `2`. |
+| `--fail-on-error` | Return `1` for error findings and `2` for incomplete decoding. |
+| `--strict` | Also return `2` for an empty scan or zero-instruction report. Recommended for CI. |
+
+Unknown mnemonics, unresolved branch targets, and nonconvergent wait analysis mark the report incomplete. Use labels for DSL branches because inserted waits change byte distances. Always check decode coverage alongside findings: an unsupported encoding can yield `INCOMPLETE` with zero findings.
+
+## Optional PyTorch Operator
+
+```sh
+uv run --with torch python -m pytest tests/test_linear.py -ra
+```
+
+```python
+import torch
+from inference_bench.linear import linear
+
+x = torch.ones((19, 39), dtype=torch.bfloat16)
+w = torch.ones((17, 39), dtype=torch.bfloat16)
+y = linear(x, w)
+```
+
+Importing `inference_bench.linear` registers `torch.ops.mica.linear`. Both inputs must be inference tensors on the same device with the same dtype. CPU runs the `gfx942` emulator; ROCm uses the current stream. Output is FP32. Unbenchmarked auto dispatch picks FP32 decode for `M <= 16`, BF16 v2 through `64`, and BF16 v3 above `64`. Decode promotes BF16 to FP32; larger FP32 inputs require explicit `"decode"` or `"v1"`. MFMA paths zero-pad inputs and crop outputs.
+
+On seed 7 (`gfx942` CPU model), `gemm_v3` plain and XOR at 128×128×256 matched NumPy with conflicted LDS phases dropping from 2,560/3,584 to 0/3,584.
+
+## ROCm Hardware Tests
+
+On a ROCm host with matching PyTorch ROCm installed:
+
+```sh
+MICA_GPU=gfx942 python -m pytest tests/test_vadd.py tests/test_gemm_v1.py tests/test_gemm_v2.py tests/test_gemm_v3.py tests/test_decode_gemv.py -k gpu -ra
+MICA_GPU=gfx942 MICA_NATIVE=1 python -m pytest tests/test_vadd.py tests/test_gemm_v1.py tests/test_gemm_v2.py tests/test_gemm_v3.py tests/test_decode_gemv.py -k gpu -ra
+```
+
+Use `gfx950` on a matching device. All GPU tests skip when `MICA_GPU` is unset.
