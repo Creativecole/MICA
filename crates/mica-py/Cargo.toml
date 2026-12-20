@@ -11,6 +11,7 @@ name = "_native"
 crate-type = ["cdylib"]
 
 [dependencies]
+mica-emu.workspace = true
 mica-isa.workspace = true
 mica-ir.workspace = true
 mica-passes.workspace = true

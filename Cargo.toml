@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/mica-isa",
+    "crates/mica-emu",
     "crates/mica-ir",
     "crates/mica-passes",
     "crates/mica-codegen",
@@ -18,6 +19,7 @@ rust-version = "1.86"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+mica-emu = { path = "crates/mica-emu", version = "0.1.0" }
 mica-isa = { path = "crates/mica-isa", version = "0.1.0" }
 mica-ir = { path = "crates/mica-ir", version = "0.1.0" }
 mica-passes = { path = "crates/mica-passes", version = "0.1.0" }

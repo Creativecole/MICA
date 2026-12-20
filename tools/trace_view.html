@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MICA · Wave inspector</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0c1119;color:#ebf2ff;font:14px system-ui}
+main{max-width:1440px;margin:auto;padding:3vw}
+header,nav,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{justify-content:space-between}
+h1{font-size:23px;letter-spacing:-.6px}strong{color:#65e4c8}
+h2{font:600 12px system-ui;text-transform:uppercase;letter-spacing:1px;color:#a5bbd4}
+article,section{border:1px solid #2b384b;border-radius:12px;background:#121b28;padding:16px;min-width:0}
+article{display:flex;flex-direction:column}
+input,select,button{font:inherit;color:inherit;background:#1a293b;border:1px solid #34465e;padding:8px;border-radius:6px;min-width:0;max-width:100%}
+button,select{cursor:pointer}button:hover{background:#29425d}
+nav{margin:18px 0}input[type=range]{flex:1;accent-color:#65e4c8;min-width:100px}
+.layout{display:grid;grid-template-columns:45% 1fr;gap:16px}
+aside{display:grid;gap:16px;min-width:0}
+#steps,#regs,code,#info,#detail{font:13px/1.6 ui-monospace,monospace}
+#steps{height:63vh;overflow:auto;margin-top:10px}
+#steps button[hidden]{display:none}#steps button{display:block;text-align:left;white-space:pre;border:0;background:transparent;width:max-content;min-width:100%;padding:5px;color:#b3c6df}
+#steps button:hover,#steps button.active{background:#173f42;color:#75f6da}
+#banks{display:grid;grid-template-columns:repeat(8,1fr);gap:5px}
+#banks div{padding:7px 0;border-radius:5px;text-align:center;background:#233248;font:13px monospace}
+#banks .used{background:#18524f}#banks .hot{background:#a84c29}
+#regs{max-height:26vh;overflow:auto;display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:4px}
+#regs div{white-space:pre;background:#1c293a;padding:5px}
+#regs .changed{color:#65e4c8;background:#173f42}
+#detail,#info,small{color:#a5bbd4}code{overflow-wrap:anywhere}
+@media(max-width:850px){.layout{grid-template-columns:1fr}#steps{height:30vh}}
+</style>
+<main>
+<header><h1><strong>MICA</strong> / Wave inspector</h1><select id="capture" aria-label="Kernel and wave"></select></header>
+<div id="info"></div>
+<nav><button id="prev" aria-label="Previous step">←</button><button id="next" aria-label="Next step">→</button>
+<input id="slider" aria-label="Step" type="range" min="0"><output id="count"></output>
+<button id="jump">Next LDS</button></nav>
+<div class="layout">
+<article><h2>Executed instructions</h2><input id="filter" placeholder="Filter by opcode, register or 0xPC" aria-label="Filter instructions"><div id="steps"></div></article>
+<aside>
+<section><code id="current"></code><div id="detail"></div></section>
+<section><div class="row"><h2>LDS banks</h2><select id="phase" aria-label="LDS phase"></select></div>
+<p id="summary"></p><div id="banks"></div><p><small>Bank ID · distinct words &nbsp; / &nbsp; Teal = single access or broadcast · Orange = conflict</small></p></section>
+<section><div class="row"><h2>Observed registers</h2><select id="format" aria-label="Register format"><option>Hex</option><option>Float32</option><option>UInt32</option></select><small>Teal = changed this step</small></div>
+<div id="regs"></div></section>
+</aside></div>
+</main>
+<script type="application/json" id="data"><!--captures--></script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const captures = JSON.parse($("data").textContent);
+const hex = n => n === null ? "end" : "0x" + n.toString(16);
+let events, banks, index, rows;
+function cell(parent, text, cls="") {
+  const el = document.createElement("div");
+  el.textContent = text;
+  el.className = cls;
+  parent.append(el);
+  return el;
+}
+function heatmap() {
+  const lds = events[index].lds;
+  $("banks").replaceChildren();
+  $("phase").hidden = !lds;
+  if (!lds) {
+    $("summary").textContent = "No LDS access at this step.";
+    return;
+  }
+  const width = lds.access_bytes / 4, lanes = banks / width;
+  const start = Number($("phase").value) * lanes;
+  const offsets = lds.byte_offsets.slice(start, start + lanes);
+  const words = Array.from({length:banks}, () => new Set());
+  for (const offset of offsets) {
+    if (offset === null) continue;
+    for (let w = offset / 4; w < offset / 4 + width; w++) words[w % banks].add(w);
+  }
+  $("summary").textContent = `Lanes ${start}–${start+offsets.length-1} · ${lds.access_bytes} B/lane · ${lds.phase_ways[$("phase").value]}-way`;
+  words.forEach((set, i) => {
+    const el = cell($("banks"), i+"·"+set.size, set.size>1?"hot":set.size?"used":"");
+    el.title = Array.from(set, w => hex(w*4)).join(", ");
+  });
+}
+function registers() {
+  const state = new Map();
+  for (let i=0; i<=index; i++) {
+    for (const [key,value] of Object.entries(events[i].changes)) state.set(key,value);
+  }
+  $("regs").replaceChildren();
+  const bits = new Uint32Array(1), float = new Float32Array(bits.buffer);
+  for (const key of [...state.keys()].sort((a,b)=>a.localeCompare(b,"en",{numeric:true}))) {
+    const [status,n] = state.get(key);
+    bits[0] = n;
+    const value = status==="ready" ? [hex(n),float[0].toPrecision(6),n][$("format").selectedIndex] : status;
+    cell($("regs"), key.padEnd(5)+value, Object.hasOwn(events[index].changes,key)?"changed":"");
+  }
+}
+function show(i) {
+  rows[index]?.classList.remove("active");
+  index = Math.max(0, Math.min(events.length-1,i));
+  const e = events[index];
+  rows[index].classList.add("active");
+  if (!rows[index].hidden) $("steps").scrollTop = rows[index].offsetTop - $("steps").offsetTop - $("steps").clientHeight/2;
+  $("slider").value = index;
+  $("count").textContent = `${index+1} / ${events.length}`;
+  $("current").textContent = hex(e.pc)+"  "+e.instruction;
+  $("detail").textContent = `Next ${hex(e.next_pc)} · SCC ${e.scc??"?"} · VM pending ${e.vm_pending}` +
+    (e.global ? ` · buffer ${e.global.buffer} + ${e.global.byte_offset} B${e.global.suppressed?" (suppressed)":""}` : "");
+  if (e.exec) {
+    const active = BigInt(e.exec).toString(2).replaceAll("0","").length;
+    $("detail").textContent += ` · EXEC ${e.exec} (${active} active) · VCC ${e.vcc??"?"}`;
+  }
+  $("phase").replaceChildren();
+  e.lds?.phase_ways.forEach((n,j)=>$("phase").add(new Option("Phase "+j+" · "+n+"×",j)));
+  heatmap();
+  registers();
+}
+function select() {
+  const {trace,lds} = captures[$("capture").value].report;
+  events = trace.events;
+  banks = lds.banks;
+  $("info").textContent = `Grid total · ${lds.issues} LDS issues · ${lds.conflicted_phases}/${lds.phases} conflicted phases · ${banks} banks${trace.truncated?" · TRACE TRUNCATED":""}`;
+  $("filter").value = "";
+  $("slider").max = events.length-1;
+  $("steps").replaceChildren();
+  rows = events.map((e,i)=>{
+    const row = document.createElement("button");
+    row.textContent = String(i+1).padStart(4)+"  "+hex(e.pc).padEnd(7)+" "+e.instruction;
+    row.onclick = ()=>show(i);
+    $("steps").append(row);
+    return row;
+  });
+  $("jump").disabled = !events.some(e=>e.lds);
+  const conflict = events.findIndex(e=>e.lds?.phase_ways.some(n=>n>1));
+  show(conflict>=0 ? conflict : events.findIndex(e=>e.lds));
+}
+captures.forEach(({kernel,target,report},i)=>{
+  const {group,wave,lane} = report.trace.events[0];
+  $("capture").add(new Option(`${kernel} · ${target} · group ${group} · wave ${wave} · lane ${lane}`,i));
+});
+$("capture").value = Math.max(0,captures.findIndex(c=>c.kernel==="gemm_v2"));
+$("capture").onchange = select;
+$("phase").onchange = heatmap;
+$("format").onchange = registers;
+$("slider").oninput = e=>show(+e.target.value);
+$("prev").onclick = ()=>show(index-1);
+$("next").onclick = ()=>show(index+1);
+$("jump").onclick = ()=>{
+  let i = index;
+  do { i = (i+1)%events.length; } while (!events[i].lds);
+  show(i);
+};
+$("filter").oninput = e=>rows.forEach(r=>r.hidden=!r.textContent.toLowerCase().includes(e.target.value.toLowerCase()));
+select();
+</script>
+</html>

@@ -6,6 +6,7 @@
 
 mod audit;
 mod compiler;
+mod emu;
 mod isa;
 mod verifier;
 
@@ -32,6 +33,7 @@ pub(crate) fn parse_target(name: &str) -> PyResult<mica_isa::Target> {
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     isa::register(m)?;
     compiler::register(m)?;
+    emu::register(m)?;
     verifier::register(m)?;
     audit::register(m)?;
     Ok(())

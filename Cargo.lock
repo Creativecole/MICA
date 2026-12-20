@@ -153,6 +153,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mica-emu"
+version = "0.1.0"
+dependencies = [
+ "mica-audit",
+ "mica-isa",
+ "mica-passes",
+ "serde",
+]
+
+[[package]]
 name = "mica-ir"
 version = "0.1.0"
 dependencies = [
@@ -183,6 +193,7 @@ version = "0.1.0"
 dependencies = [
  "mica-audit",
  "mica-codegen",
+ "mica-emu",
  "mica-ir",
  "mica-isa",
  "mica-passes",

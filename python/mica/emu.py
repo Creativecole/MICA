@@ -1,0 +1,106 @@
+"""CPU execution of native MICA code objects using Python buffer arguments."""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import operator
+from dataclasses import asdict, dataclass
+from typing import Any, Sequence
+
+from mica import _native
+
+
+@dataclass(frozen=True)
+class TraceConfig:
+    """Trace one wave, recording register changes for one lane up to limit events."""
+
+    group: tuple[int, int] = (0, 0)
+    wave: int = 0
+    lane: int = 0
+    limit: int = 4096
+    group_z: int = 0
+
+
+def emulate_co(
+    image: bytes, *, symbol: str, grid: tuple[int, int, int], args: Sequence[Any],
+    trace: TraceConfig | bool = False,
+) -> dict[str, Any]:
+    """Execute an X, XY or XYZ grid with writable contiguous buffers and raw u32 scalars.
+
+    Buffer writes are committed only after successful execution. Identical views
+    share device storage. Partially overlapping views are unsupported.
+    """
+    groups, y, z = map(operator.index, grid)
+    if not 0 < groups < 2**32 or not 0 < y <= 65535 or not 0 < z <= 65535:
+        raise ValueError("expected grid (positive u32, 1..65535, 1..65535)")
+    spans: list[tuple[int, int]] = []
+    buffers: list[memoryview] = []
+    packed: list[tuple[bool, int]] = []
+    for arg in args:
+        try:
+            value = operator.index(arg)
+        except TypeError:
+            view = memoryview(arg)
+            if (
+                view.readonly or not view.c_contiguous or not view.nbytes
+                or view.format not in {"b", "B", "h", "H", "i", "I", "l", "L", "q", "Q", "e", "f", "d"}
+            ):
+                raise ValueError("expected nonempty writable C-contiguous numeric buffer")
+            view = view.cast("B")
+            start = ctypes.addressof(ctypes.c_ubyte.from_buffer(view))
+            span = (start, start + view.nbytes)
+            if span not in spans:
+                if any(start < hi and lo < span[1] for lo, hi in spans):
+                    raise ValueError("partially overlapping arguments")
+                spans.append(span)
+                buffers.append(view)
+            packed.append((True, spans.index(span)))
+        else:
+            if not 0 <= value < 2**32:
+                raise ValueError("expected raw u32 scalar")
+            packed.append((False, value))
+
+    if trace is True:
+        trace = TraceConfig()
+    config = None if trace is False else json.dumps(asdict(trace))
+    report, updated = _native.emulate_co(
+        image, symbol, (groups, y, z), packed, [bytes(b) for b in buffers], config
+    )
+    for view, data in zip(buffers, updated, strict=True):
+        view[:] = data
+    return json.loads(report)
+
+
+def bf16_bits(values: Any) -> Any:
+    """Pack FP32 inputs into contiguous NumPy uint16 storage, rounding ties to even."""
+    import numpy as np
+
+    bits = np.asarray(values, dtype=np.float32).view(np.uint32)
+    upper = bits >> 16
+    rounded = (bits + 0x7FFF + (upper & 1)) >> 16
+    # A NaN whose payload is entirely in the discarded bits must remain a NaN.
+    nan = (bits & 0x7FFFFFFF) > 0x7F800000
+    return np.ascontiguousarray(np.where(nan, upper | 0x40, rounded), dtype=np.uint16)
+
+
+def fp8_bits(values: Any, target: str) -> Any:
+    """Pack E4M3 with finite saturation and ties to even. Preserve NaNs."""
+    import numpy as np
+
+    if target not in ("gfx942", "gfx950"):
+        raise ValueError("expected gfx942 or gfx950")
+    fnuz = target == "gfx942"
+    bias = 8 if fnuz else 7
+    codes = np.arange(128 if fnuz else 127, dtype=np.int32)
+    exp, frac = np.divmod(codes, 8)
+    levels = np.ldexp(np.where(exp == 0, 0, 1) + frac / 8, np.maximum(exp, 1) - bias)
+    midpoints = (levels[:-1] + levels[1:]) / 2
+    x = np.asarray(values, dtype=np.float32)
+    magnitude = np.abs(x)
+    lo = np.searchsorted(midpoints, magnitude)
+    tie = magnitude == midpoints[np.minimum(lo, len(midpoints) - 1)]
+    rounded = lo + (tie & (lo % 2 == 1))
+    negative = np.signbit(x) & (rounded != 0) if fnuz else np.signbit(x)
+    bits = rounded | (negative.astype(np.int32) << 7)
+    return np.ascontiguousarray(np.where(np.isnan(x), 128 if fnuz else 127, bits), dtype=np.uint8)
