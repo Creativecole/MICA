@@ -10,7 +10,7 @@ import numpy as np
 from kernels.decode_gemv import build_decode_gemv
 from kernels.gemm_v1_naive import build_gemm_v1_naive, gemm_grid
 from kernels.gemm_v3_swizzle_db import build_gemm_v3_swizzle_db
-from mica import audit_code_object, compile, optimize_waits, roundtrip_co
+from mica import audit_code_object, compile, optimize_binary, optimize_waits, roundtrip_co, verify_equivalence
 from mica.emu import emulate_co
 from mica.runtime import HipModule
 from tools import run_aiter_kernels as aiter, run_emu_diff as diff
@@ -56,12 +56,20 @@ def cases(seed):
                                (x, w), (m, n, k, k*4, n*4), x @ w)
 
 
-def native(name, case, gpu):
+def _scheduled_binary(image):
+    candidate = optimize_binary(image).rebuilt
+    verify_equivalence(image, candidate)
+    return candidate
+
+
+def native(name, case, gpu, *, binary=False):
     original = compile(case.kernel).emit_co()
     scheduled = compile(case.kernel, schedule=True).emit_co()
     images = {"original": original}
     if scheduled != original:
         images["scheduled"] = scheduled
+    if binary:
+        images["binary"] = _scheduled_binary(original)
     rows = []
     baseline = None
     for variant, image in images.items():
@@ -130,14 +138,18 @@ def launch_aiter(image, symbol, grid, args):
             host.view(np.uint8)[:] = tensor.cpu().numpy()
 
 
-def aiter_pair(job, gpu):
+def aiter_pair(job, gpu, *, schedule_binary=False):
     rows = []
     baseline = {}
-    for variant in ("original", "optimized"):
+    for variant in ("original", "binary" if schedule_binary else "optimized"):
         info = {}
 
         def execute(image, *, symbol, grid, args, trace):
-            binary = image if variant == "original" else optimize_waits(image).rebuilt
+            binary = image
+            if variant == "binary":
+                binary = _scheduled_binary(image)
+            elif variant == "optimized":
+                binary = optimize_waits(image).rebuilt
             info.update(checked_image(binary))
             info["changed"] = image != binary
             cpu_args = tuple(a.copy() if isinstance(a, np.ndarray) else a for a in args)
@@ -169,11 +181,11 @@ def aiter_pair(job, gpu):
     return rows
 
 
-def validate(seed, cache=None, gpu=False):
+def validate(seed, cache=None, gpu=False, *, binary=False):
     env = device() if gpu else None
-    rows = [row for name, case in cases(seed) for row in native(name, case, gpu)]
+    rows = [row for name, case in cases(seed) for row in native(name, case, gpu, binary=binary)]
     external = [] if cache is None else [
-        row for job in aiter_jobs(cache, seed) for row in aiter_pair(job, gpu)
+        row for job in aiter_jobs(cache, seed) for row in aiter_pair(job, gpu, schedule_binary=binary)
     ]
     return dict(target=TARGET, device=env, seed=seed, hardware="PASS" if gpu else "NOT_RUN",
                 passed=True, results=rows, aiter=external)

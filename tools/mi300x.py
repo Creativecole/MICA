@@ -155,6 +155,7 @@ def main(argv=None):
     modes.add_argument("--profile", action="store_true", help=argparse.SUPPRESS)
     modes.add_argument("--preflight", action="store_true", help="check gfx942 images on CPU without ROCm")
     modes.add_argument("--validate-only", action="store_true", help="check CPU and MI300X outputs without profiling")
+    parser.add_argument("--binary", action="store_true", help="validate binary scheduling before timing")
     parser.add_argument("--aiter-cache", type=Path, help="include pinned gfx942 AITER cases from a local cache")
     parser.add_argument("--seed", type=int, default=7, help="validation input seed")
     args = parser.parse_args(argv)
@@ -167,7 +168,7 @@ def main(argv=None):
     for gpu in ([False] if args.preflight else [False, True]):
         path = root / ("diff.json" if gpu else "preflight.json")
         try:
-            report = validation.validate(args.seed, args.aiter_cache, gpu)
+            report = validation.validate(args.seed, args.aiter_cache, gpu, binary=args.binary)
         except (ImportError, OSError, ValueError, RuntimeError) as exc:
             path.write_text(json.dumps(dict(passed=False, hardware_requested=gpu, error=str(exc)), indent=2))
             raise SystemExit(f"validation failed: {exc} (see {path})") from exc

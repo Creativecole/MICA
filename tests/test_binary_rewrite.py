@@ -327,3 +327,216 @@ def test_optimize_waits_all_mica_kernels_bitwise_equivalent(target: str, name: s
     compacted = compact_waits(orig)
     assert len(compacted) == len(orig)
     assert roundtrip_co(compacted).rebuilt == compacted
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_binary_schedule_and_replay(target, tmp_path, capsys):
+    from mica.audit import main
+
+    body = """s_nop 0
+        v_add_f32 v3, v2, v2
+        buffer_load_dword v1, v0, s[4:7], 0 offen
+        s_waitcnt vmcnt(0)
+        s_branch .L18
+.L18:
+        v_mov_b32 v6, v2
+        v_add_f32 v5, v1, v3
+        s_endpgm"""
+    original = tmp_path / "original.co"
+    result = tmp_path / "scheduled.co"
+    original.write_bytes(_splice_text(_template(target), body, target))
+    command = ["optimize", str(original), "-o", str(result), "--json"]
+    assert main(command) == 0
+    import json
+    report = json.loads(capsys.readouterr().out)
+    assert report["load_slots_hoisted"] == report["branch_waits_moved"] == report["nops_removed"] == 1
+    asm = roundtrip_co(result.read_bytes()).assembly
+    assert asm.index("buffer_load") < asm.index("v_add") < asm.index("s_branch")
+    assert asm.index("v_mov") < asm.index("s_waitcnt") < asm.index("v_add_f32 v5")
+    assert main(command) == 2
+    verify = ["verify", "--equivalence", str(original), str(result)]
+    assert main(verify) == 0
+    # Independent equivalence verifier accepts reflexivity (original == original).
+    assert main(["verify", "--equivalence", str(original), str(original)]) == 0
+    # Rejects mutated register.
+    result.write_bytes(_splice_text(_template(target), body.replace("v5,", "v7,"), target))
+    assert main(verify) == 2
+    # Rejects inverted RAW dependency.
+    inverted = """s_nop 0
+        v_add_f32 v3, v2, v2
+        buffer_load_dword v1, v0, s[4:7], 0 offen
+        s_waitcnt vmcnt(0)
+        s_branch .L18
+.L18:
+        v_add_f32 v5, v1, v3
+        v_mov_b32 v6, v2
+        s_endpgm"""
+    result.write_bytes(_splice_text(_template(target), inverted, target))
+    assert main(verify) == 0  # v5/v6 are independent; valid manual reorder!
+    bad_raw = body.replace(
+        "v_add_f32 v3, v2, v2\n        buffer_load_dword v1, v0, s[4:7], 0 offen",
+        "v_add_f32 v3, v1, v2\n        buffer_load_dword v1, v0, s[4:7], 0 offen",
+    )
+    if bad_raw != body:
+        result.write_bytes(_splice_text(_template(target), bad_raw, target))
+        assert main(verify) == 2
+    # Rejects missing wait.
+    result.write_bytes(_splice_text(_template(target), body.replace("s_waitcnt vmcnt(0)", "s_nop 0"), target))
+    assert main(verify) == 2
+    # Rejects mutated ELF metadata.
+    raw = bytearray(original.read_bytes())
+    raw[-1] ^= 0xFF
+    result.write_bytes(bytes(raw))
+    assert main(verify) == 2
+
+
+def test_nop_shrinking_and_alias_sinking_and_benchmark_cli(tmp_path, capsys):
+    import json
+    from mica import analyze_binary, benchmark_binary, optimize_binary, verify_equivalence
+    from mica.audit import main
+
+    body = """s_load_dword s4, s[0:1], 0x0
+        s_waitcnt lgkmcnt(0)
+        buffer_store_dword v1, v0, s[8:11], 0 offen
+        v_add_f32 v3, v2, v2
+        v_mul_f32 v4, v2, v2
+        buffer_load_dword v5, v0, s[4:7], 0 offen
+        s_waitcnt vmcnt(0)
+        v_mov_b32 v6, v5
+        s_nop 5
+        v_mov_b32_dpp v7, v6 dpp_ctrl:0xb1 row_mask:0xf bank_mask:0xf
+        s_add_u32 s9, s4, 1
+        s_endpgm"""
+    img = _splice_text(_template("gfx942"), body, "gfx942")
+    opt = optimize_binary(img)
+    assert opt.nops_shrunk >= 1
+    assert opt.hazard_slots_filled >= 1
+    assert opt.nop_wait_states_saved >= 5
+    assert opt.no_alias_proven >= 1
+    assert "s_nop 0" in roundtrip_co(opt.rebuilt).assembly
+    eq = verify_equivalence(img, opt.rebuilt)
+    assert eq["verified"] and eq["scope"] == "cfg+dependency-dag+audit"
+    info = analyze_binary(opt.rebuilt)
+    assert info["metrics"]["pressure"]["estimated_waves_per_simd"] >= 1
+
+    orig_path = tmp_path / "orig.co"
+    opt_path = tmp_path / "opt.co"
+    orig_path.write_bytes(img)
+    opt_path.write_bytes(opt.rebuilt)
+    assert main(["benchmark", str(orig_path), str(opt_path), "--json"]) == 0
+    rep = json.loads(capsys.readouterr().out)
+    assert rep["verified"] and rep["deltas"]["nop_wait_states"] < 0
+    assert rep["hardware"]["status"] == "NOT_RUN"
+
+    # End-to-end benchmark CLI with CPU replay on a compiled MICA kernel.
+    g2 = compile(build_gemm_v2_lds_mfma(target="gfx942")).emit_co()
+    g2_opt = optimize_binary(g2)
+    b = benchmark_binary(g2, g2_opt.rebuilt, case="gemm_v2", seed=7)
+    assert b["verified"] and b["cpu_replay"]["exact_bits"] is True
+
+
+def test_verify_equivalence_cli_with_case_and_gpu_benchmark_path(tmp_path, monkeypatch, capsys):
+    import json
+    import sys
+    import types
+    import mica.runtime as runtime
+    from mica import benchmark_binary, optimize_binary
+    from mica.audit import main
+    from tools import mi300x_validation as val
+
+    vadd = compile(build_vadd(target="gfx942")).emit_co()
+    vadd_opt = optimize_binary(vadd)
+    orig_p = tmp_path / "vadd.co"
+    opt_p = tmp_path / "vadd_opt.co"
+    orig_p.write_bytes(vadd)
+    opt_p.write_bytes(vadd_opt.rebuilt)
+
+    assert main(["verify", "--equivalence", str(orig_p), str(opt_p), "--case", "vadd", "--json"]) == 0
+    rep = json.loads(capsys.readouterr().out)
+    assert rep["verified"] and rep["cpu_differential"]["exact_bits"] is True
+
+    class _FakeTensor:
+        def __init__(self, arr):
+            self.arr = arr
+
+        def cuda(self):
+            return self
+
+        def data_ptr(self):
+            return 0x10000
+
+    class _FakeEvent:
+        def __init__(self, enable_timing=True):
+            self.enable_timing = enable_timing
+
+        def record(self):
+            pass
+
+        def synchronize(self):
+            pass
+
+        def elapsed_time(self, _other):
+            return 4.0
+
+    class _FakeStream:
+        cuda_stream = 0
+
+        def synchronize(self):
+            pass
+
+    class _FakeMod:
+        def __init__(self, *_a):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            pass
+
+        def launch(self, *_a, **_kw):
+            pass
+
+    fake_torch = types.SimpleNamespace(
+        from_numpy=lambda arr: _FakeTensor(arr),
+        cuda=types.SimpleNamespace(
+            current_stream=lambda: _FakeStream(),
+            Event=_FakeEvent,
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setattr(val, "device", lambda: {"name": "Fake MI300X"})
+    monkeypatch.setattr(runtime, "HipModule", _FakeMod)
+
+    res = benchmark_binary(vadd, vadd_opt.rebuilt, case="vadd", gpu=True)
+    assert res["hardware"]["status"] == "PASS"
+    assert res["hardware"]["speedup_x"] == 1.0
+
+
+@pytest.mark.parametrize("alu", ["v_mov_b32 v0, v2", "v_mov_b32 v2, v1", "v_mov_b32 v1, v2"])
+def test_load_motion_respects_register_dependencies(alu):
+    from mica import optimize_binary
+
+    image = _splice_text(_template("gfx942"), f"""{alu}
+        buffer_load_dword v1, v0, s[4:7], 0 offen
+        s_waitcnt vmcnt(0)
+        s_endpgm""", "gfx942")
+    assert not optimize_binary(image).load_slots_hoisted
+
+
+def test_schedule_preserves_required_nop_and_join():
+    from mica import optimize_binary
+
+    image = _splice_text(_template("gfx942"), """buffer_load_dword v3, v0, s[4:7], 0 offen
+        s_cbranch_scc1 .L14
+        s_waitcnt vmcnt(0)
+        s_branch .L14
+.L14:
+        v_mov_b32 v1, v0
+        s_nop 1
+        v_mov_b32_dpp v2, v1 dpp_ctrl:0xb1 row_mask:0xf bank_mask:0xf
+        s_waitcnt vmcnt(0)
+        s_endpgm""", "gfx942")
+    opt = optimize_binary(image)
+    assert not opt.branch_waits_moved
+    assert not opt.nops_removed
