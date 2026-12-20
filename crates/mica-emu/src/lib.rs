@@ -76,8 +76,8 @@ fn launch(
             0x84 | 0x184 | 0x384
         )
         || kd[56..60] != 8u32.to_le_bytes()
-        || desc.float_round_mode != 0
-        || desc.float_denorm_mode != 12
+        || desc.float_round_mode & 12 != 0
+        || desc.float_denorm_mode & 12 != 12
     {
         return Err(
             "unsupported launch ABI (expected MICA Wave64, kernarg pointer and X, XY or XYZ workgroup IDs)"
@@ -214,7 +214,7 @@ pub fn emulate_with_trace(
                 let mut waves: Vec<_> = (0..wg)
                     .step_by(64)
                     .map(|base| {
-                        wave::Wave::new(
+                        let mut wave = wave::Wave::new(
                             obj.target,
                             x,
                             has_y.then_some(y),
@@ -222,7 +222,12 @@ pub fn emulate_with_trace(
                             base,
                             (wg - base).min(64),
                             desc.agpr_count as usize,
-                        )
+                        );
+                        wave.fp = wave::FpMode {
+                            denorm: desc.float_denorm_mode & 3,
+                            rounding: desc.float_round_mode & 3,
+                        };
+                        wave
                     })
                     .collect();
                 report.waves += waves.len() as u64;

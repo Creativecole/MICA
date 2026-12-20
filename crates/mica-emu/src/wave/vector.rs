@@ -1,8 +1,5 @@
 //! Wave masks, packed arithmetic and cross-lane operations.
-use super::{
-    f32_binop, f32_minmax, flush, matrix, reg, Op, ParsedInstruction, ParsedMod, RegFile, Wave,
-    Word,
-};
+use super::{matrix, reg, Op, ParsedInstruction, ParsedMod, RegFile, Wave, Word};
 
 fn pack_bf16(x: f32) -> u32 {
     let bits = x.to_bits();
@@ -435,7 +432,7 @@ impl Wave {
         // Snapshot source before any writes in case dst aliases src0.
         let source = self.v[reg(a, RegFile::V, 1)?];
         let apply_f32_mods = |bits: u32, idx: usize| -> f32 {
-            let mut v = flush(f32::from_bits(bits));
+            let mut v = self.fp.input(f32::from_bits(bits));
             if i.op_abs & (1 << idx) != 0 {
                 v = v.abs();
             }
@@ -463,17 +460,17 @@ impl Wave {
                 ("v_add_f32_dpp", Some(_)) => {
                     let x = apply_f32_mods(raw_a, 1);
                     let y = self.f32_src(i, 2, lane)?;
-                    f32_binop(x, y, x + y)
+                    self.fp.add(x, y, false)
                 }
                 ("v_mul_f32_dpp", Some(_)) => {
                     let x = apply_f32_mods(raw_a, 1);
                     let y = self.f32_src(i, 2, lane)?;
-                    f32_binop(x, y, x * y)
+                    self.fp.multiply(x, y)
                 }
                 ("v_max_f32_dpp", Some(_)) => {
                     let x = apply_f32_mods(raw_a, 1);
                     let y = self.f32_src(i, 2, lane)?;
-                    f32_minmax(x, y, true)
+                    self.fp.f32_minmax(x, y, true)
                 }
                 _ => return Err("unsupported DPP".into()),
             };
