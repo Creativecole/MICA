@@ -1,0 +1,99 @@
+"""Optional PyTorch inference operator. CPU execution uses the emitted code object."""
+
+from functools import cache
+
+import torch
+from torch import Tensor
+from torch.nn.functional import pad
+
+from kernels.decode_gemv import build_decode_gemv, decode_grid
+from kernels.gemm_v1_naive import build_gemm_v1_naive, gemm_grid
+from kernels.gemm_v2_lds_mfma import build_gemm_v2_lds_mfma, gemm_v2_grid
+from kernels.gemm_v3_swizzle_db import build_gemm_v3_swizzle_db, gemm_v3_grid
+from mica import compile
+from mica.emu import emulate_co
+from mica.runtime import HipModule, pack_kernargs
+
+BUILDERS = {
+    "decode": build_decode_gemv,
+    "v1": build_gemm_v1_naive,
+    "v2": build_gemm_v2_lds_mfma,
+    "v3": build_gemm_v3_swizzle_db,
+    "plain": lambda **kw: build_gemm_v3_swizzle_db(swizzle=False, **kw),
+}
+
+
+@cache
+def binary(kind, arch):
+    definition = BUILDERS[kind](target=arch)
+    kernel = compile(definition)
+    return kernel.emit_co(), kernel.name, definition.wgsize, definition.build_ir()["args"]
+
+
+@cache
+def module(kind, arch, device):
+    image, name, wg, _ = binary(kind, arch)
+    return HipModule(image, name, wg)
+
+
+def select(x, w, kind):
+    if x.ndim != 2 or w.ndim != 2 or x.shape[1] != w.shape[1] or min(*x.shape, w.shape[0]) < 1:
+        raise ValueError("expected nonempty [M,K] and [N,K]")
+    if x.device != w.device or x.dtype != w.dtype or x.requires_grad or w.requires_grad:
+        raise ValueError("inference tensors must share device and dtype")
+    if kind == "auto":
+        kind = "decode" if x.shape[0] <= 16 else "v2" if x.shape[0] <= 64 else "v3"
+    if kind not in BUILDERS or x.dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError("expected a known kernel and FP32 or BF16 tensors")
+    if kind not in ("decode", "v1") and x.dtype != torch.bfloat16:
+        raise ValueError("MFMA kernels require BF16 inputs")
+    return kind
+
+
+def prepare(x, w, kind):
+    m, k = x.shape
+    n = w.shape[0]
+    if kind in ("decode", "v1"):
+        grid = (decode_grid if kind == "decode" else gemm_grid)(m, n, k)
+        scalars = (n, k * 4) if kind == "decode" else (m, n, k, k * 4, n * 4)
+        a, b = x.float(), (w if kind == "decode" else w.T).float()
+    else:
+        tile, step = (64, 32) if kind == "v2" else (128, 128)
+        m, n, k = m + (-m) % tile, n + (-n) % tile, k + (-k) % step
+        grid = (gemm_v2_grid if kind == "v2" else gemm_v3_grid)(m, n, k)
+        scalars = (m, n, k // step, k * 2)
+
+        def expand(t, rows):
+            return t if t.shape == (rows, k) else pad(t, (0, k - t.shape[1], 0, rows - t.shape[0]))
+
+        a, b = expand(x, m), expand(w, n)
+    out = x.new_empty((m, n), dtype=torch.float32)
+    return grid, (a.contiguous(), b.contiguous(), out), scalars
+
+
+@torch.library.custom_op("mica::linear", mutates_args=(), device_types=("cpu", "cuda"))
+def linear(x: Tensor, w: Tensor, kind: str = "auto") -> Tensor:
+    """Return FP32 x @ w.T. BF16 inputs are promoted for the FP32 decode kernel."""
+    kind = select(x, w, kind)
+    grid, tensors, scalars = prepare(x, w, kind)
+    out = tensors[-1]
+    if x.is_cuda:
+        if not torch.version.hip:
+            raise RuntimeError("ROCm PyTorch is required")
+        with torch.cuda.device(x.device):
+            arch = torch.cuda.get_device_properties(x.device).gcnArchName.split(":")[0]
+            specs = binary(kind, arch)[3]
+            values = dict(zip((s["name"] for s in specs), (*tensors, *scalars), strict=True))
+            stream = torch.cuda.current_stream()
+            module(kind, arch, x.device).launch(grid, pack_kernargs(specs, values), stream=stream.cuda_stream)
+    else:
+        image, name, _, _ = binary(kind, "gfx942")
+        arrays = [t.view(torch.int16).numpy() if t.dtype == torch.bfloat16 else t.numpy() for t in tensors]
+        emulate_co(image, symbol=name, grid=grid, args=(*arrays, *scalars))
+    return out[: x.shape[0], : w.shape[0]].contiguous()
+
+
+@linear.register_fake
+def fake_linear(x, w, kind="auto"):
+    select(x, w, kind)
+    return x.new_empty((x.shape[0], w.shape[0]), dtype=torch.float32)
