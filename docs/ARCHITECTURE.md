@@ -18,7 +18,11 @@
    - `tests/test_mutants.py` injects real-world CDNA bugs (off-by-one `vmcnt`/`lgkmcnt`, dropped `s_nop 0` after `m0`, unwaited LDS DMA before `s_barrier`, WAW dead load overwrite, 32-bit 4 GiB wraparound, round-toward-zero truncation) as regression cases.
 5. **Table-driven ISA decoding and differential tests**
    - `tools/isagen.py` compiles AMD's official MIT-licensed `amdgpu_isa_cdna3.xml` (`gfx942`, 1,487 entries) and `amdgpu_isa_cdna4.xml` (`gfx950`, 1,586 entries) into embedded JSON decode tables in `crates/mica-isa/data/`.
-   - The decoder covers more instructions than the encoder. LLVM tests compare the five example programs on both targets. They do not establish full ISA coverage or numerical correctness.
+   - The decoder covers more instructions than the encoder. LLVM tests compare the example programs on both targets. They do not establish full ISA coverage or numerical correctness.
+6. **Wave64 CPU Emulation & Binary Rewriting (`crates/mica-emu`, `crates/mica-passes/src/rewrite/`)**
+   - `crates/mica-emu` executes decoded CDNA 3/4 ELF64 code objects on CPU with strict `vmcnt`/`lgkmcnt` tracking, deferred stores and dual-wave-order replay (`check_async=True`), dynamic hazard auditing, FP32 rounding/denormal descriptor modes, grouped MFMA accumulation, and structured traces.
+   - `crates/mica-passes/src/rewrite/` provides an explicit/implicit register dependency model (`SCC`/`VCC`/`EXEC`/`M0`), sound alias-aware memory analysis (`Kernarg`/`Global`/`Lds`/`Scratch` plus intra-block offset intervals and power-of-2 XOR-swizzled high-region separation), CFG backward liveness register pressure/occupancy estimation, static stall-cycle proxy metrics, `s_clause`-respecting pressure-guarded DAG list scheduling, hazard-slot filling, cross-basic-block wait motion, wait relaxation, incremental local-window `s_nop` removal/shrinking, and an independent CFG+DAG rewrite equivalence verifier (`equiv.rs`).
+   - Exposed via `mica optimize`, `mica verify --equivalence`, and `mica benchmark`.
 
 ## Compilation Pipeline
 

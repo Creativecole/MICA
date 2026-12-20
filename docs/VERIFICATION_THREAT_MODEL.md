@@ -32,6 +32,7 @@ If every component below is sound, then a passing verification run guarantees th
 | **`crates/mica-ir` & `crates/mica-isa` op tables** | Defines IR schema, target register limits (`gfx942`/`gfx950`), and canonical op classes/queues. | Shared read-only schema; ISA tables generated from AMD machine-readable XML specs and cross-checked with LLVM 22 tests. |
 | **SHA-256 (`sha2` / `hashlib`)** | Binds Proof-Carrying Artifacts to exact canonical inputs. | Standard cryptographic hash; prevents stale certificate reuse, never substitutes for live checking. |
 | **CDNA Hardware Model** | Models MUBUF bounds suppression, LDS bank striping, 24-bit multiply semantics, and AMDHSA ABI registers. | Documented assumption; confirmed by LLVM 22 tests and opt-in ROCm GPU tests, not formally proved against silicon microarchitecture. |
+| **`crates/mica-passes/src/rewrite/equiv.rs`** | Independently verifies binary rewrites (`mica verify --equivalence`) over ELF non-`.text` byte equality, CFG blocks/edges/terminators, FIFO non-sync instruction multisets, register/special/fence/alias dependency edges, and wait/hazard audits. | Shares `dep.rs`/`alias.rs` definitions and checks basic-block multiset preservation only; does not prove cross-block instruction motion, dead-code elimination, or silicon timing. |
 
 ## Untrusted Components (Explicitly Checked)
 

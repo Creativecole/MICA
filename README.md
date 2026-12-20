@@ -576,42 +576,80 @@ For seed 7 on the gfx942 CPU model, v3 plain and XOR at 128×128×256
 matched NumPy. Conflicted LDS phases were 2,560/3,584 and 0/3,584.
 See the [MI300X runner](docs/ROOFLINE_GUIDE.md) for GPU measurements.
 
-### Binary wait optimization
+### Binary rewriting and optimization
 
 ```sh
+mica optimize original.co -o optimized.co [--waits-only] [--json]
+mica verify --equivalence original.co optimized.co [--case CASE] [--seed SEED] [--json]
+mica benchmark original.co optimized.co [--case gemm_v2] [--aiter-case CASE --aiter-cache target/aiter] [--gpu] [--json]
 uv run python -m tools.compact_aiter --cache target/aiter -o target/emu-reports/compact.json
 uv run python -m tools.optimize_waits_eval --aiter-cache target/aiter -o target/emu-reports/optimize-waits.json
+uv run python -m tools.optimize_waits_eval --binary --aiter-cache target/aiter -o target/emu-reports/optimize-binary.json
 ```
 
 `mica.compact_waits(image)` folds consecutive explicit wait regions.
-`mica.optimize_waits(image)` extends that into a fixed-point CFG-aware rewrite
-that eliminates redundant `vmcnt`/`lgkmcnt` clauses, sinks waits within basic
-blocks past independent ALU/MFMA and cross-queue instructions (respecting RAW,
-WAW, LDS DMA, global/scratch store, barrier, and dynamic GPR-index fences),
-and merges adjacent explicit waits. Every deletion, sink, and merge is gated by
-`verify_asm_waits` and `audit_asm_hazards_for_target`, backtracking if moving a
-wait would expose a pipeline hazard. Raw wait immediates and `expcnt` remain
-strict fences. Both passes require one full-text kernel without relocations or
-indirect control flow and keep the ELF file size fixed by padding the tail with
-`s_code_end`.
+`mica.optimize_waits(image)` runs fixed-point CFG-aware wait elimination,
+wait-count relaxation, intra-block wait sinking, and adjacent wait merging
+gated by `verify_flow_waits` and `audit_flow_hazards` on a zero-reparse
+`Flow` IR. `mica.optimize_binary(image)` layers the full rewrite pipeline on
+top:
 
-Seed 7 evaluation via `tools.optimize_waits_eval` passed 41/41 runs (10 MICA
-binaries and 31 AITER runs across 27 unique `.co` files) with bit-identical
-outputs, passing NumPy references, and zero audit errors:
+- Explicit and implicit register dependency model (`SCC`, `VCC`, `EXEC`, `M0`,
+  and control/sync fences).
+- Sound alias-aware memory analysis (`Kernarg`, `Global`, `Lds`, `Scratch`,
+  and `Unknown` address spaces, intra-block value-versioned base and
+  constant-offset interval checks, and `v_xor_b32` constant-mask separation
+  for XOR-swizzled double buffers).
+- Pressure-guarded dependency-DAG list scheduling that hoists loads while
+  preserving same-queue FIFO issue order, avoiding peak live VGPR/SGPR
+  regressions, and preserving `s_clause` atomic bundles while still optimizing
+  surrounding instructions.
+- Hazard-slot filling (`fill_nop_slots`), cross-basic-block wait motion across
+  single-predecessor unconditional and asymmetric conditional branches, and
+  `s_nop` removal and binary-search wait-state shrinking checked against a
+  local 16-state `HazardModel`.
+- CFG register-pressure and occupancy analysis (`mica.analyze_binary`),
+  enriched with ELF kernel descriptor allocations and LDS size.
+- Independent equivalence verification (`mica.verify_equivalence`) checking
+  non-`.text` ELF byte identity, CFG block/edge/terminator equality, FIFO
+  non-sync instruction multiset matching, all register/special/fence/alias
+  dependency edges, and wait/hazard audits.
 
-- Across the 27 cached AITER binaries: 16 redundant waits eliminated, 1 wait
-  merged, and 231 instruction slots sunk.
-- `a16w8gemm_bf16_fp8_n8192_k2048_m{1..8}.co`: 8 to 7 static waits, 9 slots
-  sunk, and 28,672 to 26,624 issued waits each.
-- `a16w8gemm_bf16_fp8_n4608_k8192_m{1..7}.co`: 13 to 12 static waits, 9 slots
-  sunk, and 46,080 to 45,568 issued waits each (`m8`: 10 to 9 waits, 50,688 to
-  49,920 issued).
-- `bwd_hd256_odo_bf16_group.co`: 157 to 156 instructions, 13 to 12 static waits,
-  15 slots sunk, and 416 to 384 issued waits.
-- `mhc_seam_gates_b40.co`: 10 slots sunk; `bwd_hd128_dq_shuffle.co`: 2 slots
-  sunk; `topksoftmax_4x128x4{,_bf16}.co` (`gfx942` and `gfx950`): 6 slots sunk
-  each.
-- `pa_{bf16,fp16}_pertokenFp8_gqa8_2tg_4w.co`: 3 slots sunk each on `gfx942`,
-  15 slots sunk each on `gfx950`.
+All rewrite passes require one full-text kernel without relocations or
+indirect control flow and keep ELF file size fixed by padding the tail with
+`s_code_end`. Raw wait immediates and `expcnt` remain strict fences.
+`tests/test_binary_rewrite_fuzz.py` exercises 32 deterministic fuzz kernels
+across `gfx942` and `gfx950` (with dual-schedule `check_async=True` replay)
+plus 10 negative mutation cases rejected by `verify_equivalence`.
 
-GPU timing and stall reduction remain unverified until MI300X measurement.
+Seed 7 evaluation via `tools.optimize_waits_eval --binary` passed 47/47 runs
+(16 MICA launches and 31 AITER runs across 27 unique `.co` files) with
+bit-identical outputs under dual-wave-order `check_async=True` replay, passing
+NumPy references, and zero audit errors:
+
+- Across the 27 cached AITER binaries: 22,220 to 22,044 static instructions
+  (-176), 516 to 499 waits (16 redundant waits eliminated, 1 merged, 4 relaxed,
+  157 wait slots sunk), 3 hazard slots filled, 14,768 load slots hoisted,
+  5,911 scheduled ops moved, 1,122 of 1,138 alias queries proven `NoAlias`,
+  159 `s_nop`s removed, 59 `s_nop`s shrunk, and 347 NOP wait states saved.
+- `pa_bf16_pertokenFp8_gqa8_2tg_4w.co` (`gfx942`): 2,787 to 2,760 instructions,
+  4,169 load slots hoisted, 1,242 ops moved, 1 wait relaxed, 436/440 `NoAlias`,
+  27 `s_nop`s removed, 14 shrunk, 54 wait states saved, static stall proxy
+  376 to 160 (57.45% reduction), peak 198 live VGPRs (2 waves/SIMD,
+  VGPR-limited), independently verified across 42 blocks and 29,136 dependency
+  edges (`optimize_binary` 4.44 s, `verify_equivalence` 0.16 s).
+- `pa_bf16_pertokenFp8_gqa8_2tg_4w.co` (`gfx950`): 2,547 to 2,520 instructions,
+  1,221 load slots hoisted, 1,070 ops moved, 1 wait relaxed, 124/128 `NoAlias`,
+  27 `s_nop`s removed, 14 shrunk, 52 wait states saved (`optimize_binary`
+  8.04 s, `verify_equivalence` 0.12 s).
+- `a16w8gemm_bf16_fp8_n8192_k2048_m1.co`: 171 to 168 instructions, 8 to 7
+  waits, 34 load slots hoisted, 25 ops moved, 2 `s_nop`s removed (7 wait states
+  saved; `optimize_binary` 0.02 s, `verify_equivalence` 0.003 s).
+- `mhc_seam_gates_b40.co`: 266 to 259 instructions, 14 load slots hoisted, 35
+  ops moved, 3 hazard slots filled, 7 `s_nop`s removed, 3 shrunk (11 wait
+  states saved; `optimize_binary` 0.10 s, `verify_equivalence` 0.006 s).
+- `tools.mi300x --preflight --binary --aiter-cache target/aiter` passed 23
+  native and 14 AITER CPU checks (`hardware=NOT_RUN`).
+
+GPU timing (`mica benchmark --gpu`) and stall reduction remain unverified
+until MI300X measurement.
