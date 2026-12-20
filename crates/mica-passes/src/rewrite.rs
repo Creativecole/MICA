@@ -9,6 +9,14 @@
 //! and `audit_asm_hazards_for_target` checks. Raw wait immediates and `expcnt`
 //! remain strict fences.
 
+pub mod alias;
+mod binary;
+mod dep;
+pub mod equiv;
+pub mod metrics;
+pub mod pressure;
+mod schedule;
+
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
@@ -21,8 +29,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     flow,
-    hazards::audit_asm_hazards_for_target,
-    waitcnt::{analyze_asm_queues, fold_waits, physical_rw_sets, verify_asm_waits, PhysReg},
+    hazards::{audit_asm_hazards_for_target, audit_flow_hazards, HazardModel},
+    waitcnt::{
+        analyze_asm_queues, fold_waits, physical_rw_sets, verify_asm_waits, verify_flow_waits,
+        PhysReg,
+    },
 };
 
 /// Summary metrics for an `optimize_asm_waits` rewrite.
@@ -42,6 +53,26 @@ pub struct WaitOptStats {
     pub waits_merged: usize,
     /// Total instruction slots that waits were sunk past.
     pub instructions_sunk: usize,
+    /// Waits moved along single-predecessor branch edges.
+    pub branch_waits_moved: usize,
+    /// Independent ALU slots crossed by loads.
+    pub load_slots_hoisted: usize,
+    /// Total instructions whose relative slot changed during DAG scheduling.
+    pub scheduled_ops_moved: usize,
+    /// Independent instructions moved into `s_nop` hazard windows to remove or shrink them.
+    pub hazard_slots_filled: usize,
+    /// Explicit `vmcnt`/`lgkmcnt` waits relaxed to a larger safe threshold.
+    pub waits_relaxed: usize,
+    /// Cross-queue or scheduling memory-alias queries performed.
+    pub alias_queries: usize,
+    /// Alias queries proven disjoint (`NoAlias`).
+    pub no_alias_proven: usize,
+    /// NOPs removed after checking hazards.
+    pub nops_removed: usize,
+    /// Oversized `s_nop k` instructions shrunk to a smaller wait-state count.
+    pub nops_shrunk: usize,
+    /// Total NOP wait states eliminated (removals + shrinks).
+    pub nop_wait_states_saved: usize,
 }
 
 /// Result of optimizing explicit waits in canonical AMDGCN assembly.
@@ -143,15 +174,53 @@ fn is_block_boundary(item: &Item) -> bool {
     }
 }
 
-fn is_verified_clean(items: &[Item], target: Target) -> bool {
-    let asm = render_items(items);
-    verify_asm_waits(&asm, target).is_empty()
-        && audit_asm_hazards_for_target(&asm, target).is_empty()
+fn items_to_flow(items: &[Item]) -> Result<flow::Flow, String> {
+    let asm_items: Vec<AsmItem> = items
+        .iter()
+        .map(|it| match it {
+            Item::Label(name) => AsmItem::Label {
+                name: name.clone(),
+                line: 0,
+            },
+            Item::Instr(ins) => AsmItem::Instruction(ins.clone()),
+        })
+        .collect();
+    flow::flow_from_items(&asm_items)
 }
 
-fn is_hazards_clean(items: &[Item], target: Target) -> bool {
-    let asm = render_items(items);
-    audit_asm_hazards_for_target(&asm, target).is_empty()
+/// Returns item indices covered by `s_clause N` atomic bundles (`s_clause` + next `N + 1` ops).
+fn clause_protected(items: &[Item]) -> HashSet<usize> {
+    let mut protected = HashSet::new();
+    let mut pos = 0usize;
+    while pos < items.len() {
+        if let Item::Instr(ins) = &items[pos] {
+            if ins.mnemonic == "s_clause" {
+                let count = match ins.operands.first() {
+                    Some(mica_isa::ParsedOperand::Int(n)) if *n >= 0 => (*n as usize) + 1,
+                    _ => 0,
+                };
+                protected.insert(pos);
+                let mut left = count;
+                let mut scan = pos + 1;
+                while scan < items.len() && left > 0 {
+                    if matches!(items[scan], Item::Instr(_)) {
+                        protected.insert(scan);
+                        left -= 1;
+                    }
+                    scan += 1;
+                }
+            }
+        }
+        pos += 1;
+    }
+    protected
+}
+
+fn is_verified_clean(items: &[Item], target: Target) -> bool {
+    let Ok(f) = items_to_flow(items) else {
+        return false;
+    };
+    verify_flow_waits(&f, target).is_empty() && audit_flow_hazards(&f, target).is_empty()
 }
 
 /// Optimize explicit `vmcnt`/`lgkmcnt` waits in a single-entry AMDGCN assembly body.
@@ -159,6 +228,15 @@ fn is_hazards_clean(items: &[Item], target: Target) -> bool {
 /// Refuses unsupported control flow (`*pc_*`, `s_call*`, `s_rfe*`, missing
 /// terminal `s_endpgm`) or inputs that already contain wait/hazard diagnostics.
 pub fn optimize_asm_waits(asm_text: &str, target: Target) -> Result<WaitRewrite, String> {
+    rewrite(asm_text, target, false)
+}
+
+/// Schedule and optimize a decoded listing with symbolic branch targets.
+pub fn optimize_binary_asm(asm_text: &str, target: Target) -> Result<WaitRewrite, String> {
+    rewrite(asm_text, target, true)
+}
+
+fn rewrite(asm_text: &str, target: Target, schedule: bool) -> Result<WaitRewrite, String> {
     let mut items = Vec::new();
     let mut ended = false;
     for item in parse_asm(asm_text).map_err(|e| e.to_string())? {
@@ -208,14 +286,39 @@ pub fn optimize_asm_waits(asm_text: &str, target: Target) -> Result<WaitRewrite,
         ..WaitOptStats::default()
     };
 
+    let all_instrs: Vec<ParsedInstruction> = items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Instr(ins) => Some(ins.clone()),
+            Item::Label(_) => None,
+        })
+        .collect();
+    let kernarg_ok = alias::kernarg_base_unmodified(&all_instrs);
+
+    if schedule {
+        schedule::schedule_blocks(&mut items, target, kernarg_ok, &mut stats)?;
+    }
+
     for _round in 0..4 {
         let mut changed = false;
+        if schedule {
+            changed |= binary::relax_waits_in_blocks(&mut items, target, &mut stats)?;
+        }
         changed |= eliminate_redundant_waits(&mut items, target, &mut stats)?;
-        changed |= sink_waits_in_blocks(&mut items, target, &mut stats)?;
+        changed |= sink_waits_in_blocks(&mut items, target, kernarg_ok, &mut stats)?;
         changed |= merge_adjacent_waits(&mut items, target, &mut stats)?;
+        if schedule {
+            changed |= binary::move_across_branches(&mut items, target, &mut stats)?;
+        }
         if !changed {
             break;
         }
+    }
+
+    if schedule {
+        binary::eliminate_and_shrink_nops(&mut items, target, &mut stats)?;
+        schedule::fill_nop_slots(&mut items, target, kernarg_ok, &mut stats)?;
+        binary::eliminate_and_shrink_nops(&mut items, target, &mut stats)?;
     }
 
     let (after_instrs, after_waits) = instr_count(&items);
@@ -236,9 +339,9 @@ fn eliminate_redundant_waits(
     target: Target,
     stats: &mut WaitOptStats,
 ) -> Result<bool, String> {
-    let asm = render_items(items);
-    let f = flow::flow(&asm)?;
+    let f = items_to_flow(items)?;
     let in_q = analyze_asm_queues(&f, target)?;
+    let protected = clause_protected(items);
 
     let mut updates = Vec::new();
     let mut instr_idx = 0usize;
@@ -246,6 +349,9 @@ fn eliminate_redundant_waits(
         let Item::Instr(ins) = item else { continue };
         let cur = instr_idx;
         instr_idx += 1;
+        if protected.contains(&pos) {
+            continue;
+        }
         let Some((vm, lgkm)) = explicit_vm_lgkm_wait(ins) else {
             continue;
         };
@@ -270,9 +376,7 @@ fn eliminate_redundant_waits(
             }
         } else {
             let removed = items.remove(pos);
-            if is_hazards_clean(items, target)
-                && verify_asm_waits(&render_items(items), target).is_empty()
-            {
+            if is_verified_clean(items, target) {
                 stats.waits_eliminated += 1;
                 changed = true;
             } else {
@@ -286,11 +390,12 @@ fn eliminate_redundant_waits(
 fn sink_waits_in_blocks(
     items: &mut [Item],
     target: Target,
+    kernarg_ok: bool,
     stats: &mut WaitOptStats,
 ) -> Result<bool, String> {
-    let asm = render_items(items);
-    let f = flow::flow(&asm)?;
+    let f = items_to_flow(items)?;
     let in_q = analyze_asm_queues(&f, target)?;
+    let protected = clause_protected(items);
 
     // Map each item position to its instruction index in `f.instrs`.
     let mut item_to_instr = vec![None; items.len()];
@@ -331,11 +436,30 @@ fn sink_waits_in_blocks(
             continue;
         }
 
+        // Precompute intra-block value-versioned memory accesses for alias queries.
+        let block_refs: Vec<&ParsedInstruction> = items[block.clone()]
+            .iter()
+            .filter_map(|it| match it {
+                Item::Instr(ins) => Some(ins),
+                Item::Label(_) => None,
+            })
+            .collect();
+        let block_mems = alias::analyze_block_memory(&block_refs, kernarg_ok);
+        let mut prod_to_local = std::collections::HashMap::<usize, usize>::new();
+        for (local_i, pos) in block.clone().enumerate() {
+            if let Some(gi) = item_to_instr[pos] {
+                prod_to_local.insert(gi, local_i);
+            }
+        }
+
         // Iterate backwards so sinking an earlier wait respects the final position of later waits.
         for pos in block.clone().rev() {
             let Item::Instr(wait_ins) = &items[pos] else {
                 continue;
             };
+            if protected.contains(&pos) {
+                continue;
+            }
             let Some((vm, lgkm)) = explicit_vm_lgkm_wait(wait_ins) else {
                 continue;
             };
@@ -345,11 +469,36 @@ fn sink_waits_in_blocks(
             let st = &in_q[instr_idx];
 
             let mut awaited_regs = HashSet::<PhysReg>::new();
-            let mut waits_lds_dma = false;
-            let mut waits_ds = false;
-            let mut waits_smem = false;
-            let mut waits_vm_store = false;
+            let mut awaited_mem = Vec::<alias::MemoryAccess>::new();
             let mut awaited_special = false;
+
+            let push_mem = |out: &mut Vec<alias::MemoryAccess>, op: &crate::waitcnt::InFlightOp| {
+                if let Some(&li) = prod_to_local.get(&op.producer_idx) {
+                    if let Some(m) = block_mems.get(li).and_then(|m| m.clone()) {
+                        out.push(m);
+                        return;
+                    }
+                }
+                if let Some((space, kind)) =
+                    alias::classify_space(&f.instrs[op.producer_idx], kernarg_ok)
+                {
+                    out.push(alias::MemoryAccess {
+                        space,
+                        kind,
+                        base: None,
+                        ranges: Vec::new(),
+                        xor_mask: 0,
+                    });
+                } else if op.class != OpClass::VmemLoad && op.class != OpClass::ScratchLoad {
+                    out.push(alias::MemoryAccess {
+                        space: alias::AddressSpace::Unknown,
+                        kind: alias::MemKind::Store,
+                        base: None,
+                        ranges: Vec::new(),
+                        xor_mask: 0,
+                    });
+                }
+            };
 
             // At a CFG join, younger is the minimum over paths. A partial wait
             // may order a memory access on just one path, so check all aliases.
@@ -358,9 +507,12 @@ fn sink_waits_in_blocks(
                     awaited_special = true;
                 }
                 for op in &st.vm {
-                    waits_lds_dma |= op.class == OpClass::VmemLdsDma;
-                    waits_vm_store |=
-                        matches!(op.class, OpClass::VmemStore | OpClass::ScratchStore);
+                    if matches!(
+                        op.class,
+                        OpClass::VmemLdsDma | OpClass::VmemStore | OpClass::ScratchStore
+                    ) {
+                        push_mem(&mut awaited_mem, op);
+                    }
                     if st.vm_saturated || op.younger >= usize::from(v) {
                         awaited_regs.extend(op.writes.iter().copied());
                     }
@@ -371,8 +523,9 @@ fn sink_waits_in_blocks(
                     awaited_special = true;
                 }
                 for op in &st.lgkm {
-                    waits_smem |= op.class == OpClass::Smem;
-                    waits_ds |= matches!(op.class, OpClass::DsRead | OpClass::DsWrite);
+                    if matches!(op.class, OpClass::Smem | OpClass::DsRead | OpClass::DsWrite) {
+                        push_mem(&mut awaited_mem, op);
+                    }
                     if st.lgkm_saturated || op.younger >= usize::from(l) {
                         awaited_regs.extend(op.writes.iter().copied());
                     }
@@ -387,7 +540,7 @@ fn sink_waits_in_blocks(
                 let Item::Instr(next) = item else {
                     break;
                 };
-                if next.mnemonic == "s_waitcnt" {
+                if protected.contains(&scan) || next.mnemonic == "s_waitcnt" {
                     break;
                 }
                 let Some(next_spec) = lookup_op(&next.mnemonic, next.has_lds_mod()) else {
@@ -398,32 +551,27 @@ fn sink_waits_in_blocks(
                 {
                     break;
                 }
-                // Register independence does not exclude an aliasing memory write.
-                if waits_smem
-                    && matches!(next_spec.class, OpClass::VmemStore | OpClass::ScratchStore)
+                if next_spec.class == OpClass::Barrier
+                    && awaited_mem.iter().any(|m| {
+                        m.kind == alias::MemKind::LdsDma || m.space == alias::AddressSpace::Lds
+                    })
                 {
                     break;
                 }
-                if (waits_lds_dma || waits_ds)
-                    && matches!(
-                        next_spec.class,
-                        OpClass::DsRead | OpClass::DsWrite | OpClass::VmemLdsDma | OpClass::Barrier
-                    )
-                {
-                    break;
-                }
-                if waits_vm_store
-                    && matches!(
-                        next_spec.class,
-                        OpClass::VmemLoad
-                            | OpClass::VmemStore
-                            | OpClass::VmemLdsDma
-                            | OpClass::ScratchLoad
-                            | OpClass::ScratchStore
-                            | OpClass::Smem
-                    )
-                {
-                    break;
+                let next_local = scan - block.start;
+                if let Some(next_mem) = block_mems.get(next_local).and_then(|m| m.as_ref()) {
+                    let mut blocked = false;
+                    for am in &awaited_mem {
+                        stats.alias_queries += 1;
+                        if alias::may_alias(am, next_mem) == alias::AliasResult::MayAlias {
+                            blocked = true;
+                            break;
+                        }
+                        stats.no_alias_proven += 1;
+                    }
+                    if blocked {
+                        break;
+                    }
                 }
                 let (next_w, next_r) = physical_rw_sets(next, Some(next_spec.class));
                 if next_w
@@ -461,6 +609,7 @@ fn merge_adjacent_waits(
     target: Target,
     stats: &mut WaitOptStats,
 ) -> Result<bool, String> {
+    let protected = clause_protected(items);
     let mut changed = false;
     let mut pos = 0usize;
     while pos + 1 < items.len() {
@@ -468,6 +617,10 @@ fn merge_adjacent_waits(
             pos += 1;
             continue;
         };
+        if protected.contains(&pos) {
+            pos += 1;
+            continue;
+        }
         if explicit_vm_lgkm_wait(first).is_none() {
             pos += 1;
             continue;
@@ -475,7 +628,11 @@ fn merge_adjacent_waits(
         let mut end = pos + 1;
         while end < items.len() {
             match &items[end] {
-                Item::Instr(ins) if explicit_vm_lgkm_wait(ins).is_some() => end += 1,
+                Item::Instr(ins)
+                    if !protected.contains(&end) && explicit_vm_lgkm_wait(ins).is_some() =>
+                {
+                    end += 1
+                }
                 _ => break,
             }
         }
@@ -667,5 +824,196 @@ mod tests {
         );
         assert!(!res.assembly.contains("vmcnt(0)"), "{}", res.assembly);
         assert_eq!(res.stats.waits_eliminated, 1);
+    }
+
+    #[test]
+    fn alias_analysis_proves_kernarg_scratch_and_disjoint_offsets() {
+        // Kernarg s_load is read-only and does not alias global buffer_store.
+        let asm = "\
+            s_load_dword s4, s[0:1], 0x0\n\
+            s_waitcnt lgkmcnt(0)\n\
+            buffer_store_dword v1, v0, s[8:11], 0 offen\n\
+            v_add_u32 v2, s4, v0\n\
+            s_endpgm\n";
+        let res = optimize_asm_waits(asm, Target::Gfx942).unwrap();
+        let lines: Vec<_> = res.assembly.lines().collect();
+        let st_pos = lines
+            .iter()
+            .position(|l| l.contains("buffer_store_dword"))
+            .unwrap();
+        let wait_pos = lines.iter().position(|l| l.contains("lgkmcnt(0)")).unwrap();
+        assert!(
+            st_pos < wait_pos,
+            "kernarg wait should sink past global store:\n{}",
+            res.assembly
+        );
+        assert!(res.stats.no_alias_proven >= 1);
+
+        // Disjoint LDS offsets on same base register prove NoAlias; overlapping offsets MayAlias.
+        let parsed = parse_asm(
+            "ds_read_b32 v1, v0 offset:0\n\
+             ds_write_b32 v0, v2 offset:64\n\
+             ds_read_b32 v3, v0 offset:64\n",
+        )
+        .unwrap();
+        let instrs: Vec<_> = parsed
+            .iter()
+            .filter_map(|it| match it {
+                AsmItem::Instruction(ins) => Some(ins),
+                _ => None,
+            })
+            .collect();
+        let mems = alias::analyze_block_memory(&instrs, true);
+        assert_eq!(
+            alias::may_alias(mems[0].as_ref().unwrap(), mems[1].as_ref().unwrap()),
+            alias::AliasResult::NoAlias
+        );
+        assert_eq!(
+            alias::may_alias(mems[1].as_ref().unwrap(), mems[2].as_ref().unwrap()),
+            alias::AliasResult::MayAlias
+        );
+    }
+
+    #[test]
+    fn dag_scheduler_hoists_loads_shrinks_nops_and_preserves_scc() {
+        let asm = "\
+            v_add_f32 v3, v2, v2\n\
+            v_mul_f32 v4, v2, v2\n\
+            buffer_load_dword v1, v0, s[4:7], 0 offen\n\
+            s_waitcnt vmcnt(0)\n\
+            v_mov_b32 v5, v1\n\
+            s_nop 5\n\
+            v_mov_b32_dpp v6, v5 dpp_ctrl:0xb1 row_mask:0xf bank_mask:0xf\n\
+            s_endpgm\n";
+        let res = optimize_binary_asm(asm, Target::Gfx942).unwrap();
+        assert!(res.stats.load_slots_hoisted >= 2, "{:?}", res.stats);
+        assert!(res.stats.nops_shrunk >= 1, "{:?}", res.stats);
+        assert!(res.stats.nop_wait_states_saved >= 4, "{:?}", res.stats);
+        let eq = equiv::verify_asm_equivalence(asm, &res.assembly, Target::Gfx942).unwrap();
+        assert!(eq.verified && eq.reordered_ops >= 2, "{eq:?}");
+        assert!(res.assembly.contains("s_nop 1"), "{}", res.assembly);
+
+        // Implicit SCC hazard between s_add_u32 and s_addc_u32 must never be inverted.
+        let scc_asm = "\
+            s_add_u32 s8, s4, s5\n\
+            s_addc_u32 s9, s6, 0\n\
+            s_endpgm\n";
+        let scc_swapped = "\
+            s_addc_u32 s9, s6, 0\n\
+            s_add_u32 s8, s4, s5\n\
+            s_endpgm\n";
+        assert!(equiv::verify_asm_equivalence(scc_asm, scc_swapped, Target::Gfx942).is_err());
+    }
+
+    #[test]
+    fn conditional_branch_wait_moves_into_needed_arm() {
+        let asm = "\
+            buffer_load_dword v1, v0, s[4:7], 0 offen\n\
+            s_waitcnt vmcnt(0)\n\
+            s_cbranch_scc1 .Lwait\n\
+            v_add_f32 v3, v2, v2\n\
+            v_add_f32 v4, v1, v3\n\
+            s_branch .Ldone\n\
+.Lwait:\n\
+            s_waitcnt vmcnt(0)\n\
+            v_add_f32 v4, v1, v2\n\
+.Ldone:\n\
+            s_endpgm\n";
+        let mut items = Vec::new();
+        for item in parse_asm(asm).unwrap() {
+            match item {
+                AsmItem::Label { name, .. } => items.push(Item::Label(name)),
+                AsmItem::Instruction(ins) => items.push(Item::Instr(ins)),
+                AsmItem::Directive { .. } => {}
+            }
+        }
+        let mut stats = WaitOptStats::default();
+        assert!(binary::move_across_branches(&mut items, Target::Gfx942, &mut stats).unwrap());
+        assert_eq!(stats.branch_waits_moved, 1, "{stats:?}");
+        let out = render_items(&items);
+        let lines: Vec<_> = out.lines().collect();
+        let br = lines
+            .iter()
+            .position(|l| l.contains("s_cbranch_scc1"))
+            .unwrap();
+        let wait = lines.iter().position(|l| l.contains("vmcnt(0)")).unwrap();
+        let use_pos = lines
+            .iter()
+            .position(|l| l.contains("v_add_f32 v4, v1, v3"))
+            .unwrap();
+        assert!(br < wait && wait < use_pos, "{out}");
+        equiv::verify_asm_equivalence(asm, &out, Target::Gfx942).unwrap();
+        // End-to-end optimizer also reduces waits cleanly and preserves equivalence.
+        let res = optimize_binary_asm(asm, Target::Gfx942).unwrap();
+        assert_eq!(res.stats.after_waits, 1);
+        equiv::verify_asm_equivalence(asm, &res.assembly, Target::Gfx942).unwrap();
+    }
+
+    #[test]
+    fn register_pressure_and_metrics_track_peak_and_occupancy() {
+        let asm = "\
+            buffer_load_dword v1, v0, s[4:7], 0 offen\n\
+            v_add_f32 v2, v0, v0\n\
+            s_waitcnt vmcnt(0)\n\
+            v_add_f32 v3, v1, v2\n\
+            s_endpgm\n";
+        let m = metrics::analyze_asm_metrics(asm, Target::Gfx942).unwrap();
+        assert_eq!(m.vmem_loads, 1);
+        assert_eq!(m.waits, 1);
+        assert_eq!(m.load_to_wait_alu_slots, 1);
+        assert!(m.pressure.peak_live_vgprs >= 2, "{:?}", m.pressure);
+        assert_eq!(m.pressure.estimated_waves_per_simd, 8);
+    }
+
+    #[test]
+    fn equivalence_verifier_rejects_inverted_raw_and_alias_edges() {
+        let orig = "\
+            buffer_load_dword v1, v0, s[4:7], 0 offen\n\
+            s_waitcnt vmcnt(0)\n\
+            v_add_f32 v2, v1, v0\n\
+            s_endpgm\n";
+        let bad_raw = "\
+            v_add_f32 v2, v1, v0\n\
+            buffer_load_dword v1, v0, s[4:7], 0 offen\n\
+            s_waitcnt vmcnt(0)\n\
+            s_endpgm\n";
+        assert!(equiv::verify_asm_equivalence(orig, bad_raw, Target::Gfx942).is_err());
+
+        let alias_orig = "\
+            ds_write_b32 v0, v1 offset:0\n\
+            s_waitcnt lgkmcnt(0)\n\
+            ds_read_b32 v2, v0 offset:0\n\
+            s_waitcnt lgkmcnt(0)\n\
+            s_endpgm\n";
+        let alias_bad = "\
+            ds_read_b32 v2, v0 offset:0\n\
+            s_waitcnt lgkmcnt(0)\n\
+            ds_write_b32 v0, v1 offset:0\n\
+            s_waitcnt lgkmcnt(0)\n\
+            s_endpgm\n";
+        assert!(equiv::verify_asm_equivalence(alias_orig, alias_bad, Target::Gfx942).is_err());
+    }
+
+    #[test]
+    fn s_clause_bundle_is_preserved_while_surrounding_code_optimizes() {
+        let asm = "\
+            s_nop 0\n\
+            s_clause 1\n\
+            buffer_load_dword v1, v0, s[4:7], 0 offen\n\
+            buffer_load_dword v2, v0, s[8:11], 0 offen\n\
+            v_add_f32 v3, v7, v7\n\
+            v_mul_f32 v4, v8, v8\n\
+            buffer_load_dword v5, v0, s[4:7], 0 offen\n\
+            s_waitcnt vmcnt(0)\n\
+            v_add_f32 v6, v1, v2\n\
+            v_add_f32 v9, v6, v5\n\
+            s_endpgm\n";
+        let res = optimize_binary_asm(asm, Target::Gfx942).unwrap();
+        let lines: Vec<_> = res.assembly.lines().collect();
+        let idx = lines.iter().position(|l| *l == "s_clause 1").unwrap();
+        assert_eq!(lines[idx + 1], "buffer_load_dword v1, v0, s[4:7], 0 offen");
+        assert_eq!(lines[idx + 2], "buffer_load_dword v2, v0, s[8:11], 0 offen");
+        assert!(res.stats.nops_removed >= 1, "{:?}", res.stats);
+        equiv::verify_asm_equivalence(asm, &res.assembly, Target::Gfx942).unwrap();
     }
 }

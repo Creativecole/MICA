@@ -256,6 +256,8 @@ pub(crate) struct InFlightOp {
     pub(crate) class: OpClass,
     /// Physical registers written by this pending load (empty for stores / LDS DMAs).
     pub(crate) writes: Vec<PhysReg>,
+    /// Index of producer instruction inside `Flow::instrs`.
+    pub(crate) producer_idx: usize,
     /// Producer instruction line/offset for crisp error reporting.
     pub(crate) producer_line: usize,
     pub(crate) producer_offset: Option<u64>,
@@ -303,7 +305,7 @@ pub(crate) fn analyze_asm_queues(
             }
             in_q[i] = st.clone();
 
-            step_asm_queue(&flow.instrs[i], &mut st, max_vm, max_lgkm);
+            step_asm_queue(&flow.instrs[i], i, &mut st, max_vm, max_lgkm);
             if st != out_q[i] {
                 out_q[i] = st;
                 changed = true;
@@ -324,7 +326,11 @@ pub fn verify_asm_waits(asm_text: &str, target: Target) -> Vec<Diag> {
         Ok(f) => f,
         Err(msg) => return vec![flow_error(msg)],
     };
-    let in_q = match analyze_asm_queues(&flow, target) {
+    verify_flow_waits(&flow, target)
+}
+
+pub(crate) fn verify_flow_waits(flow: &crate::flow::Flow, target: Target) -> Vec<Diag> {
+    let in_q = match analyze_asm_queues(flow, target) {
         Ok(q) => q,
         Err(msg) => return vec![flow_error(msg)],
     };
@@ -446,10 +452,7 @@ fn flow_error(message: String) -> Diag {
 }
 fn merge_asm_queue(dst: &mut Vec<InFlightOp>, src: &[InFlightOp]) {
     for item in src {
-        if let Some(old) = dst
-            .iter_mut()
-            .find(|x| x.producer_line == item.producer_line)
-        {
+        if let Some(old) = dst.iter_mut().find(|x| x.producer_idx == item.producer_idx) {
             old.younger = old.younger.min(item.younger);
         } else {
             dst.push(item.clone());
@@ -457,7 +460,13 @@ fn merge_asm_queue(dst: &mut Vec<InFlightOp>, src: &[InFlightOp]) {
     }
 }
 
-fn step_asm_queue(ins: &ParsedInstruction, st: &mut AsmQueueState, max_vm: usize, max_lgkm: usize) {
+fn step_asm_queue(
+    ins: &ParsedInstruction,
+    producer_idx: usize,
+    st: &mut AsmQueueState,
+    max_vm: usize,
+    max_lgkm: usize,
+) {
     if ins.mnemonic == "s_waitcnt" {
         let (vm, lgkm, _) = ins.wait_counts();
         if let Some(v) = vm.filter(|&v| usize::from(v) < max_vm) {
@@ -483,6 +492,7 @@ fn step_asm_queue(ins: &ParsedInstruction, st: &mut AsmQueueState, max_vm: usize
         younger: 0,
         class: spec.class,
         writes,
+        producer_idx,
         producer_line: ins.line,
         producer_offset: ins.byte_offset,
         producer_text: ins.text.clone(),
@@ -500,7 +510,7 @@ fn step_asm_queue(ins: &ParsedInstruction, st: &mut AsmQueueState, max_vm: usize
         }
         // A loop can issue the same producer again before its previous issue
         // retires. Deduplication loses the queue depth until a full drain.
-        if old.younger >= cap || old.producer_line == op.producer_line {
+        if old.younger >= cap || old.producer_idx == op.producer_idx {
             *saturated = true;
             return false;
         }

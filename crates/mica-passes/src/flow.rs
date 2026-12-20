@@ -7,20 +7,26 @@ use std::collections::HashMap;
 pub(crate) struct Flow {
     pub instrs: Vec<ParsedInstruction>,
     pub preds: Vec<Vec<usize>>,
+    pub succs: Vec<Vec<usize>>,
     pub reachable: Vec<bool>,
 }
 
 pub(crate) fn flow(text: &str) -> Result<Flow, String> {
+    let parsed = parse_asm(text).map_err(|e| e.to_string())?;
+    flow_from_items(&parsed)
+}
+
+pub(crate) fn flow_from_items(items: &[AsmItem]) -> Result<Flow, String> {
     let mut instrs = Vec::new();
     let mut labels = HashMap::new();
-    for item in parse_asm(text).map_err(|e| e.to_string())? {
+    for item in items {
         match item {
             AsmItem::Label { name, line } => {
                 if labels.insert(name.clone(), instrs.len()).is_some() {
                     return Err(format!("line {line}: duplicate label {name}"));
                 }
             }
-            AsmItem::Instruction(ins) => instrs.push(ins),
+            AsmItem::Instruction(ins) => instrs.push(ins.clone()),
             _ => {}
         }
     }
@@ -70,6 +76,7 @@ pub(crate) fn flow(text: &str) -> Result<Flow, String> {
     Ok(Flow {
         instrs,
         preds,
+        succs,
         reachable,
     })
 }

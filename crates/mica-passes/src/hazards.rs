@@ -205,6 +205,11 @@ pub fn audit_asm_hazards_for_target(asm_text: &str, target: Target) -> Vec<Diag>
     let Ok(flow) = crate::flow::flow(asm_text) else {
         return Vec::new();
     };
+    audit_flow_hazards(&flow, target)
+}
+
+/// Check physical dependencies directly on an already-constructed CFG flow.
+pub(crate) fn audit_flow_hazards(flow: &crate::flow::Flow, target: Target) -> Vec<Diag> {
     let sites: Vec<_> = flow
         .instrs
         .iter()
@@ -258,6 +263,98 @@ pub fn audit_asm_hazards_for_target(asm_text: &str, target: Target) -> Vec<Diag>
         }
     }
     diags
+}
+
+/// Incremental wait-state hazard model for fast local `s_nop` deletion/shrinking checks.
+pub(crate) struct HazardModel<'a> {
+    flow: &'a crate::flow::Flow,
+    sites: Vec<Site>,
+    consumers: Vec<(HashSet<RegKey>, HashSet<RegKey>, HashSet<RegKey>)>,
+    specs: Vec<Option<&'static OpSpec>>,
+}
+
+impl<'a> HazardModel<'a> {
+    pub(crate) fn new(flow: &'a crate::flow::Flow) -> Self {
+        let mut sites = Vec::with_capacity(flow.instrs.len());
+        let mut consumers = Vec::with_capacity(flow.instrs.len());
+        let mut specs = Vec::with_capacity(flow.instrs.len());
+        for ins in &flow.instrs {
+            let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
+            let (reads, writes, ab, c) = asm_reg_sets(ins, spec);
+            let mut events = Vec::new();
+            record_producer(&mut events, Some(ins.line), spec, &writes, &ins.text);
+            sites.push(Site {
+                events,
+                step: asm_wait_states(ins, spec),
+                barrier: spec.is_some_and(|s| s.class == OpClass::Barrier),
+                padding: 0,
+            });
+            consumers.push((reads, ab, c));
+            specs.push(spec);
+        }
+        Self {
+            flow,
+            sites,
+            consumers,
+            specs,
+        }
+    }
+
+    pub(crate) fn set_step(&mut self, idx: usize, step: u32) {
+        self.sites[idx].step = step;
+    }
+
+    /// Returns true if all reachable consumers within 16 wait states after `idx` remain clean.
+    pub(crate) fn check_local_window(&self, idx: usize, target: Target) -> bool {
+        if !self.flow.reachable[idx] {
+            return true;
+        }
+        let mut work = vec![(idx, 0u32)];
+        let mut best = std::collections::HashMap::<usize, u32>::new();
+        while let Some((at, elapsed)) = work.pop() {
+            if self.sites[at].barrier {
+                continue;
+            }
+            let next_elapsed = elapsed + self.sites[at].step + self.sites[at].padding;
+            if next_elapsed > 16 {
+                continue;
+            }
+            for &succ in &self.flow.succs[at] {
+                if !self.flow.reachable[succ] || best.get(&succ).is_some_and(|&v| v <= next_elapsed)
+                {
+                    continue;
+                }
+                best.insert(succ, next_elapsed);
+                work.push((succ, next_elapsed));
+            }
+        }
+        for consumer in best.into_keys() {
+            if self.sites[consumer].barrier {
+                continue;
+            }
+            let hist = history(
+                &self.sites,
+                &self.flow.preds,
+                &self.flow.reachable,
+                consumer,
+            );
+            let (reads, ab, c) = &self.consumers[consumer];
+            if check_consumer_need(
+                &hist,
+                &self.flow.instrs[consumer].mnemonic,
+                self.specs[consumer],
+                target,
+                reads,
+                ab,
+                c,
+            )
+            .is_some()
+            {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// Manual wait-state rules evaluated along one executed wave path.
