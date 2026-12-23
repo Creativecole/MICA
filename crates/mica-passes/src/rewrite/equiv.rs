@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use mica_isa::{
-    asm::{ParsedInstruction, ParsedOperand},
+    asm::{ParsedInstruction, ParsedMod, ParsedOperand},
     lookup_op, parse_asm, AsmItem, OpClass, Target,
 };
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,8 @@ struct NormBlock {
     ops: Vec<ParsedInstruction>,
     norm_text: Vec<String>,
     succs: Vec<usize>,
+    ds_write_pending: Vec<bool>,
+    dma_pending: Vec<bool>,
 }
 
 fn is_sync(ins: &ParsedInstruction) -> bool {
@@ -57,20 +59,105 @@ fn is_terminator(ins: &ParsedInstruction) -> bool {
     )
 }
 
+fn strip_comment(text: &str) -> &str {
+    text.split("//").next().unwrap_or(text).trim()
+}
+
+fn extract_clause_bundles(asm_text: &str) -> Result<Vec<(i64, Vec<String>)>, String> {
+    let items = parse_asm(asm_text).map_err(|e| e.to_string())?;
+    let instrs: Vec<ParsedInstruction> = items
+        .into_iter()
+        .filter_map(|it| match it {
+            AsmItem::Instruction(ins) => Some(ins),
+            _ => None,
+        })
+        .collect();
+    let mut bundles = Vec::new();
+    for (i, ins) in instrs.iter().enumerate() {
+        if ins.mnemonic == "s_clause" {
+            let count = match ins.operands.first() {
+                Some(ParsedOperand::Int(n)) if *n >= 0 => *n,
+                _ => return Err(format!("invalid s_clause operand in `{}`", ins.text)),
+            };
+            let take_n = (count as usize) + 1;
+            let body: Vec<String> = instrs
+                .iter()
+                .skip(i + 1)
+                .take(take_n)
+                .map(|b| strip_comment(&b.text).to_owned())
+                .collect();
+            if body.len() != take_n {
+                return Err(format!(
+                    "truncated s_clause {count} bundle at end of kernel"
+                ));
+            }
+            bundles.push((count, body));
+        }
+    }
+    Ok(bundles)
+}
+
+fn has_raw_or_exp_wait(ins: &ParsedInstruction) -> bool {
+    if ins.mnemonic != "s_waitcnt" {
+        return false;
+    }
+    if !ins.operands.is_empty() || ins.mods.is_empty() {
+        return true;
+    }
+    ins.mods.iter().any(|m| match m {
+        ParsedMod::WaitCount { counter, .. } => counter == "expcnt",
+        _ => true,
+    })
+}
+
+fn wait_drains_vm0(ins: &ParsedInstruction) -> bool {
+    ins.mnemonic == "s_waitcnt"
+        && (ins.operands.first() == Some(&ParsedOperand::Int(0))
+            || ins.mods.iter().any(
+                |m| matches!(m, ParsedMod::WaitCount { counter, value: 0 } if counter == "vmcnt"),
+            ))
+}
+
+fn wait_drains_lgkm0(ins: &ParsedInstruction) -> bool {
+    ins.mnemonic == "s_waitcnt"
+        && (ins.operands.first() == Some(&ParsedOperand::Int(0))
+            || ins.mods.iter().any(
+                |m| matches!(m, ParsedMod::WaitCount { counter, value: 0 } if counter == "lgkmcnt"),
+            ))
+}
+
+fn extract_special_waits(asm_text: &str) -> Result<Vec<String>, String> {
+    let items = parse_asm(asm_text).map_err(|e| e.to_string())?;
+    let mut special_waits = Vec::new();
+    for item in items {
+        let AsmItem::Instruction(ins) = item else {
+            continue;
+        };
+        if has_raw_or_exp_wait(&ins) {
+            special_waits.push(strip_comment(&ins.text).to_owned());
+        }
+    }
+    Ok(special_waits)
+}
+
 fn parse_normalized_cfg(
     asm_text: &str,
 ) -> Result<(Vec<NormBlock>, Vec<ParsedInstruction>, usize, usize), String> {
     let mut instrs: Vec<ParsedInstruction> = Vec::new();
     let mut labels: HashMap<String, usize> = HashMap::new();
+    let mut waits_before_pos: HashMap<usize, Vec<(bool, bool)>> = HashMap::new();
+    let mut waits_after_pos: HashMap<usize, Vec<(bool, bool)>> = HashMap::new();
     let mut waits = 0usize;
     let mut nops = 0usize;
     let mut ended = false;
+    let mut at_label = false;
 
     for item in parse_asm(asm_text).map_err(|e| e.to_string())? {
         match item {
             AsmItem::Directive { .. } => continue,
             AsmItem::Label { name, .. } => {
                 labels.insert(name, instrs.len());
+                at_label = true;
             }
             AsmItem::Instruction(ins) => {
                 if ins.mnemonic == "s_code_end" && ended {
@@ -78,12 +165,27 @@ fn parse_normalized_cfg(
                 }
                 if ins.mnemonic == "s_waitcnt" {
                     waits += 1;
+                    let drain = (wait_drains_lgkm0(&ins), wait_drains_vm0(&ins));
+                    let at_new_block =
+                        instrs.is_empty() || at_label || instrs.last().is_some_and(is_terminator);
+                    if at_new_block {
+                        waits_before_pos
+                            .entry(instrs.len())
+                            .or_default()
+                            .push(drain);
+                    } else {
+                        waits_after_pos
+                            .entry(instrs.len() - 1)
+                            .or_default()
+                            .push(drain);
+                    }
                     continue;
                 }
                 if ins.mnemonic == "s_nop" {
                     nops += 1;
                     continue;
                 }
+                at_label = false;
                 ended = ins.mnemonic == "s_endpgm";
                 instrs.push(ins);
             }
@@ -120,35 +222,27 @@ fn parse_normalized_cfg(
         let mut succs = Vec::new();
         let mut norm_text = Vec::with_capacity(ops.len());
         for (k, ins) in ops.iter().enumerate() {
-            let text = if let Some(ParsedOperand::Symbol(sym)) = ins.operands.first() {
-                if lookup_op(&ins.mnemonic, ins.has_lds_mod())
-                    .is_some_and(|op| op.class == OpClass::Branch)
-                {
-                    let &dest_pos = labels
-                        .get(sym)
-                        .ok_or_else(|| format!("unresolved branch target `{sym}`"))?;
-                    let &dest_bid = pos_to_block
-                        .get(&dest_pos)
-                        .ok_or_else(|| format!("branch target `{sym}` not on block start"))?;
-                    if k + 1 == ops.len() {
-                        succs.push(dest_bid);
-                    }
-                    format!("{} @B{dest_bid}", ins.mnemonic)
-                } else {
-                    ins.text
-                        .split("//")
-                        .next()
-                        .unwrap_or(&ins.text)
-                        .trim()
-                        .to_owned()
+            let is_branch = lookup_op(&ins.mnemonic, ins.has_lds_mod())
+                .is_some_and(|op| op.class == OpClass::Branch);
+            let text = if is_branch {
+                let Some(ParsedOperand::Symbol(sym)) = ins.operands.first() else {
+                    return Err(format!(
+                        "unsupported non-symbolic or indirect branch `{}`",
+                        ins.text
+                    ));
+                };
+                let &dest_pos = labels
+                    .get(sym)
+                    .ok_or_else(|| format!("unresolved branch target `{sym}`"))?;
+                let &dest_bid = pos_to_block
+                    .get(&dest_pos)
+                    .ok_or_else(|| format!("branch target `{sym}` not on block start"))?;
+                if k + 1 == ops.len() {
+                    succs.push(dest_bid);
                 }
+                format!("{} @B{dest_bid}", ins.mnemonic)
             } else {
-                ins.text
-                    .split("//")
-                    .next()
-                    .unwrap_or(&ins.text)
-                    .trim()
-                    .to_owned()
+                strip_comment(&ins.text).to_owned()
             };
             norm_text.push(text);
         }
@@ -161,11 +255,64 @@ fn parse_normalized_cfg(
                 succs.push(bid + 1);
             }
         }
+        let n_ops = ops.len();
         blocks.push(NormBlock {
             ops,
             norm_text,
             succs,
+            ds_write_pending: vec![false; n_ops],
+            dma_pending: vec![false; n_ops],
         });
+    }
+
+    // Forward OR-join dataflow tracking whether a DS write or VMEM-to-LDS DMA may be pending
+    // without an intervening draining `lgkmcnt(0)` / `vmcnt(0)` before each non-sync op.
+    let mut in_state = vec![(false, false); blocks.len()];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (bid, &s) in starts.iter().enumerate() {
+            let (mut ds_w, mut dma) = in_state[bid];
+            let block = &mut blocks[bid];
+            for (k, ins) in block.ops.iter().enumerate() {
+                let gpos = s + k;
+                if let Some(ws) = waits_before_pos.get(&gpos) {
+                    for &(d_lgkm0, d_vm0) in ws {
+                        if d_lgkm0 {
+                            ds_w = false;
+                        }
+                        if d_vm0 {
+                            dma = false;
+                        }
+                    }
+                }
+                block.ds_write_pending[k] = ds_w;
+                block.dma_pending[k] = dma;
+                match lookup_op(&ins.mnemonic, ins.has_lds_mod()).map(|o| o.class) {
+                    Some(OpClass::DsWrite) => ds_w = true,
+                    Some(OpClass::VmemLdsDma) => dma = true,
+                    _ => {}
+                }
+                if let Some(ws) = waits_after_pos.get(&gpos) {
+                    for &(d_lgkm0, d_vm0) in ws {
+                        if d_lgkm0 {
+                            ds_w = false;
+                        }
+                        if d_vm0 {
+                            dma = false;
+                        }
+                    }
+                }
+            }
+            for &succ in &block.succs {
+                let prev = in_state[succ];
+                let next = (prev.0 || ds_w, prev.1 || dma);
+                if next != prev {
+                    in_state[succ] = next;
+                    changed = true;
+                }
+            }
+        }
     }
 
     // Filter out any unexpected sync remnants.
@@ -215,6 +362,17 @@ pub fn verify_asm_equivalence(
         ));
     }
 
+    let orig_clauses = extract_clause_bundles(original_asm)?;
+    let cand_clauses = extract_clause_bundles(candidate_asm)?;
+    if orig_clauses != cand_clauses {
+        return Err("s_clause bundle contiguity or contents changed".into());
+    }
+    let orig_special_waits = extract_special_waits(original_asm)?;
+    let cand_special_waits = extract_special_waits(candidate_asm)?;
+    if orig_special_waits != cand_special_waits {
+        return Err("raw s_waitcnt immediate or expcnt wait sequence changed".into());
+    }
+
     let (oblocks, oinstrs, waits_before, nops_before) = parse_normalized_cfg(original_asm)?;
     let (cblocks, cinstrs, waits_after, nops_after) = parse_normalized_cfg(candidate_asm)?;
     if oblocks.len() != cblocks.len() {
@@ -224,6 +382,12 @@ pub fn verify_asm_equivalence(
             cblocks.len()
         ));
     }
+    let has_gpr_idx = oinstrs.iter().chain(&cinstrs).any(|ins| {
+        matches!(
+            ins.mnemonic.as_str(),
+            "s_set_gpr_idx_on" | "s_set_gpr_idx_mode"
+        )
+    });
 
     let kernarg_ok =
         alias::kernarg_base_unmodified(&oinstrs) && alias::kernarg_base_unmodified(&cinstrs);
@@ -267,11 +431,36 @@ pub fn verify_asm_equivalence(
                 ));
             };
             if cpos != opos {
+                if has_gpr_idx {
+                    return Err(format!(
+                        "block {bid} reordered op `{text}` while s_set_gpr_idx is active"
+                    ));
+                }
                 reordered_ops += 1;
             }
             orig_to_cand.push(cpos);
         }
         ops_checked += ob.ops.len();
+
+        // Reject candidates that drop or sink a draining wait across a previously protected ds_read.
+        for (opos, ins) in ob.ops.iter().enumerate() {
+            if lookup_op(&ins.mnemonic, ins.has_lds_mod()).map(|o| o.class) == Some(OpClass::DsRead)
+            {
+                let cpos = orig_to_cand[opos];
+                if !ob.ds_write_pending[opos] && cb.ds_write_pending[cpos] {
+                    return Err(
+                        "candidate executes ds_read while prior ds_write is not drained by lgkmcnt(0)"
+                            .into(),
+                    );
+                }
+                if !ob.dma_pending[opos] && cb.dma_pending[cpos] {
+                    return Err(
+                        "candidate executes ds_read while prior VMEM-to-LDS DMA is not drained by vmcnt(0)"
+                            .into(),
+                    );
+                }
+            }
+        }
 
         // Check every sound register, special-reg, fence, and memory alias edge.
         let refs: Vec<_> = ob.ops.iter().collect();
@@ -313,4 +502,64 @@ pub fn verify_asm_equivalence(
         nops_before,
         nops_after,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_original_double_buffer_overlap_but_rejects_dropped_drain() {
+        let double_buf = r#"
+            buffer_load_dwordx4 v4, s[8:11], 0 offen lds
+            s_waitcnt vmcnt(0)
+            s_barrier
+            .Lloop:
+            buffer_load_dwordx4 v5, s[8:11], 0 offen lds
+            ds_read_b32 v2, v0
+            s_waitcnt vmcnt(0) lgkmcnt(0)
+            s_barrier
+            s_sub_u32 s12, s12, 1
+            s_cmp_lg_u32 s12, 0
+            s_cbranch_scc1 .Lloop
+            s_endpgm
+        "#;
+        let rep = verify_asm_equivalence(double_buf, double_buf, Target::Gfx942)
+            .expect("double-buffered overlap already in original should be accepted");
+        assert!(rep.verified);
+
+        let drained_dma = r#"
+            buffer_load_dwordx4 v4, s[8:11], 0 offen lds
+            s_waitcnt vmcnt(0)
+            ds_read_b32 v2, v0
+            s_waitcnt lgkmcnt(0)
+            s_endpgm
+        "#;
+        let dropped_dma = r#"
+            buffer_load_dwordx4 v4, s[8:11], 0 offen lds
+            ds_read_b32 v2, v0
+            s_waitcnt vmcnt(0) lgkmcnt(0)
+            s_endpgm
+        "#;
+        let err = verify_asm_equivalence(drained_dma, dropped_dma, Target::Gfx942)
+            .expect_err("dropping vmcnt(0) before ds_read must fail");
+        assert!(err.contains("VMEM-to-LDS DMA"), "unexpected error: {err}");
+
+        let drained_ds = r#"
+            ds_write_b32 v0, v1
+            s_waitcnt lgkmcnt(0)
+            ds_read_b32 v2, v0
+            s_waitcnt lgkmcnt(0)
+            s_endpgm
+        "#;
+        let dropped_ds = r#"
+            ds_write_b32 v0, v1
+            ds_read_b32 v2, v0
+            s_waitcnt lgkmcnt(0)
+            s_endpgm
+        "#;
+        let err2 = verify_asm_equivalence(drained_ds, dropped_ds, Target::Gfx942)
+            .expect_err("dropping lgkmcnt(0) before ds_read must fail");
+        assert!(err2.contains("prior ds_write"), "unexpected error: {err2}");
+    }
 }

@@ -10,8 +10,6 @@
 //!
 //! Insertion never reorders instructions; it inserts minimal `s_nop N` padding only where needed.
 
-use std::collections::HashSet;
-
 use mica_ir::{Diag, DiagKind, Instr, Operand, Program, RegFile, Severity, Snapshot};
 use mica_isa::{
     asm::{ParsedInstruction, ParsedOperand, RegFile as AsmRegFile},
@@ -20,18 +18,75 @@ use mica_isa::{
     OpClass, OpSpec, Target,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum RegKey {
-    Phys(RegFile, u16),
-    M0,
-    Vcc,
-    Exec,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RegMask {
+    s: [u64; 2],
+    v: [u64; 4],
+    a: [u64; 4],
+    special: u8,
+}
+
+impl RegMask {
+    const M0: u8 = 1 << 0;
+    const VCC: u8 = 1 << 1;
+    const EXEC: u8 = 1 << 2;
+
+    #[inline]
+    fn insert_phys(&mut self, file: RegFile, idx: u16) {
+        let i = usize::from(idx);
+        match file {
+            RegFile::S if i < 128 => self.s[i / 64] |= 1u64 << (i % 64),
+            RegFile::V if i < 256 => self.v[i / 64] |= 1u64 << (i % 64),
+            RegFile::A if i < 256 => self.a[i / 64] |= 1u64 << (i % 64),
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn insert_special(&mut self, bit: u8) {
+        self.special |= bit;
+    }
+
+    #[inline]
+    fn has_special(&self, bit: u8) -> bool {
+        (self.special & bit) != 0
+    }
+
+    #[inline]
+    fn has_any_v(&self) -> bool {
+        (self.v[0] | self.v[1] | self.v[2] | self.v[3]) != 0
+    }
+
+    #[inline]
+    fn intersects(&self, other: &Self) -> bool {
+        ((self.special & other.special) != 0)
+            || ((self.s[0] & other.s[0]) | (self.s[1] & other.s[1])) != 0
+            || ((self.v[0] & other.v[0])
+                | (self.v[1] & other.v[1])
+                | (self.v[2] & other.v[2])
+                | (self.v[3] & other.v[3]))
+                != 0
+            || ((self.a[0] & other.a[0])
+                | (self.a[1] & other.a[1])
+                | (self.a[2] & other.a[2])
+                | (self.a[3] & other.a[3]))
+                != 0
+    }
+
+    #[inline]
+    fn intersects_v(&self, other: &Self) -> bool {
+        ((self.v[0] & other.v[0])
+            | (self.v[1] & other.v[1])
+            | (self.v[2] & other.v[2])
+            | (self.v[3] & other.v[3]))
+            != 0
+    }
 }
 
 #[derive(Clone, Debug)]
 struct ProducerEvent {
     kind: ProducerKind,
-    written: HashSet<RegKey>,
+    written: RegMask,
     states_elapsed: u32,
     producer_text: String,
     producer_line: Option<usize>,
@@ -202,10 +257,87 @@ pub fn audit_asm_hazards(asm_text: &str) -> Vec<Diag> {
 
 /// Check physical dependencies with the target's matrix wait rules.
 pub fn audit_asm_hazards_for_target(asm_text: &str, target: Target) -> Vec<Diag> {
-    let Ok(flow) = crate::flow::flow(asm_text) else {
-        return Vec::new();
+    let flow = match crate::flow::flow(asm_text) {
+        Ok(f) => f,
+        Err(msg) => {
+            return vec![Diag {
+                severity: Severity::Error,
+                kind: DiagKind::DataflowError,
+                instr_index: None,
+                byte_offset: None,
+                line: None,
+                instr_text: String::new(),
+                message: msg,
+            }];
+        }
     };
     audit_flow_hazards(&flow, target)
+}
+
+/// Fast zero-string-allocation boolean hazard check for binary rewrite loops.
+pub(crate) fn audit_flow_hazards_clean(flow: &crate::flow::Flow, target: Target) -> bool {
+    let n = flow.instrs.len();
+    let mut events_at: Vec<Vec<(ProducerKind, RegMask)>> = Vec::with_capacity(n);
+    let mut steps: Vec<u32> = Vec::with_capacity(n);
+    let mut barriers: Vec<bool> = Vec::with_capacity(n);
+    let mut consumers: Vec<(RegMask, RegMask, RegMask, Option<&'static OpSpec>)> =
+        Vec::with_capacity(n);
+
+    for ins in &flow.instrs {
+        let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
+        let (reads, writes, ab, c) = asm_reg_sets(ins, spec);
+        let mut ev = Vec::new();
+        record_producer_compact(&mut ev, spec, writes);
+        events_at.push(ev);
+        steps.push(asm_wait_states(ins, spec));
+        barriers.push(spec.is_some_and(|s| s.class == OpClass::Barrier));
+        consumers.push((reads, ab, c, spec));
+    }
+
+    let mut work: Vec<(usize, u32)> = Vec::with_capacity(32);
+    let mut best: Vec<(usize, u32)> = Vec::with_capacity(32);
+
+    for i in 0..n {
+        if !flow.reachable[i] || barriers[i] {
+            continue;
+        }
+        let (reads, ab, c, spec) = &consumers[i];
+        let mnemonic = flow.instrs[i].mnemonic.as_str();
+        work.clear();
+        best.clear();
+        work.push((i, 0u32));
+        while let Some((at, elapsed)) = work.pop() {
+            for &p in &flow.preds[at] {
+                if !flow.reachable[p] || barriers[p] {
+                    continue;
+                }
+                if let Some(entry) = best.iter_mut().find(|(idx, _)| *idx == p) {
+                    if entry.1 <= elapsed {
+                        continue;
+                    }
+                    entry.1 = elapsed;
+                } else {
+                    best.push((p, elapsed));
+                }
+                let next = elapsed + steps[p];
+                if next <= 16 {
+                    work.push((p, next));
+                }
+            }
+        }
+        for &(p, elapsed) in &best {
+            for &(kind, written) in &events_at[p] {
+                if producer_deficits(
+                    kind, &written, elapsed, mnemonic, *spec, target, reads, ab, c,
+                )
+                .is_some()
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Check physical dependencies directly on an already-constructed CFG flow.
@@ -269,7 +401,7 @@ pub(crate) fn audit_flow_hazards(flow: &crate::flow::Flow, target: Target) -> Ve
 pub(crate) struct HazardModel<'a> {
     flow: &'a crate::flow::Flow,
     sites: Vec<Site>,
-    consumers: Vec<(HashSet<RegKey>, HashSet<RegKey>, HashSet<RegKey>)>,
+    consumers: Vec<(RegMask, RegMask, RegMask)>,
     specs: Vec<Option<&'static OpSpec>>,
 }
 
@@ -385,19 +517,108 @@ impl DynamicHazards {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn producer_deficits(
+    kind: ProducerKind,
+    written: &RegMask,
+    states_elapsed: u32,
+    mnemonic: &str,
+    spec: Option<&OpSpec>,
+    target: Target,
+    reads: &RegMask,
+    mfma_ab: &RegMask,
+    mfma_c: &RegMask,
+) -> Option<(u32, &'static str)> {
+    let check = |need: u32, rule: &'static str| -> Option<(u32, &'static str)> {
+        (need > states_elapsed).then(|| (need - states_elapsed, rule))
+    };
+    match kind {
+        ProducerKind::SaluM0 => {
+            if spec.is_some_and(|s| s.reads_m0) {
+                return check(1, "SALU_WRITE_M0_TO_LDS_DMA");
+            }
+        }
+        ProducerKind::ValuVgpr => {
+            let mut worst: Option<(u32, &'static str)> = None;
+            let mut upd = |cand: Option<(u32, &'static str)>| {
+                if let Some(c) = cand {
+                    if worst.is_none_or(|w| c.0 > w.0) {
+                        worst = Some(c);
+                    }
+                }
+            };
+            if matches!(
+                mica_isa::op::normalize_mnemonic(mnemonic),
+                "v_readfirstlane_b32" | "v_readlane_b32"
+            ) && reads.intersects(written)
+            {
+                upd(check(1, "VALU_WRITE_VGPR_TO_READLANE"));
+            }
+            if is_dpp_mnemonic(mnemonic) && reads.intersects(written) {
+                upd(check(2, "VALU_WRITE_VGPR_TO_DPP"));
+            }
+            if spec.is_some_and(|s| s.is_mfma()) && reads.intersects_v(written) {
+                upd(check(2, "VALU_WRITE_VGPR_TO_MFMA"));
+            }
+            return worst;
+        }
+        ProducerKind::ValuVcc => {
+            if matches!(mnemonic, "s_cbranch_vccz" | "s_cbranch_vccnz") {
+                return check(1, "VALU_WRITE_VCC_TO_BRANCH");
+            }
+        }
+        ProducerKind::ValuExec => {
+            if matches!(mnemonic, "s_cbranch_execz" | "s_cbranch_execnz") {
+                return check(4, "VALU_WRITE_EXEC_TO_BRANCH");
+            }
+        }
+        ProducerKind::Mfma(matrix) => {
+            let (valu, ab, c) = matrix.matrix_waits(target);
+            if let Some(cspec) = spec.filter(|s| s.is_mfma()) {
+                let mut worst: Option<(u32, &'static str)> = None;
+                if mfma_ab.intersects(written) {
+                    worst = check(ab, "MFMA_RAW_TO_MFMA_AB");
+                }
+                if (cspec.mfma_passes != matrix.mfma_passes || mfma_c != written)
+                    && mfma_c.intersects(written)
+                {
+                    if let Some(cand) = check(c, "MFMA_RAW_TO_MFMA_C") {
+                        if worst.is_none_or(|w| cand.0 > w.0) {
+                            worst = Some(cand);
+                        }
+                    }
+                }
+                return worst;
+            } else if reads.intersects(written) {
+                return check(valu, "MFMA_RAW_TO_VALU");
+            }
+        }
+    }
+    None
+}
+
 fn check_consumer_need(
     history: &[ProducerEvent],
     mnemonic: &str,
     spec: Option<&OpSpec>,
     target: Target,
-    reads: &HashSet<RegKey>,
-    mfma_ab: &HashSet<RegKey>,
-    mfma_c: &HashSet<RegKey>,
+    reads: &RegMask,
+    mfma_ab: &RegMask,
+    mfma_c: &RegMask,
 ) -> Option<(u32, &'static str, String)> {
     let mut worst: Option<(u32, &'static str, String)> = None;
-    let mut consider = |need: u32, rule: &'static str, prod: &ProducerEvent| {
-        if need > prod.states_elapsed {
-            let deficit = need - prod.states_elapsed;
+    for prod in history {
+        if let Some((deficit, rule)) = producer_deficits(
+            prod.kind,
+            &prod.written,
+            prod.states_elapsed,
+            mnemonic,
+            spec,
+            target,
+            reads,
+            mfma_ab,
+            mfma_c,
+        ) {
             if worst.as_ref().is_none_or(|(w, _, _)| deficit > *w) {
                 let loc = match prod.producer_line {
                     Some(ln) => format!("{} (line {ln})", prod.producer_text),
@@ -406,66 +627,14 @@ fn check_consumer_need(
                 worst = Some((deficit, rule, loc));
             }
         }
-    };
-
-    for prod in history {
-        match prod.kind {
-            ProducerKind::SaluM0 => {
-                if spec.is_some_and(|s| s.reads_m0) {
-                    consider(1, "SALU_WRITE_M0_TO_LDS_DMA", prod);
-                }
-            }
-            ProducerKind::ValuVgpr => {
-                if matches!(
-                    mica_isa::op::normalize_mnemonic(mnemonic),
-                    "v_readfirstlane_b32" | "v_readlane_b32"
-                ) && reads.iter().any(|r| prod.written.contains(r))
-                {
-                    consider(1, "VALU_WRITE_VGPR_TO_READLANE", prod);
-                }
-                if is_dpp_mnemonic(mnemonic) && reads.iter().any(|r| prod.written.contains(r)) {
-                    consider(2, "VALU_WRITE_VGPR_TO_DPP", prod);
-                }
-                if spec.is_some_and(|s| s.is_mfma())
-                    && reads.iter().any(|r| {
-                        matches!(r, RegKey::Phys(RegFile::V, _)) && prod.written.contains(r)
-                    })
-                {
-                    consider(2, "VALU_WRITE_VGPR_TO_MFMA", prod);
-                }
-            }
-            ProducerKind::ValuVcc => {
-                if matches!(mnemonic, "s_cbranch_vccz" | "s_cbranch_vccnz") {
-                    consider(1, "VALU_WRITE_VCC_TO_BRANCH", prod);
-                }
-            }
-            ProducerKind::ValuExec => {
-                if matches!(mnemonic, "s_cbranch_execz" | "s_cbranch_execnz") {
-                    consider(4, "VALU_WRITE_EXEC_TO_BRANCH", prod);
-                }
-            }
-            ProducerKind::Mfma(matrix) => {
-                let (valu, ab, c) = matrix.matrix_waits(target);
-                if let Some(cspec) = spec.filter(|s| s.is_mfma()) {
-                    if mfma_ab.iter().any(|r| prod.written.contains(r)) {
-                        consider(ab, "MFMA_RAW_TO_MFMA_AB", prod);
-                    }
-                    // Forwarding requires the entire accumulator range to match.
-                    if (cspec.mfma_passes != matrix.mfma_passes || mfma_c != &prod.written)
-                        && mfma_c.iter().any(|r| prod.written.contains(r))
-                    {
-                        consider(c, "MFMA_RAW_TO_MFMA_C", prod);
-                    }
-                } else if reads.iter().any(|r| prod.written.contains(r)) {
-                    consider(valu, "MFMA_RAW_TO_VALU", prod);
-                }
-            }
-        }
     }
     worst
 }
 
 fn instruction_wait_states(ins: &Instr, spec: Option<&OpSpec>) -> u32 {
+    if ins.mnemonic == "s_clause" {
+        return 0;
+    }
     if ins.mnemonic == "s_nop" {
         let imm = ins
             .srcs
@@ -486,6 +655,9 @@ fn instruction_wait_states(ins: &Instr, spec: Option<&OpSpec>) -> u32 {
 }
 
 fn asm_wait_states(ins: &ParsedInstruction, spec: Option<&OpSpec>) -> u32 {
+    if ins.mnemonic == "s_clause" {
+        return 0;
+    }
     if ins.mnemonic == "s_nop" {
         let imm = ins
             .operands
@@ -505,37 +677,60 @@ fn asm_wait_states(ins: &ParsedInstruction, spec: Option<&OpSpec>) -> u32 {
     1
 }
 
+fn record_producer_compact(
+    out: &mut Vec<(ProducerKind, RegMask)>,
+    spec: Option<&OpSpec>,
+    writes: RegMask,
+) {
+    let Some(s) = spec else { return };
+    match s.class {
+        OpClass::Salu if writes.has_special(RegMask::M0) => {
+            out.push((ProducerKind::SaluM0, writes))
+        }
+        OpClass::Mfma => out.push((ProducerKind::Mfma(*s), writes)),
+        OpClass::Valu => {
+            if writes.has_special(RegMask::VCC) {
+                out.push((ProducerKind::ValuVcc, writes));
+            }
+            if writes.has_special(RegMask::EXEC) {
+                out.push((ProducerKind::ValuExec, writes));
+            }
+            if writes.has_any_v() {
+                out.push((ProducerKind::ValuVgpr, writes));
+            }
+        }
+        _ => {}
+    }
+}
+
 fn record_producer(
     history: &mut Vec<ProducerEvent>,
     line: Option<usize>,
     spec: Option<&OpSpec>,
-    writes: &HashSet<RegKey>,
+    writes: &RegMask,
     text: &str,
 ) {
     let Some(s) = spec else { return };
     let mut push = |kind| {
         history.push(ProducerEvent {
             kind,
-            written: writes.clone(),
+            written: *writes,
             states_elapsed: 0,
             producer_text: text.to_owned(),
             producer_line: line,
         })
     };
     match s.class {
-        OpClass::Salu if writes.contains(&RegKey::M0) => push(ProducerKind::SaluM0),
+        OpClass::Salu if writes.has_special(RegMask::M0) => push(ProducerKind::SaluM0),
         OpClass::Mfma => push(ProducerKind::Mfma(*s)),
         OpClass::Valu => {
-            if writes.contains(&RegKey::Vcc) {
+            if writes.has_special(RegMask::VCC) {
                 push(ProducerKind::ValuVcc)
             }
-            if writes.contains(&RegKey::Exec) {
+            if writes.has_special(RegMask::EXEC) {
                 push(ProducerKind::ValuExec)
             }
-            if writes
-                .iter()
-                .any(|k| matches!(k, RegKey::Phys(RegFile::V, _)))
-            {
+            if writes.has_any_v() {
                 push(ProducerKind::ValuVgpr)
             }
         }
@@ -543,22 +738,48 @@ fn record_producer(
     }
 }
 
-fn ir_reg_sets(
-    ins: &Instr,
-    spec: Option<&OpSpec>,
-) -> (
-    HashSet<RegKey>,
-    HashSet<RegKey>,
-    HashSet<RegKey>,
-    HashSet<RegKey>,
-) {
-    let mut reads = HashSet::new();
-    let mut writes = HashSet::new();
-    let mut mfma_ab = HashSet::new();
-    let mut mfma_c = HashSet::new();
+fn is_rmw_hz_mnemonic(mnem: &str) -> bool {
+    let base = mnem
+        .strip_suffix("_e64")
+        .or_else(|| mnem.strip_suffix("_e32"))
+        .unwrap_or(mnem);
+    mnem.starts_with("s_addk_")
+        || mnem.starts_with("s_mulk_")
+        || mnem.starts_with("s_cmov_")
+        || mnem.starts_with("v_fmac_")
+        || mnem.starts_with("v_mac_")
+        || mnem.starts_with("v_pk_fmac_")
+        || mnem.starts_with("v_dot")
+        || mnem.starts_with("v_cvt_pk_fp8_")
+        || mnem.starts_with("v_cvt_pk_bf8_")
+        || base == "v_writelane_b32"
+        || mnem.contains("_d16")
+}
+
+fn ir_reg_sets(ins: &Instr, spec: Option<&OpSpec>) -> (RegMask, RegMask, RegMask, RegMask) {
+    let mut reads = RegMask::default();
+    let mut writes = RegMask::default();
+    let mut mfma_ab = RegMask::default();
+    let mut mfma_c = RegMask::default();
+    let mnem = ins.mnemonic.as_str();
+    let is_rmw = is_rmw_hz_mnemonic(mnem);
 
     for op in &ins.dsts {
         add_ir_op(op, &mut writes);
+        if is_rmw {
+            add_ir_op(op, &mut reads);
+        }
+    }
+    if mnem.starts_with("v_cmpx_") {
+        writes.insert_special(RegMask::EXEC);
+    }
+    if (mnem.starts_with("v_cmp_") && ins.dsts.is_empty())
+        || matches!(
+            mica_isa::op::normalize_mnemonic(mnem),
+            "v_add_co_u32" | "v_sub_co_u32" | "v_addc_co_u32" | "v_subb_co_u32"
+        ) && ins.dsts.len() == 1
+    {
+        writes.insert_special(RegMask::VCC);
     }
     if spec.is_some_and(|s| s.is_mfma()) {
         for (i, op) in ins.srcs.iter().enumerate() {
@@ -577,23 +798,17 @@ fn ir_reg_sets(
     (reads, writes, mfma_ab, mfma_c)
 }
 
-fn add_ir_op(op: &Operand, out: &mut HashSet<RegKey>) {
+fn add_ir_op(op: &Operand, out: &mut RegMask) {
     match op {
         Operand::Phys { file, start, count } => {
             for k in 0..*count {
-                out.insert(RegKey::Phys(*file, start + k));
+                out.insert_phys(*file, start + k);
             }
         }
         Operand::Named(n) => match n.as_str() {
-            "m0" => {
-                out.insert(RegKey::M0);
-            }
-            "vcc" | "vcc_lo" | "vcc_hi" => {
-                out.insert(RegKey::Vcc);
-            }
-            "exec" | "exec_lo" | "exec_hi" => {
-                out.insert(RegKey::Exec);
-            }
+            "m0" => out.insert_special(RegMask::M0),
+            "vcc" | "vcc_lo" | "vcc_hi" => out.insert_special(RegMask::VCC),
+            "exec" | "exec_lo" | "exec_hi" => out.insert_special(RegMask::EXEC),
             _ => {}
         },
         _ => {}
@@ -603,16 +818,16 @@ fn add_ir_op(op: &Operand, out: &mut HashSet<RegKey>) {
 fn asm_reg_sets(
     ins: &ParsedInstruction,
     spec: Option<&OpSpec>,
-) -> (
-    HashSet<RegKey>,
-    HashSet<RegKey>,
-    HashSet<RegKey>,
-    HashSet<RegKey>,
-) {
-    let mut reads = HashSet::new();
-    let mut writes = HashSet::new();
-    let mut mfma_ab = HashSet::new();
-    let mut mfma_c = HashSet::new();
+) -> (RegMask, RegMask, RegMask, RegMask) {
+    let mut reads = RegMask::default();
+    let mut writes = RegMask::default();
+    let mut mfma_ab = RegMask::default();
+    let mut mfma_c = RegMask::default();
+    let mnem = ins.mnemonic.as_str();
+    let base = mnem
+        .strip_suffix("_e64")
+        .or_else(|| mnem.strip_suffix("_e32"))
+        .unwrap_or(mnem);
 
     match spec.map(|s| s.class) {
         Some(
@@ -639,11 +854,53 @@ fn asm_reg_sets(
             OpClass::Branch | OpClass::Wait | OpClass::Barrier | OpClass::Nop | OpClass::Endpgm,
         ) => {}
         _ => {
-            if let Some(op0) = ins.operands.first() {
-                add_asm_op(op0, &mut writes);
+            let is_swap = matches!(
+                base,
+                "v_swap_b32" | "v_permlane16_swap_b32" | "v_permlane32_swap_b32"
+            );
+            let is_rmw = is_rmw_hz_mnemonic(mnem);
+            let has_sdst = (mnem == "v_add_co_u32_e64" && ins.operands.len() == 4)
+                || (mnem == "v_addc_co_u32_e64" && ins.operands.len() == 5)
+                || (mnem == "v_sub_co_u32_e64" && ins.operands.len() == 4)
+                || (mnem == "v_subb_co_u32_e64" && ins.operands.len() == 5);
+            if is_swap {
+                for op in ins.operands.iter().take(2) {
+                    add_asm_op(op, &mut writes);
+                    add_asm_op(op, &mut reads);
+                }
+                for op in ins.operands.iter().skip(2) {
+                    add_asm_op(op, &mut reads);
+                }
+            } else {
+                if let Some(op0) = ins.operands.first() {
+                    add_asm_op(op0, &mut writes);
+                    if is_rmw {
+                        add_asm_op(op0, &mut reads);
+                    }
+                }
+                if has_sdst {
+                    if let Some(op1) = ins.operands.get(1) {
+                        add_asm_op(op1, &mut writes);
+                    }
+                    for op in ins.operands.iter().skip(2) {
+                        add_asm_op(op, &mut reads);
+                    }
+                } else {
+                    for op in ins.operands.iter().skip(1) {
+                        add_asm_op(op, &mut reads);
+                    }
+                }
             }
-            for op in ins.operands.iter().skip(1) {
-                add_asm_op(op, &mut reads);
+            if mnem.starts_with("v_cmpx_") {
+                writes.insert_special(RegMask::EXEC);
+            }
+            if (mnem.starts_with("v_cmp_") && ins.operands.len() == 2)
+                || (matches!(
+                    base,
+                    "v_add_co_u32" | "v_sub_co_u32" | "v_addc_co_u32" | "v_subb_co_u32"
+                ) && ins.operands.len() == 3)
+            {
+                writes.insert_special(RegMask::VCC);
             }
         }
     }
@@ -651,7 +908,7 @@ fn asm_reg_sets(
     (reads, writes, mfma_ab, mfma_c)
 }
 
-fn add_asm_op(op: &ParsedOperand, out: &mut HashSet<RegKey>) {
+fn add_asm_op(op: &ParsedOperand, out: &mut RegMask) {
     match op {
         ParsedOperand::Reg { file, start, count } => {
             let rf = match file {
@@ -660,19 +917,13 @@ fn add_asm_op(op: &ParsedOperand, out: &mut HashSet<RegKey>) {
                 AsmRegFile::A => RegFile::A,
             };
             for k in 0..*count {
-                out.insert(RegKey::Phys(rf, start + k));
+                out.insert_phys(rf, start + k);
             }
         }
         ParsedOperand::Named(n) => match n.as_str() {
-            "m0" => {
-                out.insert(RegKey::M0);
-            }
-            "vcc" | "vcc_lo" | "vcc_hi" => {
-                out.insert(RegKey::Vcc);
-            }
-            "exec" | "exec_lo" | "exec_hi" => {
-                out.insert(RegKey::Exec);
-            }
+            "m0" => out.insert_special(RegMask::M0),
+            "vcc" | "vcc_lo" | "vcc_hi" => out.insert_special(RegMask::VCC),
+            "exec" | "exec_lo" | "exec_hi" => out.insert_special(RegMask::EXEC),
             _ => {}
         },
         _ => {}

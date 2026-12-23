@@ -57,12 +57,55 @@ pub(super) fn relax_waits_in_blocks(
 
     let mut changed = false;
     let mut instr_idx = 0usize;
+    let mut item_to_instr = vec![None; items.len()];
+    for (p, it) in items.iter().enumerate() {
+        if matches!(it, Item::Instr(_)) {
+            item_to_instr[p] = Some(instr_idx);
+            instr_idx += 1;
+        }
+    }
+    let has_later_lds_hazard = |slice: &[Item]| -> bool {
+        for it in slice {
+            let Item::Instr(next) = it else { break };
+            if next.mnemonic == "s_waitcnt" {
+                if let Some((_, Some(0))) = explicit_vm_lgkm_wait(next) {
+                    return false;
+                }
+            }
+            let spec = lookup_op(&next.mnemonic, next.has_lds_mod());
+            match spec.map(|s| s.class) {
+                Some(OpClass::Barrier | OpClass::Branch | OpClass::Endpgm) => return true,
+                Some(OpClass::DsWrite | OpClass::VmemLdsDma) => return true,
+                _ => {}
+            }
+        }
+        false
+    };
+    let has_later_vm_store = |slice: &[Item]| -> bool {
+        for it in slice {
+            let Item::Instr(next) = it else { break };
+            if next.mnemonic == "s_waitcnt" {
+                if let Some((Some(0), _)) = explicit_vm_lgkm_wait(next) {
+                    return false;
+                }
+            }
+            let spec = lookup_op(&next.mnemonic, next.has_lds_mod());
+            match spec.map(|s| s.class) {
+                Some(OpClass::Barrier | OpClass::Branch | OpClass::Endpgm) => return true,
+                Some(OpClass::VmemStore | OpClass::ScratchStore) => return true,
+                _ => {}
+            }
+        }
+        false
+    };
+
     for pos in 0..items.len() {
+        let Some(cur) = item_to_instr[pos] else {
+            continue;
+        };
         let Item::Instr(ins) = &items[pos] else {
             continue;
         };
-        let cur = instr_idx;
-        instr_idx += 1;
         if protected.contains(&pos) {
             continue;
         }
@@ -73,7 +116,7 @@ pub(super) fn relax_waits_in_blocks(
         let mut best_vm = vm;
         let mut best_lgkm = lgkm;
 
-        // Only relax `vmcnt` when no store or LDS DMA is in flight (so memory ordering stays strict).
+        // Only relax `vmcnt` when no store or LDS DMA is in flight and no store follows a pending load.
         if let Some(v) = vm {
             let side_fx = st.vm.iter().any(|op| {
                 matches!(
@@ -81,41 +124,68 @@ pub(super) fn relax_waits_in_blocks(
                     OpClass::VmemLdsDma | OpClass::VmemStore | OpClass::ScratchStore
                 )
             });
-            if !st.vm_saturated && !side_fx && st.vm.len() > usize::from(v) + 1 {
+            let war_risk = st.vm.iter().any(|op| op.class == OpClass::VmemLoad)
+                && has_later_vm_store(&items[pos + 1..]);
+            if !st.vm_saturated && !side_fx && !war_risk && st.vm.len() > usize::from(v) + 1 {
                 let top = (st.vm.len() - 1).min(usize::from(max_vm)) as u8;
-                for cand in (v + 1..=top).rev() {
-                    let Some(text) = format_wait(Some(cand), best_lgkm) else {
+                let saved = items[pos].clone();
+                let mut lo = v;
+                let mut hi = top;
+                while lo < hi {
+                    let mid = lo + (hi - lo).div_ceil(2);
+                    let Some(text) = format_wait(Some(mid), best_lgkm) else {
+                        hi = mid - 1;
                         continue;
                     };
-                    let saved = items[pos].clone();
                     items[pos] = Item::Instr(parse_wait_instr(&text)?);
                     if is_verified_clean(items, target) {
-                        best_vm = Some(cand);
-                        break;
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
                     }
+                }
+                if lo > v {
+                    let text = format_wait(Some(lo), best_lgkm).unwrap();
+                    items[pos] = Item::Instr(parse_wait_instr(&text)?);
+                    best_vm = Some(lo);
+                } else {
                     items[pos] = saved;
                 }
             }
         }
 
-        // Only relax `lgkmcnt` when no unordered SMEM or DsWrite is in flight.
+        // Only relax `lgkmcnt` when no unordered SMEM/Clock or DsWrite is in flight, and no
+        // barrier/DsWrite/LDS DMA can overwrite LDS before an in-flight DsRead completes (WAR).
         if let Some(l) = lgkm {
             let side_fx = st
                 .lgkm
                 .iter()
-                .any(|op| matches!(op.class, OpClass::Smem | OpClass::DsWrite));
-            if !st.lgkm_saturated && !side_fx && st.lgkm.len() > usize::from(l) + 1 {
+                .any(|op| matches!(op.class, OpClass::Smem | OpClass::Clock | OpClass::DsWrite));
+            let war_risk = st.lgkm.iter().any(|op| op.class == OpClass::DsRead)
+                && has_later_lds_hazard(&items[pos + 1..]);
+            if !st.lgkm_saturated && !side_fx && !war_risk && st.lgkm.len() > usize::from(l) + 1 {
                 let top = (st.lgkm.len() - 1).min(usize::from(max_lgkm)) as u8;
-                for cand in (l + 1..=top).rev() {
-                    let Some(text) = format_wait(best_vm, Some(cand)) else {
+                let saved = items[pos].clone();
+                let mut lo = l;
+                let mut hi = top;
+                while lo < hi {
+                    let mid = lo + (hi - lo).div_ceil(2);
+                    let Some(text) = format_wait(best_vm, Some(mid)) else {
+                        hi = mid - 1;
                         continue;
                     };
-                    let saved = items[pos].clone();
                     items[pos] = Item::Instr(parse_wait_instr(&text)?);
                     if is_verified_clean(items, target) {
-                        best_lgkm = Some(cand);
-                        break;
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
                     }
+                }
+                if lo > l {
+                    let text = format_wait(best_vm, Some(lo)).unwrap();
+                    items[pos] = Item::Instr(parse_wait_instr(&text)?);
+                    best_lgkm = Some(lo);
+                } else {
                     items[pos] = saved;
                 }
             }
@@ -197,7 +267,12 @@ pub(super) fn move_across_branches(
         if s0 == src || s1 == src || cfg.preds[s0] != [src] || cfg.preds[s1] != [src] {
             continue;
         }
-        let side_fx = wait_has_pending_side_effect(&in_q[src], wait_spec.0, wait_spec.1);
+        if src == 0 {
+            continue;
+        }
+        // `items[i - 1]` is the wait instruction right before the branch, whose incoming queue
+        // snapshot is `in_q[src - 1]` (not `in_q[src]`, which is post-wait).
+        let side_fx = wait_has_pending_side_effect(&in_q[src - 1], wait_spec.0, wait_spec.1);
         let covers = |idx: usize| -> bool {
             let ins = &cfg.instrs[idx];
             if let Some(inner) = explicit_vm_lgkm_wait(ins) {

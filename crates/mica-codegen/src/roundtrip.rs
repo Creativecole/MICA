@@ -262,6 +262,11 @@ pub fn compact_waits(image: &[u8]) -> Result<Vec<u8>, String> {
     {
         return Err("post-pass wait or hazard diagnostics".into());
     }
+    mica_passes::rewrite::equiv::verify_asm_equivalence(
+        &original.assembly,
+        &checked.assembly,
+        original.target,
+    )?;
     let mut result = image.to_vec();
     result[original.offset..original.offset + original.encoded.len()].copy_from_slice(&code);
     Ok(result)
@@ -309,6 +314,11 @@ fn rewrite_image(
     {
         return Err("post-pass wait or hazard diagnostics".into());
     }
+    mica_passes::rewrite::equiv::verify_asm_equivalence(
+        &original.assembly,
+        &checked.assembly,
+        original.target,
+    )?;
     let mut result = image.to_vec();
     result[original.offset..original.offset + original.encoded.len()].copy_from_slice(&code);
     Ok(WaitOptArtifact {
@@ -337,16 +347,19 @@ pub fn analyze_binary(image: &[u8]) -> Result<BinaryAnalysis, String> {
         if co.kernels.len() == 1 {
             if let Some(desc) = &co.kernels[0].descriptor {
                 let wgsize = co.kernels[0].metadata.as_ref().and_then(|m| {
-                    let mica_audit::MpValue::Array(s) = m.get(".reqd_workgroup_size")? else {
-                        return None;
-                    };
-                    let x = s.first()?.as_u64()? as u32;
-                    let y = s.get(1).and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-                    let z = s.get(2).and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-                    Some(x.saturating_mul(y).saturating_mul(z))
+                    if let Some(mica_audit::MpValue::Array(s)) = m.get(".reqd_workgroup_size") {
+                        let x = s.first()?.as_u64()? as u32;
+                        let y = s.get(1).and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                        let z = s.get(2).and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                        return Some(x.saturating_mul(y).saturating_mul(z));
+                    }
+                    m.get(".max_flat_workgroup_size")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as u32)
                 });
                 mica_passes::rewrite::pressure::enrich_occupancy(
                     &mut metrics.pressure,
+                    listing.target,
                     desc.allocated_unified_vgprs,
                     desc.vgpr_split,
                     desc.agpr_count,

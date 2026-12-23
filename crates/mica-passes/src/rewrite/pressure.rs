@@ -110,25 +110,37 @@ fn round_up(val: u32, granule: u32) -> u32 {
 }
 
 fn estimate_occupancy(
+    target: Target,
     unified_vgprs: u32,
     sgprs: u32,
     lds_bytes: u32,
     wgsize: Option<u32>,
 ) -> (u32, String) {
-    // CDNA3/4 baseline: 512 unified VGPRs/SIMD, 800 SGPRs/SIMD, 64 KiB LDS/CU across 4 SIMDs, 8 waves/SIMD max.
-    let wave_cap = 8u32;
-    let vgpr_cap = 512u32
-        .checked_div(unified_vgprs)
+    let spec = target.spec();
+    let wave_cap = spec.max_waves_per_simd;
+    let vgpr_cap = spec
+        .unified_vgpr_per_simd
+        .checked_div(round_up(unified_vgprs, spec.vgpr_granule))
         .map_or(wave_cap, |v| v.min(wave_cap));
     let sgpr_cap = 800u32
-        .checked_div(sgprs)
+        .checked_div(round_up(sgprs, spec.sgpr_granule))
         .map_or(wave_cap, |v| v.min(wave_cap));
-    let lds_cap = 65_536u32
-        .checked_div(lds_bytes)
-        .map_or(wave_cap, |wg_per_cu| {
-            let waves_per_wg = wgsize.unwrap_or(256).div_ceil(64).max(1);
-            ((wg_per_cu * waves_per_wg) / 4).min(wave_cap)
-        });
+    let lds_cap = if lds_bytes == 0 {
+        wave_cap
+    } else {
+        let alloc_lds = round_up(lds_bytes, 512);
+        spec.lds_bytes_per_cu
+            .checked_div(alloc_lds)
+            .map_or(0, |wg_per_cu| {
+                let waves_per_wg = wgsize.unwrap_or(256).div_ceil(spec.wave_size).max(1);
+                let active_waves = wg_per_cu * waves_per_wg;
+                if active_waves == 0 {
+                    0
+                } else {
+                    (active_waves / spec.simds_per_cu).max(1).min(wave_cap)
+                }
+            })
+    };
     let best = vgpr_cap.min(sgpr_cap).min(lds_cap).min(wave_cap);
     let limiter = if best == wave_cap {
         "wave_limit"
@@ -145,14 +157,17 @@ fn estimate_occupancy(
 /// Computes backward CFG liveness pressure and an occupancy estimate from AMDGCN assembly.
 pub fn analyze_register_pressure(
     asm_text: &str,
-    _target: Target,
+    target: Target,
 ) -> Result<RegisterPressureReport, String> {
     let f = flow::flow(asm_text)?;
-    Ok(analyze_register_pressure_flow(&f))
+    Ok(analyze_register_pressure_flow(&f, target))
 }
 
 /// Computes backward CFG liveness pressure directly from an already-constructed `Flow`.
-pub(crate) fn analyze_register_pressure_flow(f: &flow::Flow) -> RegisterPressureReport {
+pub(crate) fn analyze_register_pressure_flow(
+    f: &flow::Flow,
+    target: Target,
+) -> RegisterPressureReport {
     let n = f.instrs.len();
     let mut defs = vec![RegBits::default(); n];
     let mut uses = vec![RegBits::default(); n];
@@ -225,9 +240,10 @@ pub(crate) fn analyze_register_pressure_flow(f: &flow::Flow) -> RegisterPressure
         peak_s = peak_s.max(live_at.count_s());
     }
 
-    let est_unified = round_up((max_v + max_a) as u32, 8);
-    let est_sgprs = round_up(max_s as u32, 8);
-    let (waves, limiter) = estimate_occupancy(est_unified, est_sgprs, 0, None);
+    let spec = target.spec();
+    let est_unified = round_up((max_v + max_a) as u32, spec.vgpr_granule);
+    let est_sgprs = round_up(max_s as u32, spec.sgpr_granule);
+    let (waves, limiter) = estimate_occupancy(target, est_unified, est_sgprs, 0, None);
 
     RegisterPressureReport {
         peak_live_vgprs: peak_v,
@@ -248,8 +264,10 @@ pub(crate) fn analyze_register_pressure_flow(f: &flow::Flow) -> RegisterPressure
 }
 
 /// Refines occupancy with allocated register counts and static LDS bytes from an ELF descriptor.
+#[allow(clippy::too_many_arguments)]
 pub fn enrich_occupancy(
     report: &mut RegisterPressureReport,
+    target: Target,
     unified_vgprs: u32,
     vgpr_split: u32,
     agpr_count: u32,
@@ -262,7 +280,7 @@ pub fn enrich_occupancy(
     report.agpr_count = Some(agpr_count);
     report.allocated_sgprs = Some(sgprs);
     report.lds_bytes = Some(lds_bytes);
-    let (waves, limiter) = estimate_occupancy(unified_vgprs, sgprs, lds_bytes, wgsize);
+    let (waves, limiter) = estimate_occupancy(target, unified_vgprs, sgprs, lds_bytes, wgsize);
     report.estimated_waves_per_simd = waves;
     report.occupancy_limiter = limiter;
 }

@@ -69,15 +69,35 @@ def test_wait_counts_repeated_loop_issues(target, store, counter):
         s_cmp_lg_u32 s8, 0
         s_cbranch_scc1 .L4
         s_waitcnt {counter}(1)
-        s_barrier
+        s_branch .L20
+.L20:
         s_waitcnt {counter}(0)
-        s_barrier
+        s_branch .L28
+.L28:
         s_waitcnt {counter}(1)
         s_endpgm"""
     image = _splice_text(_template(target), body, target)
     asm = roundtrip_co(optimize_waits(image).rebuilt).assembly
     assert asm.count(f"{counter}(1)") == 1
-    assert asm.index(f"{counter}(1)") < asm.index("s_barrier") < asm.index(f"{counter}(0)")
+    assert asm.index(f"{counter}(1)") < asm.index("s_branch") < asm.index(f"{counter}(0)")
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_rejects_unwaited_ds_write_before_barrier(target):
+    body = """ds_write_b32 v0, v1
+        s_waitcnt lgkmcnt(1)
+        s_barrier
+        s_endpgm"""
+    image = _splice_text(_template(target), body, target)
+    with pytest.raises(ValueError, match="DS write.*lgkmcnt\\(0\\)"):
+        optimize_waits(image)
+    errors = [
+        f
+        for r in audit_code_object(image, target_hint=target)
+        for f in r["findings"]
+        if f["severity"] == "Error"
+    ]
+    assert any("DS write" in f["message"] for f in errors), errors
 
 
 @pytest.mark.parametrize("target", ["gfx942", "gfx950"])
@@ -455,15 +475,33 @@ def test_verify_equivalence_cli_with_case_and_gpu_benchmark_path(tmp_path, monke
     rep = json.loads(capsys.readouterr().out)
     assert rep["verified"] and rep["cpu_differential"]["exact_bits"] is True
 
+    import struct
+    from tools import run_emu_diff as diff_mod
+
+    spec = diff_mod.make_case("vadd", "gfx942", 7)
+    expected_bytes = spec.expected.tobytes()
+    ptrs: dict[int, _FakeTensor] = {}
+    next_ptr = [0x10000]
+    corrupt_after = [False]
+
     class _FakeTensor:
         def __init__(self, arr):
-            self.arr = arr
+            self.arr = arr.copy()
+            self._ptr = next_ptr[0]
+            next_ptr[0] += 0x1000
+            ptrs[self._ptr] = self
 
         def cuda(self):
             return self
 
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return self.arr
+
         def data_ptr(self):
-            return 0x10000
+            return self._ptr
 
     class _FakeEvent:
         def __init__(self, enable_timing=True):
@@ -485,8 +523,8 @@ def test_verify_equivalence_cli_with_case_and_gpu_benchmark_path(tmp_path, monke
             pass
 
     class _FakeMod:
-        def __init__(self, *_a):
-            pass
+        def __init__(self, image, *_a):
+            self.is_cand = image == vadd_opt.rebuilt
 
         def __enter__(self):
             return self
@@ -494,8 +532,15 @@ def test_verify_equivalence_cli_with_case_and_gpu_benchmark_path(tmp_path, monke
         def __exit__(self, *_a):
             pass
 
-        def launch(self, *_a, **_kw):
-            pass
+        def launch(self, _grid, kernargs, **_kw):
+            out_ptr = struct.unpack_from("<Q", kernargs, 16)[0]
+            buf = ptrs[out_ptr].arr
+            data = bytearray(expected_bytes)
+            if self.is_cand and corrupt_after[0]:
+                data[0] ^= 0xFF
+            buf[: len(data)] = np.frombuffer(data, dtype=np.uint8)
+
+    import numpy as np
 
     fake_torch = types.SimpleNamespace(
         from_numpy=lambda arr: _FakeTensor(arr),
@@ -510,7 +555,12 @@ def test_verify_equivalence_cli_with_case_and_gpu_benchmark_path(tmp_path, monke
 
     res = benchmark_binary(vadd, vadd_opt.rebuilt, case="vadd", gpu=True)
     assert res["hardware"]["status"] == "PASS"
+    assert res["hardware"]["exact_bits"] is True
     assert res["hardware"]["speedup_x"] == 1.0
+
+    corrupt_after[0] = True
+    with pytest.raises(ValueError, match="GPU correctness check failed"):
+        benchmark_binary(vadd, vadd_opt.rebuilt, case="vadd", gpu=True)
 
 
 @pytest.mark.parametrize("alu", ["v_mov_b32 v0, v2", "v_mov_b32 v2, v1", "v_mov_b32 v1, v2"])

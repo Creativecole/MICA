@@ -82,6 +82,7 @@ fn reads_implicit_scc(mnem: &str) -> bool {
     mnem.starts_with("s_addc_")
         || mnem.starts_with("s_subb_")
         || mnem.starts_with("s_cselect_")
+        || mnem.starts_with("s_cmov_")
         || mnem.starts_with("s_cbranch_scc")
 }
 
@@ -94,7 +95,29 @@ pub(crate) fn full_rw(ins: &ParsedInstruction) -> FullRw {
         .strip_suffix("_e64")
         .or_else(|| mnem.strip_suffix("_e32"))
         .unwrap_or(mnem);
-    let (writes, reads) = physical_rw_sets(ins, class);
+    let (mut writes, mut reads) = physical_rw_sets(ins, class);
+    // Keep swap & returning-atomic rw sets exact in case physical_rw_sets is queried standalone too.
+    if matches!(
+        base,
+        "v_swap_b32" | "v_permlane16_swap_b32" | "v_permlane32_swap_b32"
+    ) {
+        for op in ins.operands.iter().take(2) {
+            if let ParsedOperand::Reg { file, start, count } = op {
+                for k in 0..*count {
+                    let pr = PhysReg {
+                        file: *file,
+                        idx: start + k,
+                    };
+                    if !writes.contains(&pr) {
+                        writes.push(pr);
+                    }
+                    if !reads.contains(&pr) {
+                        reads.push(pr);
+                    }
+                }
+            }
+        }
+    }
 
     let mut spec_reads = 0u8;
     let mut spec_writes = 0u8;
@@ -116,11 +139,15 @@ pub(crate) fn full_rw(ins: &ParsedInstruction) -> FullRw {
         || (mnem == "v_subb_co_u32_e64" && ins.operands.len() == 5);
     let is_rmw = mnem.starts_with("s_addk_")
         || mnem.starts_with("s_mulk_")
+        || mnem.starts_with("s_cmov_")
         || mnem.starts_with("v_fmac_")
         || mnem.starts_with("v_mac_")
+        || mnem.starts_with("v_pk_fmac_")
         || mnem.starts_with("v_dot")
         || mnem.starts_with("v_cvt_pk_fp8_")
-        || mnem.starts_with("v_cvt_pk_bf8_");
+        || mnem.starts_with("v_cvt_pk_bf8_")
+        || base == "v_writelane_b32"
+        || mnem.contains("_d16");
 
     for (idx, op) in ins.operands.iter().enumerate() {
         let mask = named_special(op);
@@ -217,7 +244,13 @@ pub(crate) fn full_rw(ins: &ParsedInstruction) -> FullRw {
         || mnem.starts_with("s_sendmsg")
         || matches!(
             mnem,
-            "s_code_end" | "s_clause" | "s_sleep" | "s_trap" | "s_sethalt" | "s_setkill"
+            "s_code_end"
+                | "s_clause"
+                | "s_setprio"
+                | "s_sleep"
+                | "s_trap"
+                | "s_sethalt"
+                | "s_setkill"
         )
         || base == "v_readlane_b32"
         || base == "v_writelane_b32"

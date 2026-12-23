@@ -180,28 +180,39 @@ fn check_ir_numeric_and_addr(snap: &Snapshot, opts: StaticAuditOptions, diags: &
         if opts.check_truncating_cvt {
             if ins.mnemonic == "v_rndne_f32" {
                 for op in &ins.dsts {
-                    if let Operand::Phys { file, start, .. } = op {
-                        prev_rndne.insert((*file, *start));
+                    if let Operand::Phys { file, start, count } = op {
+                        for k in 0..*count {
+                            prev_rndne.insert((*file, start + k));
+                        }
                     }
                 }
-            } else if spec.is_truncating_cvt {
-                let guarded = ins.srcs.first().is_some_and(|op| {
-                    matches!(op, Operand::Phys { file, start, .. } if prev_rndne.contains(&(*file, *start)))
-                });
-                if !guarded {
-                    diags.push(Diag {
-                        severity: Severity::Warning,
-                        kind: DiagKind::TruncatingCvt,
-                        instr_index: Some(idx),
-                        byte_offset: None,
-                        line: ins.source_line.map(|l| l as usize),
-                        instr_text: text.clone(),
-                        message: format!(
-                            "`{}` rounds toward zero (truncation), introducing systematic magnitude bias; \
-                             prefer round-to-nearest (`v_rndne_f32` or `v_cvt_pk_f16_f32`)",
-                            ins.mnemonic
-                        ),
+            } else {
+                if spec.is_truncating_cvt {
+                    let guarded = ins.srcs.first().is_some_and(|op| {
+                        matches!(op, Operand::Phys { file, start, .. } if prev_rndne.contains(&(*file, *start)))
                     });
+                    if !guarded {
+                        diags.push(Diag {
+                            severity: Severity::Warning,
+                            kind: DiagKind::TruncatingCvt,
+                            instr_index: Some(idx),
+                            byte_offset: None,
+                            line: ins.source_line.map(|l| l as usize),
+                            instr_text: text.clone(),
+                            message: format!(
+                                "`{}` rounds toward zero (truncation), introducing systematic magnitude bias; \
+                                 prefer round-to-nearest (`v_rndne_f32` or `v_cvt_pk_f16_f32`)",
+                                ins.mnemonic
+                            ),
+                        });
+                    }
+                }
+                for op in &ins.dsts {
+                    if let Operand::Phys { file, start, count } = op {
+                        for k in 0..*count {
+                            prev_rndne.remove(&(*file, start + k));
+                        }
+                    }
                 }
             }
         }
@@ -337,26 +348,41 @@ pub fn audit_asm_static(asm_text: &str, target: Target, opts: StaticAuditOptions
 
         if opts.check_truncating_cvt {
             if ins.mnemonic == "v_rndne_f32" {
-                if let Some(ParsedOperand::Reg { file, start, .. }) = ins.operands.first() {
-                    rndne_ready.insert((*file, *start));
+                if let Some(ParsedOperand::Reg { file, start, count }) = ins.operands.first() {
+                    for k in 0..*count {
+                        rndne_ready.insert((*file, start + k));
+                    }
                 }
-            } else if spec.is_truncating_cvt {
-                let guarded = ins.operands.get(1).is_some_and(|op| {
-                    matches!(op, ParsedOperand::Reg { file, start, .. } if rndne_ready.contains(&(*file, *start)))
-                });
-                if !guarded {
-                    diags.push(Diag {
-                        severity: Severity::Warning,
-                        kind: DiagKind::TruncatingCvt,
-                        instr_index: Some(idx),
-                        byte_offset: ins.byte_offset,
-                        line: Some(ins.line),
-                        instr_text: ins.text.clone(),
-                        message: format!(
-                            "`{}` rounds toward zero; verify whether round-to-nearest is required",
-                            ins.mnemonic
-                        ),
+            } else {
+                if spec.is_truncating_cvt {
+                    let guarded = ins.operands.get(1).is_some_and(|op| {
+                        matches!(op, ParsedOperand::Reg { file, start, .. } if rndne_ready.contains(&(*file, *start)))
                     });
+                    if !guarded {
+                        diags.push(Diag {
+                            severity: Severity::Warning,
+                            kind: DiagKind::TruncatingCvt,
+                            instr_index: Some(idx),
+                            byte_offset: ins.byte_offset,
+                            line: Some(ins.line),
+                            instr_text: ins.text.clone(),
+                            message: format!(
+                                "`{}` rounds toward zero; verify whether round-to-nearest is required",
+                                ins.mnemonic
+                            ),
+                        });
+                    }
+                }
+                if !matches!(
+                    spec.class,
+                    OpClass::VmemStore | OpClass::VmemLdsDma | OpClass::DsWrite | OpClass::Branch
+                ) && !ins.mnemonic.starts_with("s_cmp")
+                {
+                    if let Some(ParsedOperand::Reg { file, start, count }) = ins.operands.first() {
+                        for k in 0..*count {
+                            rndne_ready.remove(&(*file, start + k));
+                        }
+                    }
                 }
             }
         }
@@ -370,19 +396,33 @@ pub fn audit_asm_static(asm_text: &str, target: Target, opts: StaticAuditOptions
             let add = matches!(norm, "s_add_u32" | "v_add_u32" | "s_add_i32");
             let shift = matches!(
                 norm,
-                "s_lshl_b32" | "v_lshlrev_b32" | "v_add_lshl_u32" | "v_lshl_or_b32"
+                "s_lshl_b32"
+                    | "v_lshlrev_b32"
+                    | "v_add_lshl_u32"
+                    | "v_lshl_or_b32"
+                    | "v_lshl_add_u32"
+                    | "v_add3_u32"
             );
             let mut propagate = None;
             if memory || add || shift {
-                let skip = if matches!(spec.class, OpClass::VmemLdsDma)
-                    || ins.mnemonic.starts_with("global_store")
-                    || ins.mnemonic.starts_with("flat_store")
-                {
-                    0
+                let is_addr_first_store = ins.mnemonic.starts_with("global_store")
+                    || ins.mnemonic.starts_with("flat_store");
+                let addr_sources: Vec<(AsmRegFile, u16)> = if is_addr_first_store {
+                    ins.operands
+                        .first()
+                        .into_iter()
+                        .chain(ins.operands.get(2))
+                        .filter_map(reg)
+                        .collect()
                 } else {
-                    1
+                    let skip = if matches!(spec.class, OpClass::VmemLdsDma) {
+                        0
+                    } else {
+                        1
+                    };
+                    ins.operands.iter().skip(skip).filter_map(reg).collect()
                 };
-                for source in ins.operands.iter().skip(skip).filter_map(reg) {
+                for source in addr_sources {
                     let Some(&mul) = mul32_taint.get(&source) else {
                         continue;
                     };

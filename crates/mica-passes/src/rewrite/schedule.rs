@@ -164,14 +164,14 @@ pub(super) fn schedule_blocks(
     kernarg_ok: bool,
     stats: &mut WaitOptStats,
 ) -> Result<(), String> {
+    if has_gpr_idx(items) {
+        return Ok(());
+    }
     let before_flow = items_to_flow(items)?;
-    let before_pressure = pressure::analyze_register_pressure_flow(&before_flow);
+    let before_pressure = pressure::analyze_register_pressure_flow(&before_flow, target);
     let protected = clause_protected(items);
 
     for block in collect_blocks(items) {
-        if has_gpr_idx(&items[block.clone()]) {
-            continue;
-        }
         // Split basic block at fence instructions and protected `s_clause` bundles.
         let mut r_start = block.start;
         while r_start < block.end {
@@ -216,7 +216,7 @@ pub(super) fn schedule_blocks(
                         }
                     }
                     let pressure_ok = items_to_flow(items).is_ok_and(|f| {
-                        let p = pressure::analyze_register_pressure_flow(&f);
+                        let p = pressure::analyze_register_pressure_flow(&f, target);
                         p.peak_live_vgprs <= before_pressure.peak_live_vgprs
                             && p.peak_live_sgprs <= before_pressure.peak_live_sgprs
                     });
@@ -264,8 +264,11 @@ pub(super) fn fill_nop_slots(
     kernarg_ok: bool,
     stats: &mut WaitOptStats,
 ) -> Result<bool, String> {
+    if has_gpr_idx(items) {
+        return Ok(false);
+    }
     let before_flow = items_to_flow(items)?;
-    let before_pressure = pressure::analyze_register_pressure_flow(&before_flow);
+    let before_pressure = pressure::analyze_register_pressure_flow(&before_flow, target);
     let mut changed = false;
 
     let nop_positions: Vec<usize> = items
@@ -277,6 +280,14 @@ pub(super) fn fill_nop_slots(
         })
         .collect();
 
+    let mut protected = clause_protected(items);
+    let mut blocks = collect_blocks(items);
+    let mut cached_block: Option<std::ops::Range<usize>> = None;
+    let mut block_rws: Vec<dep::FullRw> = Vec::new();
+    let mut block_qs: Vec<Option<WaitQueue>> = Vec::new();
+    let mut block_mems: Vec<Option<alias::MemoryAccess>> = Vec::new();
+    let mut block_len: usize = 0;
+
     for orig_nop_pos in nop_positions.into_iter().rev() {
         let mut nop_pos = orig_nop_pos;
         if nop_pos >= items.len() {
@@ -285,7 +296,6 @@ pub(super) fn fill_nop_slots(
         let mut fills_left = 3usize;
         while fills_left > 0 {
             fills_left -= 1;
-            let protected = clause_protected(items);
             if protected.contains(&nop_pos) {
                 break;
             }
@@ -299,33 +309,33 @@ pub(super) fn fill_nop_slots(
                 break;
             };
 
-            let blocks = collect_blocks(items);
-            let Some(block) = blocks.into_iter().find(|b| b.contains(&nop_pos)) else {
+            let Some(block) = blocks.iter().find(|b| b.contains(&nop_pos)).cloned() else {
                 break;
             };
-            if has_gpr_idx(&items[block.clone()]) {
-                break;
-            }
 
-            let block_refs: Vec<&mica_isa::asm::ParsedInstruction> = items[block.clone()]
-                .iter()
-                .filter_map(|it| match it {
-                    Item::Instr(ins) => Some(ins),
-                    Item::Label(_) => None,
-                })
-                .collect();
-            let block_rws: Vec<_> = block_refs.iter().map(|ins| dep::full_rw(ins)).collect();
-            let block_qs: Vec<_> = block_refs
-                .iter()
-                .map(|ins| lookup_op(&ins.mnemonic, ins.has_lds_mod()).map(|s| s.queue))
-                .collect();
-            let block_mems = alias::analyze_block_memory(&block_refs, kernarg_ok);
+            if cached_block.as_ref() != Some(&block) {
+                let block_refs: Vec<&mica_isa::asm::ParsedInstruction> = items[block.clone()]
+                    .iter()
+                    .filter_map(|it| match it {
+                        Item::Instr(ins) => Some(ins),
+                        Item::Label(_) => None,
+                    })
+                    .collect();
+                block_len = block_refs.len();
+                block_rws = block_refs.iter().map(|ins| dep::full_rw(ins)).collect();
+                block_qs = block_refs
+                    .iter()
+                    .map(|ins| lookup_op(&ins.mnemonic, ins.has_lds_mod()).map(|s| s.queue))
+                    .collect();
+                block_mems = alias::analyze_block_memory(&block_refs, kernarg_ok);
+                cached_block = Some(block.clone());
+            }
             let p_local = nop_pos - block.start;
 
             // Search forward first (pulling independent ALU after the hazard consumer),
             // then backward (pushing independent ALU before the hazard producer).
             let mut best_cand: Option<usize> = None;
-            let fwd_hi = block_refs.len().min(p_local + 14);
+            let fwd_hi = block_len.min(p_local + 14);
             for q in (p_local + 2)..fwd_hi {
                 let gq = block.start + q;
                 if protected.contains(&gq) || block_rws[q].is_fence {
@@ -417,7 +427,7 @@ pub(super) fn fill_nop_slots(
                 break;
             };
             let pressure_ok = items_to_flow(&trial).is_ok_and(|f| {
-                let p = pressure::analyze_register_pressure_flow(&f);
+                let p = pressure::analyze_register_pressure_flow(&f, target);
                 p.peak_live_vgprs <= before_pressure.peak_live_vgprs
                     && p.peak_live_sgprs <= before_pressure.peak_live_sgprs
             });
@@ -426,6 +436,9 @@ pub(super) fn fill_nop_slots(
             }
 
             *items = trial;
+            protected = clause_protected(items);
+            blocks = collect_blocks(items);
+            cached_block = None;
             stats.hazard_slots_filled += 1;
             stats.scheduled_ops_moved += 1;
             changed = true;

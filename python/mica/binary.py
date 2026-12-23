@@ -79,6 +79,28 @@ def _dynamic_metrics(rep: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _gpu_device(target: str) -> dict[str, Any]:
+    _ensure_repo_root()
+    try:
+        from tools import mi300x_validation as val
+    except ModuleNotFoundError:
+        val = None
+    if val is not None and target == val.TARGET:
+        return val.device()
+
+    import torch
+
+    version = getattr(torch, "version", None)
+    if not getattr(version, "hip", None) or not torch.cuda.is_available():
+        raise RuntimeError("ROCm PyTorch and an AMD CDNA GPU are required for --gpu")
+    props = torch.cuda.get_device_properties(0)
+    gpu_arch = props.gcnArchName.split(":")[0]
+    if gpu_arch != target:
+        raise RuntimeError(f"GPU arch {gpu_arch} does not match binary target {target}")
+    torch.cuda.set_device(0)
+    return dict(name=props.name, arch=props.gcnArchName, torch=torch.__version__, hip=version.hip)
+
+
 def benchmark_binary(
     original: bytes,
     candidate: bytes,
@@ -133,7 +155,10 @@ def benchmark_binary(
 
     if case is not None:
         _ensure_repo_root()
-        from tools import run_emu_diff as diff_mod
+        try:
+            from tools import run_emu_diff as diff_mod
+        except ModuleNotFoundError as exc:
+            raise RuntimeError("--case requires a MICA repository checkout containing `tools/`") from exc
         import numpy as np
 
         spec = diff_mod.make_case(case, before["target"], seed)
@@ -168,7 +193,10 @@ def benchmark_binary(
         if aiter_cache is None:
             raise ValueError("--aiter-cache is required with --aiter-case")
         _ensure_repo_root()
-        from tools import run_aiter_kernels as aiter
+        try:
+            from tools import run_aiter_kernels as aiter
+        except ModuleNotFoundError as exc:
+            raise RuntimeError("--aiter-case requires a MICA repository checkout containing `tools/`") from exc
         import numpy as np
 
         dyn: dict[str, Any] = {"before": None, "after": None}
@@ -210,38 +238,58 @@ def benchmark_binary(
         }
 
     if gpu:
-        _ensure_repo_root()
-        from tools import mi300x_validation as val
+        import numpy as np
+        import torch
 
-        env = val.device()
+        env = _gpu_device(before["target"])
         if case is not None:
-            import torch
+            _ensure_repo_root()
+            from dataclasses import asdict
             from mica.roofline import alternating_median_ms
             from mica.runtime import HipModule, pack_kernargs
-            from tools import run_emu_diff as diff_mod
+            try:
+                from tools import run_emu_diff as diff_mod
+            except ModuleNotFoundError as exc:
+                raise RuntimeError("--case requires a MICA repository checkout containing `tools/`") from exc
 
             spec = diff_mod.make_case(case, before["target"], seed)
-            tensors = [
-                torch.from_numpy(a.copy()).cuda()
-                for a in (*spec.inputs, spec.output())
-            ]
-            # Validate output against CPU reference and baseline image before timing.
+            in_tensors = [torch.from_numpy(a.copy().view(np.uint8)).cuda() for a in spec.inputs]
+            out_host_ref = spec.output()
+            out_b_gpu = torch.from_numpy(out_host_ref.copy().view(np.uint8)).cuda()
+            out_a_gpu = torch.from_numpy(out_host_ref.copy().view(np.uint8)).cuda()
             stream = torch.cuda.current_stream()
-            from dataclasses import asdict
-
             arg_specs = [asdict(a) for a in spec.kernel.args.specs]
-            kernargs = pack_kernargs(
-                arg_specs,
-                {
-                    a["name"]: v
-                    for a, v in zip(arg_specs, (*tensors, *spec.scalars), strict=True)
-                },
-            )
+
+            def _pack(out_t):
+                return pack_kernargs(
+                    arg_specs,
+                    {
+                        a["name"]: v
+                        for a, v in zip(arg_specs, (*in_tensors, out_t, *spec.scalars), strict=True)
+                    },
+                )
+
+            ka_before = _pack(out_b_gpu)
+            ka_after = _pack(out_a_gpu)
             with (
                 HipModule(orig_bytes, spec.kernel.name, spec.kernel.wgsize) as m_before,
                 HipModule(cand_bytes, spec.kernel.name, spec.kernel.wgsize) as m_after,
             ):
-                def _time_module(mod: HipModule) -> float:
+                # Validate both GPU outputs against the NumPy reference and each other before timing.
+                m_before.launch(spec.grid, ka_before, stream=stream.cuda_stream)
+                m_after.launch(spec.grid, ka_after, stream=stream.cuda_stream)
+                stream.synchronize()
+                out_b_cpu = out_b_gpu.cpu().numpy().view(out_host_ref.dtype).reshape(out_host_ref.shape)
+                out_a_cpu = out_a_gpu.cpu().numpy().view(out_host_ref.dtype).reshape(out_host_ref.shape)
+                cmp_b = diff_mod.compare(out_b_cpu, spec.expected)
+                cmp_a = diff_mod.compare(out_a_cpu, spec.expected)
+                exact_bits = bool(np.array_equal(out_b_cpu.view(np.uint8), out_a_cpu.view(np.uint8)))
+                if not cmp_b["passed"] or not cmp_a["passed"] or not exact_bits:
+                    raise ValueError(
+                        f"GPU correctness check failed for `{case}`: before={cmp_b}, after={cmp_a}, exact={exact_bits}"
+                    )
+
+                def _time_module(mod: HipModule, kernargs: bytes) -> float:
                     start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
                     start.record()
                     for _ in range(20):
@@ -250,17 +298,21 @@ def benchmark_binary(
                     end.synchronize()
                     return start.elapsed_time(end) / 20.0
 
-                for mod in (m_before, m_after):
-                    for _ in range(10):
-                        mod.launch(spec.grid, kernargs, stream=stream.cuda_stream)
+                for mod, ka in ((m_before, ka_before), (m_after, ka_after)):
+                    for _ in range(25):
+                        mod.launch(spec.grid, ka, stream=stream.cuda_stream)
                 stream.synchronize()
                 times = alternating_median_ms(
-                    {"before": lambda: _time_module(m_before), "after": lambda: _time_module(m_after)}
+                    {
+                        "before": lambda: _time_module(m_before, ka_before),
+                        "after": lambda: _time_module(m_after, ka_after),
+                    }
                 )
             b_ms = times["before"]
             a_ms = times["after"]
             result["hardware"] = {
                 "status": "PASS",
+                "exact_bits": exact_bits,
                 "device": env,
                 "before_ms": b_ms,
                 "after_ms": a_ms,

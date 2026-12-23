@@ -108,30 +108,63 @@ pub(crate) fn kernarg_base_unmodified(instrs: &[ParsedInstruction]) -> bool {
     true
 }
 
+fn opaque_access(space: AddressSpace, kind: MemKind) -> MemoryAccess {
+    MemoryAccess {
+        space,
+        kind,
+        base: None,
+        ranges: Vec::new(),
+        xor_mask: 0,
+    }
+}
+
 /// Cross-block coarse space classification for ops without shared intra-block base numbering.
 pub(crate) fn classify_space(
     ins: &ParsedInstruction,
     kernarg_ok: bool,
 ) -> Option<(AddressSpace, MemKind)> {
-    let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod())?;
-    let space = match spec.class {
-        OpClass::Smem => {
-            if kernarg_ok && is_kernarg_sload(ins) {
-                AddressSpace::Kernarg
-            } else {
-                AddressSpace::Global
+    let mnem = ins.mnemonic.as_str();
+    if mnem.starts_with("ds_bpermute_")
+        || mnem.starts_with("ds_permute_")
+        || mnem.starts_with("ds_swizzle_")
+    {
+        return None;
+    }
+    let spec = lookup_op(mnem, ins.has_lds_mod())?;
+    let space = if mnem.starts_with("flat_") {
+        AddressSpace::Unknown
+    } else {
+        match spec.class {
+            OpClass::Smem => {
+                if kernarg_ok && is_kernarg_sload(ins) {
+                    AddressSpace::Kernarg
+                } else {
+                    AddressSpace::Global
+                }
             }
+            OpClass::VmemLoad | OpClass::VmemStore | OpClass::VmemLdsDma => AddressSpace::Global,
+            OpClass::DsRead | OpClass::DsWrite => AddressSpace::Lds,
+            OpClass::ScratchLoad | OpClass::ScratchStore => AddressSpace::Scratch,
+            _ => return None,
         }
-        OpClass::VmemLoad | OpClass::VmemStore | OpClass::VmemLdsDma => AddressSpace::Global,
-        OpClass::DsRead | OpClass::DsWrite => AddressSpace::Lds,
-        OpClass::ScratchLoad | OpClass::ScratchStore => AddressSpace::Scratch,
-        _ => return None,
     };
-    let kind = match spec.class {
-        OpClass::Smem | OpClass::VmemLoad | OpClass::DsRead | OpClass::ScratchLoad => MemKind::Load,
-        OpClass::VmemStore | OpClass::DsWrite | OpClass::ScratchStore => MemKind::Store,
-        OpClass::VmemLdsDma => MemKind::LdsDma,
-        _ => return None,
+    let kind = if mnem.starts_with("global_load_lds_") {
+        MemKind::LdsDma
+    } else if mnem.starts_with("s_store_")
+        || mnem.starts_with("s_buffer_store_")
+        || mnem.starts_with("s_atomic_")
+        || (mnem.starts_with("ds_") && !mnem.starts_with("ds_read"))
+    {
+        MemKind::Store
+    } else {
+        match spec.class {
+            OpClass::Smem | OpClass::VmemLoad | OpClass::DsRead | OpClass::ScratchLoad => {
+                MemKind::Load
+            }
+            OpClass::VmemStore | OpClass::DsWrite | OpClass::ScratchStore => MemKind::Store,
+            OpClass::VmemLdsDma => MemKind::LdsDma,
+            _ => return None,
+        }
     };
     Some((space, kind))
 }
@@ -150,6 +183,7 @@ fn is_kernarg_sload(ins: &ParsedInstruction) -> bool {
 
 #[derive(Clone, Copy, Debug)]
 struct SymAddr {
+    version: u32,
     base: u32,
     offset: i64,
     xor_mask: u64,
@@ -158,14 +192,22 @@ struct SymAddr {
 #[derive(Default)]
 struct BlockValueEnv {
     next_id: u32,
+    exec_narrowed: bool,
+    saved_full_exec: Option<PhysReg>,
     vals: HashMap<PhysReg, SymAddr>,
 }
 
 impl BlockValueEnv {
-    fn fresh(&mut self, r: PhysReg) -> SymAddr {
+    fn next_sym_id(&mut self) -> u32 {
         self.next_id += 1;
+        self.next_id
+    }
+
+    fn fresh(&mut self, r: PhysReg) -> SymAddr {
+        let id = self.next_sym_id();
         let sym = SymAddr {
-            base: self.next_id,
+            version: id,
+            base: id,
             offset: 0,
             xor_mask: 0,
         };
@@ -204,88 +246,171 @@ impl BlockValueEnv {
         let class = lookup_op(mnem, ins.has_lds_mod()).map(|s| s.class);
         let (writes, _) = physical_rw_sets(ins, class);
 
-        // Simple intra-block constant-offset tracking for mov/add/addk.
-        let tracked = match (base, ins.operands.as_slice()) {
-            ("v_mov_b32" | "s_mov_b32", [dst, src]) if writes.len() == 1 => {
-                self.operand_sym(src).map(|s| (dst, s))
+        // Update EXEC-narrowing state conservatively for intra-block vector tracking.
+        let is_saveexec = mnem.starts_with("s_and_saveexec_")
+            || mnem.starts_with("s_andn2_saveexec_")
+            || mnem.starts_with("s_or_saveexec_")
+            || mnem.starts_with("s_xor_saveexec_");
+        if is_saveexec {
+            if !self.exec_narrowed {
+                if let Some(ParsedOperand::Reg {
+                    file: AsmRegFile::S,
+                    start,
+                    count: 2,
+                }) = ins.operands.first()
+                {
+                    self.saved_full_exec = Some(PhysReg {
+                        file: AsmRegFile::S,
+                        idx: *start,
+                    });
+                } else {
+                    self.saved_full_exec = None;
+                }
             }
-            ("v_add_u32" | "s_add_u32", [dst, a, ParsedOperand::Int(imm)])
-                if writes.len() == 1 && (0..65536).contains(imm) =>
+            self.exec_narrowed = true;
+        } else if mnem.starts_with("v_cmpx_") {
+            self.exec_narrowed = true;
+            self.saved_full_exec = None;
+        } else if matches!(
+            ins.operands.first(),
+            Some(ParsedOperand::Named(n)) if matches!(n.as_str(), "exec" | "exec_lo" | "exec_hi")
+        ) {
+            let restored_full = mnem == "s_mov_b64"
+                && matches!(ins.operands.get(1), Some(ParsedOperand::Int(-1)))
+                || (mnem == "s_mov_b64"
+                    && self.saved_full_exec.is_some_and(|saved| {
+                        matches!(
+                            ins.operands.get(1),
+                            Some(ParsedOperand::Reg {
+                                file: AsmRegFile::S,
+                                start,
+                                count: 2,
+                            }) if *start == saved.idx
+                        )
+                    }));
+            if restored_full {
+                self.exec_narrowed = false;
+                self.saved_full_exec = None;
+            } else {
+                self.exec_narrowed = true;
+                self.saved_full_exec = None;
+            }
+        }
+        if let Some(saved) = self.saved_full_exec {
+            if writes
+                .iter()
+                .any(|w| w.file == AsmRegFile::S && (w.idx == saved.idx || w.idx == saved.idx + 1))
             {
-                self.operand_sym(a)
-                    .and_then(|s| {
-                        (s.xor_mask == 0)
-                            .then(|| s.offset.checked_add(*imm))
-                            .flatten()
-                            .map(|o| SymAddr {
+                self.saved_full_exec = None;
+            }
+        }
+
+        let has_op_mods =
+            ins.op_abs != 0 || ins.op_neg != 0 || ins.op_sext != 0 || !ins.mods.is_empty();
+        let is_vec_op = base.starts_with("v_");
+
+        // Simple intra-block constant-offset tracking for mov/add/addk/xor.
+        let tracked = if has_op_mods || (is_vec_op && self.exec_narrowed) {
+            None
+        } else {
+            match (base, ins.operands.as_slice()) {
+                ("v_mov_b32" | "s_mov_b32", [dst, src]) if writes.len() == 1 => {
+                    self.operand_sym(src).map(|s| (dst, s))
+                }
+                ("v_add_u32" | "s_add_u32", [dst, a, ParsedOperand::Int(imm)])
+                    if writes.len() == 1 && (0..65536).contains(imm) =>
+                {
+                    self.operand_sym(a)
+                        .and_then(|s| {
+                            (s.xor_mask == 0)
+                                .then(|| s.offset.checked_add(*imm))
+                                .flatten()
+                                .map(|o| {
+                                    let ver = self.next_sym_id();
+                                    SymAddr {
+                                        version: ver,
+                                        base: s.base,
+                                        offset: o,
+                                        xor_mask: 0,
+                                    }
+                                })
+                        })
+                        .map(|s| (dst, s))
+                }
+                ("v_add_u32" | "s_add_u32", [dst, ParsedOperand::Int(imm), b])
+                    if writes.len() == 1 && (0..65536).contains(imm) =>
+                {
+                    self.operand_sym(b)
+                        .and_then(|s| {
+                            (s.xor_mask == 0)
+                                .then(|| s.offset.checked_add(*imm))
+                                .flatten()
+                                .map(|o| {
+                                    let ver = self.next_sym_id();
+                                    SymAddr {
+                                        version: ver,
+                                        base: s.base,
+                                        offset: o,
+                                        xor_mask: 0,
+                                    }
+                                })
+                        })
+                        .map(|s| (dst, s))
+                }
+                ("s_addk_i32", [dst, ParsedOperand::Int(imm)])
+                    if writes.len() == 1 && (0..32768).contains(imm) =>
+                {
+                    self.operand_sym(dst)
+                        .and_then(|s| {
+                            (s.xor_mask == 0)
+                                .then(|| s.offset.checked_add(*imm))
+                                .flatten()
+                                .map(|o| {
+                                    let ver = self.next_sym_id();
+                                    SymAddr {
+                                        version: ver,
+                                        base: s.base,
+                                        offset: o,
+                                        xor_mask: 0,
+                                    }
+                                })
+                        })
+                        .map(|s| (dst, s))
+                }
+                ("v_xor_b32", [dst, a, ParsedOperand::Int(imm)])
+                    if writes.len() == 1 && *imm > 0 && *imm < 4096 =>
+                {
+                    self.operand_sym(a).map(|s| {
+                        let ver = self.next_sym_id();
+                        (
+                            dst,
+                            SymAddr {
+                                version: ver,
                                 base: s.base,
-                                offset: o,
-                                xor_mask: 0,
-                            })
+                                offset: s.offset,
+                                xor_mask: s.xor_mask | (*imm as u64),
+                            },
+                        )
                     })
-                    .map(|s| (dst, s))
-            }
-            ("v_add_u32" | "s_add_u32", [dst, ParsedOperand::Int(imm), b])
-                if writes.len() == 1 && (0..65536).contains(imm) =>
-            {
-                self.operand_sym(b)
-                    .and_then(|s| {
-                        (s.xor_mask == 0)
-                            .then(|| s.offset.checked_add(*imm))
-                            .flatten()
-                            .map(|o| SymAddr {
+                }
+                ("v_xor_b32", [dst, ParsedOperand::Int(imm), b])
+                    if writes.len() == 1 && *imm > 0 && *imm < 4096 =>
+                {
+                    self.operand_sym(b).map(|s| {
+                        let ver = self.next_sym_id();
+                        (
+                            dst,
+                            SymAddr {
+                                version: ver,
                                 base: s.base,
-                                offset: o,
-                                xor_mask: 0,
-                            })
+                                offset: s.offset,
+                                xor_mask: s.xor_mask | (*imm as u64),
+                            },
+                        )
                     })
-                    .map(|s| (dst, s))
+                }
+                _ => None,
             }
-            ("s_addk_i32", [dst, ParsedOperand::Int(imm)])
-                if writes.len() == 1 && (0..65536).contains(imm) =>
-            {
-                self.operand_sym(dst)
-                    .and_then(|s| {
-                        (s.xor_mask == 0)
-                            .then(|| s.offset.checked_add(*imm))
-                            .flatten()
-                            .map(|o| SymAddr {
-                                base: s.base,
-                                offset: o,
-                                xor_mask: 0,
-                            })
-                    })
-                    .map(|s| (dst, s))
-            }
-            ("v_xor_b32", [dst, a, ParsedOperand::Int(imm)])
-                if writes.len() == 1 && *imm > 0 && *imm < 4096 =>
-            {
-                self.operand_sym(a).map(|s| {
-                    (
-                        dst,
-                        SymAddr {
-                            base: s.base,
-                            offset: s.offset,
-                            xor_mask: s.xor_mask | (*imm as u64),
-                        },
-                    )
-                })
-            }
-            ("v_xor_b32", [dst, ParsedOperand::Int(imm), b])
-                if writes.len() == 1 && *imm > 0 && *imm < 4096 =>
-            {
-                self.operand_sym(b).map(|s| {
-                    (
-                        dst,
-                        SymAddr {
-                            base: s.base,
-                            offset: s.offset,
-                            xor_mask: s.xor_mask | (*imm as u64),
-                        },
-                    )
-                })
-            }
-            _ => None,
         };
 
         if let Some((
@@ -313,15 +438,33 @@ impl BlockValueEnv {
 }
 
 fn mem_width(mnem: &str) -> Option<u32> {
+    if mnem == "ds_read_b64_tr_b16" || mnem == "ds_read_b64_tr_b8" {
+        return Some(8);
+    }
+    if mnem == "ds_read_b96_tr_b6" {
+        return Some(12);
+    }
     if mnem.ends_with("_dwordx4") || mnem.ends_with("_b128") {
         Some(16)
+    } else if mnem.ends_with("_dwordx3") || mnem.ends_with("_b96") {
+        Some(12)
     } else if mnem.ends_with("_dwordx2") || mnem.ends_with("_b64") || mnem.ends_with("2_b32") {
         Some(8)
     } else if mnem.ends_with("_dword") || mnem.ends_with("_b32") {
         Some(4)
-    } else if mnem.ends_with("_short_d16") || mnem.ends_with("_short") || mnem.ends_with("_b16") {
+    } else if mnem.ends_with("_short_d16_hi")
+        || mnem.ends_with("_short_d16")
+        || mnem.ends_with("_ushort")
+        || mnem.ends_with("_sshort")
+        || mnem.ends_with("_short")
+        || mnem.ends_with("_b16")
+    {
         Some(2)
-    } else if mnem.ends_with("_ubyte") || mnem.ends_with("_sbyte") || mnem.ends_with("_b8") {
+    } else if mnem.ends_with("_ubyte")
+        || mnem.ends_with("_sbyte")
+        || mnem.ends_with("_byte")
+        || mnem.ends_with("_b8")
+    {
         Some(1)
     } else {
         None
@@ -355,7 +498,7 @@ fn reg_tuple_ids(env: &mut BlockValueEnv, op: &ParsedOperand) -> Option<Vec<u32>
                 file: *file,
                 idx: start + k,
             })
-            .base,
+            .version,
         );
     }
     Some(ids)
@@ -367,6 +510,15 @@ fn access_for_instr(
     kernarg_ok: bool,
 ) -> Option<MemoryAccess> {
     let (space, kind) = classify_space(ins, kernarg_ok)?;
+    Some(detailed_access(env, ins, space, kind).unwrap_or_else(|| opaque_access(space, kind)))
+}
+
+fn detailed_access(
+    env: &mut BlockValueEnv,
+    ins: &ParsedInstruction,
+    space: AddressSpace,
+    kind: MemKind,
+) -> Option<MemoryAccess> {
     let mnem = ins.mnemonic.as_str();
     let imm_off = ins.offset_mod().unwrap_or(0);
 
@@ -387,13 +539,24 @@ fn access_for_instr(
             ins.operands.first()
         }?;
         let sym = env.operand_sym(addr_op)?;
-        let ranges = if mnem.contains("2_b32") || mnem.contains("2_b64") {
+        let ranges = if mnem.contains("2st64_b32") || mnem.contains("2st64_b64") {
+            let (width, stride) = if mnem.contains("2st64_b64") {
+                (8u32, 512i64)
+            } else {
+                (4u32, 256i64)
+            };
+            let o0 = mod_int(ins, "offset0").unwrap_or(0);
+            let o1 = mod_int(ins, "offset1").unwrap_or(0);
+            let a0 = sym.offset.checked_add(o0.checked_mul(stride)?)?;
+            let a1 = sym.offset.checked_add(o1.checked_mul(stride)?)?;
+            vec![(a0, width), (a1, width)]
+        } else if mnem.contains("2_b32") || mnem.contains("2_b64") {
             let stride = if mnem.contains("2_b64") { 8i64 } else { 4i64 };
             let width = stride as u32;
-            let o0 = mod_int(ins, "offset0")?;
-            let o1 = mod_int(ins, "offset1")?;
-            let a0 = sym.offset.checked_add(o0 * stride)?;
-            let a1 = sym.offset.checked_add(o1 * stride)?;
+            let o0 = mod_int(ins, "offset0").unwrap_or(0);
+            let o1 = mod_int(ins, "offset1").unwrap_or(0);
+            let a0 = sym.offset.checked_add(o0.checked_mul(stride)?)?;
+            let a1 = sym.offset.checked_add(o1.checked_mul(stride)?)?;
             vec![(a0, width), (a1, width)]
         } else {
             let width = mem_width(mnem)?;
@@ -434,43 +597,19 @@ fn access_for_instr(
             .iter()
             .any(|m| matches!(m, ParsedMod::Flag(f) if f == "idxen"));
         let (vaddr, voff, vxor) = if offen && !idxen {
-            match env.operand_sym(vaddr_op) {
-                Some(s) => (Some(s.base), s.offset, s.xor_mask),
-                None => {
-                    return Some(MemoryAccess {
-                        space,
-                        kind,
-                        base: None,
-                        ranges: Vec::new(),
-                        xor_mask: 0,
-                    })
-                }
-            }
+            let s = env.operand_sym(vaddr_op)?;
+            (Some(s.base), s.offset, s.xor_mask)
         } else if !offen && !idxen {
             (None, 0, 0)
         } else {
-            return Some(MemoryAccess {
-                space,
-                kind,
-                base: None,
-                ranges: Vec::new(),
-                xor_mask: 0,
-            });
+            return None;
         };
         let (soff, soff_val, sxor) = match soff_op {
             ParsedOperand::Int(n) => (None, *n, 0),
-            _ => match env.operand_sym(soff_op) {
-                Some(s) => (Some(s.base), s.offset, s.xor_mask),
-                None => {
-                    return Some(MemoryAccess {
-                        space,
-                        kind,
-                        base: None,
-                        ranges: Vec::new(),
-                        xor_mask: 0,
-                    })
-                }
-            },
+            _ => {
+                let s = env.operand_sym(soff_op)?;
+                (Some(s.base), s.offset, s.xor_mask)
+            }
         };
         let total = voff.checked_add(soff_val)?.checked_add(imm_off)?;
         return Some(MemoryAccess {
@@ -483,6 +622,9 @@ fn access_for_instr(
     }
 
     if mnem.starts_with("global_") {
+        if kind == MemKind::LdsDma {
+            return None;
+        }
         let width = mem_width(mnem)?;
         let (addr_op, saddr_op) = if kind == MemKind::Load {
             (ins.operands.get(1)?, ins.operands.get(2)?)
@@ -520,18 +662,18 @@ fn access_for_instr(
         } else {
             (ins.operands.first()?, ins.operands.get(2)?)
         };
-        let (vaddr, voff) = if matches!(addr_op, ParsedOperand::Named(n) if n == "off") {
-            (None, 0)
+        let (vaddr, voff, vxor) = if matches!(addr_op, ParsedOperand::Named(n) if n == "off") {
+            (None, 0, 0)
         } else {
             let s = env.operand_sym(addr_op)?;
-            (Some(s.base), s.offset)
+            (Some(s.base), s.offset, s.xor_mask)
         };
-        let (soff, soff_val) = match soff_op {
-            ParsedOperand::Int(n) => (None, *n),
-            ParsedOperand::Named(n) if n == "off" => (None, 0),
+        let (soff, soff_val, sxor) = match soff_op {
+            ParsedOperand::Int(n) => (None, *n, 0),
+            ParsedOperand::Named(n) if n == "off" => (None, 0, 0),
             _ => {
                 let s = env.operand_sym(soff_op)?;
-                (Some(s.base), s.offset)
+                (Some(s.base), s.offset, s.xor_mask)
             }
         };
         let total = voff.checked_add(soff_val)?.checked_add(imm_off)?;
@@ -540,17 +682,11 @@ fn access_for_instr(
             kind,
             base: Some(MemBase::Scratch { vaddr, soff }),
             ranges: vec![(total, width)],
-            xor_mask: 0,
+            xor_mask: vxor | sxor,
         });
     }
 
-    Some(MemoryAccess {
-        space,
-        kind,
-        base: None,
-        ranges: Vec::new(),
-        xor_mask: 0,
-    })
+    None
 }
 
 /// Computes intra-block memory access descriptors using value-versioned base tracking.
@@ -568,30 +704,32 @@ pub(crate) fn analyze_block_memory(
 }
 
 fn ranges_disjoint(a: &[(i64, u32)], ax: u64, b: &[(i64, u32)], bx: u64) -> bool {
-    if a.is_empty() || b.is_empty() {
+    if a.is_empty() || b.is_empty() || ax > 65536 || bx > 65536 {
         return false;
     }
-    let valid = |rs: &[(i64, u32)]| rs.iter().all(|&(o, w)| (0..65536).contains(&o) && w > 0);
-    if !valid(a) || !valid(b) {
+    let ax_i = ax as i64;
+    let bx_i = bx as i64;
+    let valid = |rs: &[(i64, u32)], xm: i64| {
+        rs.iter().all(|&(o, w)| {
+            o >= 0
+                && w > 0
+                && o.checked_add(xm)
+                    .and_then(|v| v.checked_add(i64::from(w)))
+                    .is_some_and(|hi| hi <= 65536)
+        })
+    };
+    if !valid(a, ax_i) || !valid(b, bx_i) {
         return false;
     }
-    let mask = ax | bx;
     for &(oa, wa) in a {
+        // Sound interval hull: for any u and 0 <= k <= m, u - m <= (u ^ k) <= u + m.
+        let lo_a = oa - ax_i;
+        let hi_a = oa + ax_i + i64::from(wa);
         for &(ob, wb) in b {
-            if mask == 0 {
-                let ea = oa + i64::from(wa);
-                let eb = ob + i64::from(wb);
-                if oa < eb && ob < ea {
-                    return false;
-                }
-            } else {
-                // Sound high-region separation for power-of-2 XOR-swizzled double buffers.
-                let span = (mask | u64::from(wa.max(wb).saturating_sub(1)))
-                    .checked_next_power_of_two()
-                    .map_or(u64::MAX, |p| p - 1);
-                if (oa as u64 & !span) == (ob as u64 & !span) {
-                    return false;
-                }
+            let lo_b = ob - bx_i;
+            let hi_b = ob + bx_i + i64::from(wb);
+            if lo_a < hi_b && lo_b < hi_a {
+                return false;
             }
         }
     }
@@ -645,4 +783,64 @@ pub(crate) fn may_alias(a: &MemoryAccess, b: &MemoryAccess) -> AliasResult {
         return AliasResult::NoAlias;
     }
     AliasResult::MayAlias
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mica_isa::{parse_asm, AsmItem};
+
+    fn parse_instrs(src: &str) -> Vec<ParsedInstruction> {
+        parse_asm(src)
+            .unwrap()
+            .into_iter()
+            .filter_map(|it| match it {
+                AsmItem::Instruction(ins) => Some(ins),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn xor_swizzle_counterexample_must_may_alias() {
+        let ins = parse_instrs(
+            "v_xor_b32 v2, v0, 2048\n\
+             ds_write_b128 v0, v[4:7] offset:2048\n\
+             ds_read_b128 v[8:11], v2 offset:4096\n",
+        );
+        let refs: Vec<_> = ins.iter().collect();
+        let mems = analyze_block_memory(&refs, true);
+        let w = mems[1].as_ref().expect("write access");
+        let r = mems[2].as_ref().expect("read access");
+        assert_eq!(may_alias(w, r), AliasResult::MayAlias);
+    }
+
+    #[test]
+    fn ds2_omitted_offsets_and_2st64_and_base_update_remain_sound() {
+        let ins = parse_instrs(
+            "ds_write_b64 v0, v[2:3]\n\
+             ds_read2_b64 v[4:7], v0 offset1:1\n\
+             ds_read2st64_b64 v[8:11], v0 offset0:0 offset1:1\n\
+             global_store_dword v0, v1, s[4:5] offset:64\n\
+             s_add_u32 s4, s4, 64\n\
+             global_load_dword v2, v0, s[4:5] offset:0\n\
+             flat_store_dword v[6:7], v1\n\
+             s_store_dword s0, s[2:3], 0x0\n\
+             ds_add_u32 v0, v1\n",
+        );
+        let refs: Vec<_> = ins.iter().collect();
+        let mems = analyze_block_memory(&refs, false);
+        assert_eq!(
+            may_alias(mems[0].as_ref().unwrap(), mems[1].as_ref().unwrap()),
+            AliasResult::MayAlias
+        );
+        assert_eq!(mems[2].as_ref().unwrap().ranges, vec![(0, 8), (512, 8)]);
+        assert_eq!(
+            may_alias(mems[3].as_ref().unwrap(), mems[5].as_ref().unwrap()),
+            AliasResult::MayAlias
+        );
+        assert_eq!(mems[6].as_ref().unwrap().space, AddressSpace::Unknown);
+        assert_eq!(mems[7].as_ref().unwrap().kind, MemKind::Store);
+        assert_eq!(mems[8].as_ref().unwrap().kind, MemKind::Store);
+    }
 }

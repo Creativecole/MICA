@@ -31,10 +31,14 @@ struct Pending {
 struct QueueState {
     vm: Vec<Pending>,
     lgkm: Vec<Pending>,
+    vm_saturated: bool,
+    lgkm_saturated: bool,
 }
 
 impl QueueState {
     fn join_with(&mut self, other: &Self) {
+        self.vm_saturated |= other.vm_saturated;
+        self.lgkm_saturated |= other.lgkm_saturated;
         for (dst, src) in [(&mut self.vm, &other.vm), (&mut self.lgkm, &other.lgkm)] {
             for op in src {
                 if let Some(old) = dst.iter_mut().find(|v| v.tag == op.tag) {
@@ -46,11 +50,25 @@ impl QueueState {
             }
         }
     }
-    fn drain_vm(&mut self, keep: usize) {
-        self.vm.retain(|x| x.younger < keep);
+    fn drain_vm(&mut self, keep: usize, limit: usize) {
+        if keep == 0 {
+            self.vm.clear();
+            self.vm_saturated = false;
+        } else {
+            let sat = self.vm_saturated;
+            self.vm
+                .retain(|x| x.younger < keep || (sat && x.younger >= limit));
+        }
     }
-    fn drain_lgkm(&mut self, keep: usize) {
-        self.lgkm.retain(|x| x.younger < keep);
+    fn drain_lgkm(&mut self, keep: usize, limit: usize) {
+        if keep == 0 {
+            self.lgkm.clear();
+            self.lgkm_saturated = false;
+        } else {
+            let sat = self.lgkm_saturated;
+            self.lgkm
+                .retain(|x| x.younger < keep || (sat && x.younger >= limit));
+        }
     }
 }
 
@@ -82,13 +100,13 @@ pub fn lower_waits(snap: &Snapshot) -> Result<Program, Diag> {
 
             let ins = &prog.instrs[i];
             if let Some(target) = &ins.wait_directive {
-                let (vm_need, lgkm_need) = resolve_wait_target(target, &st);
+                let (vm_need, lgkm_need) = resolve_wait_target(target, &st, max_vm, max_lgkm);
                 resolved_waits[i] = Some((vm_need, lgkm_need));
                 if let Some(v) = vm_need {
-                    st.drain_vm(usize::from(v));
+                    st.drain_vm(usize::from(v), max_vm);
                 }
                 if let Some(l) = lgkm_need {
-                    st.drain_lgkm(usize::from(l));
+                    st.drain_lgkm(usize::from(l), max_lgkm);
                 }
             } else if !ins.is_label() {
                 apply_instr_to_queues(ins, &mut st, max_vm, max_lgkm);
@@ -135,7 +153,12 @@ pub fn lower_waits(snap: &Snapshot) -> Result<Program, Diag> {
     Ok(new_prog)
 }
 
-fn resolve_wait_target(target: &WaitTarget, st: &QueueState) -> (Option<u8>, Option<u8>) {
+fn resolve_wait_target(
+    target: &WaitTarget,
+    st: &QueueState,
+    max_vm: usize,
+    max_lgkm: usize,
+) -> (Option<u8>, Option<u8>) {
     match target {
         WaitTarget::Queue { counter, count } => match counter.as_str() {
             "vmcnt" => (Some(*count), None),
@@ -145,10 +168,14 @@ fn resolve_wait_target(target: &WaitTarget, st: &QueueState) -> (Option<u8>, Opt
         WaitTarget::LdsRegion(region) => {
             let vm = min_younger_for(
                 &st.vm,
+                st.vm_saturated,
+                max_vm,
                 |t| matches!(t, PendingTag::LdsRegion(r) if r == region),
             );
             let lgkm = min_younger_for(
                 &st.lgkm,
+                st.lgkm_saturated,
+                max_lgkm,
                 |t| matches!(t, PendingTag::LdsRegion(r) if r == region),
             );
             (vm, lgkm)
@@ -157,10 +184,14 @@ fn resolve_wait_target(target: &WaitTarget, st: &QueueState) -> (Option<u8>, Opt
             let set: HashSet<ValId> = vals.iter().copied().collect();
             let vm = min_younger_for(
                 &st.vm,
+                st.vm_saturated,
+                max_vm,
                 |t| matches!(t, PendingTag::Value(v) if set.contains(v)),
             );
             let lgkm = min_younger_for(
                 &st.lgkm,
+                st.lgkm_saturated,
+                max_lgkm,
                 |t| matches!(t, PendingTag::Value(v) if set.contains(v)),
             );
             (vm, lgkm)
@@ -168,11 +199,25 @@ fn resolve_wait_target(target: &WaitTarget, st: &QueueState) -> (Option<u8>, Opt
     }
 }
 
-fn min_younger_for(q: &[Pending], pred: impl Fn(&PendingTag) -> bool) -> Option<u8> {
-    q.iter()
-        .filter(|x| pred(&x.tag))
-        .map(|x| x.younger as u8)
-        .min()
+fn min_younger_for(
+    q: &[Pending],
+    saturated: bool,
+    limit: usize,
+    pred: impl Fn(&PendingTag) -> bool,
+) -> Option<u8> {
+    let mut found = None;
+    for x in q {
+        if pred(&x.tag) {
+            let y = if x.younger >= limit {
+                let _ = saturated;
+                0
+            } else {
+                x.younger as u8
+            };
+            found = Some(found.map_or(y, |old: u8| old.min(y)));
+        }
+    }
+    found
 }
 
 fn apply_instr_to_queues(ins: &Instr, st: &mut QueueState, max_vm: usize, max_lgkm: usize) {
@@ -180,8 +225,8 @@ fn apply_instr_to_queues(ins: &Instr, st: &mut QueueState, max_vm: usize, max_lg
         for m in &ins.mods {
             if let InstrMod::WaitCnt { counter, value } = m {
                 match counter.as_str() {
-                    "vmcnt" => st.drain_vm(usize::from(*value)),
-                    "lgkmcnt" => st.drain_lgkm(usize::from(*value)),
+                    "vmcnt" => st.drain_vm(usize::from(*value), max_vm),
+                    "lgkmcnt" => st.drain_lgkm(usize::from(*value), max_lgkm),
                     _ => {}
                 }
             }
@@ -205,18 +250,22 @@ fn apply_instr_to_queues(ins: &Instr, st: &mut QueueState, max_vm: usize, max_lg
         PendingTag::Anonymous
     };
 
-    let (q, limit) = match spec.queue {
-        WaitQueue::Vmcnt => (&mut st.vm, max_vm),
-        WaitQueue::Lgkmcnt => (&mut st.lgkm, max_lgkm),
+    let (q, saturated, limit) = match spec.queue {
+        WaitQueue::Vmcnt => (&mut st.vm, &mut st.vm_saturated, max_vm),
+        WaitQueue::Lgkmcnt => (&mut st.lgkm, &mut st.lgkm_saturated, max_lgkm),
         _ => return,
     };
-    let unordered = spec.class == OpClass::Smem;
+    let unordered = matches!(spec.class, OpClass::Smem | OpClass::Clock);
     for x in q.iter_mut() {
         if !unordered && !x.unordered {
             x.younger += 1;
         }
+        if x.younger >= limit {
+            x.younger = limit;
+            *saturated = true;
+        }
     }
-    q.retain(|x| x.younger < limit && x.tag != tag);
+    q.retain(|x| x.tag != tag);
     q.push(Pending {
         tag,
         younger: 0,
@@ -281,40 +330,47 @@ pub(crate) fn analyze_asm_queues(
     let max_vm = usize::from(target.spec().max_vmcnt);
     let max_lgkm = usize::from(target.spec().max_lgkmcnt);
 
-    // Forward fixpoint computing conservative in-flight queues at each instruction entry.
+    // Forward worklist fixpoint computing conservative in-flight queues at each instruction entry.
     let mut in_q: Vec<AsmQueueState> = vec![AsmQueueState::default(); n];
     let mut out_q: Vec<AsmQueueState> = vec![AsmQueueState::default(); n];
-
-    let mut changed = true;
-    let mut iters = 0usize;
-    while changed && iters <= n.saturating_add(64) {
-        changed = false;
-        iters += 1;
-        for i in 0..n {
-            if !flow.reachable[i] {
-                continue;
-            }
-            let mut st = AsmQueueState::default();
-            for &p in &flow.preds[i] {
-                if flow.reachable[p] {
-                    merge_asm_queue(&mut st.vm, &out_q[p].vm);
-                    merge_asm_queue(&mut st.lgkm, &out_q[p].lgkm);
-                    st.vm_saturated |= out_q[p].vm_saturated;
-                    st.lgkm_saturated |= out_q[p].lgkm_saturated;
-                }
-            }
-            in_q[i] = st.clone();
-
-            step_asm_queue(&flow.instrs[i], i, &mut st, max_vm, max_lgkm);
-            if st != out_q[i] {
-                out_q[i] = st;
-                changed = true;
-            }
+    let mut in_work = vec![false; n];
+    let mut work = std::collections::VecDeque::new();
+    for i in 0..n {
+        if flow.reachable[i] {
+            in_work[i] = true;
+            work.push_back(i);
         }
     }
 
-    if changed {
-        return Err("assembly wait analysis did not converge".into());
+    let mut steps = 0usize;
+    let max_steps = n.saturating_mul(n.saturating_add(64)).max(256);
+    while let Some(i) = work.pop_front() {
+        in_work[i] = false;
+        steps += 1;
+        if steps > max_steps {
+            return Err("assembly wait analysis did not converge".into());
+        }
+        let mut st = AsmQueueState::default();
+        for &p in &flow.preds[i] {
+            if flow.reachable[p] {
+                merge_asm_queue(&mut st.vm, &out_q[p].vm);
+                merge_asm_queue(&mut st.lgkm, &out_q[p].lgkm);
+                st.vm_saturated |= out_q[p].vm_saturated;
+                st.lgkm_saturated |= out_q[p].lgkm_saturated;
+            }
+        }
+        in_q[i] = st.clone();
+
+        step_asm_queue(&flow.instrs[i], i, &mut st, max_vm, max_lgkm);
+        if st != out_q[i] {
+            out_q[i] = st;
+            for &s in &flow.succs[i] {
+                if flow.reachable[s] && !in_work[s] {
+                    in_work[s] = true;
+                    work.push_back(s);
+                }
+            }
+        }
     }
     Ok(in_q)
 }
@@ -327,6 +383,63 @@ pub fn verify_asm_waits(asm_text: &str, target: Target) -> Vec<Diag> {
         Err(msg) => return vec![flow_error(msg)],
     };
     verify_flow_waits(&flow, target)
+}
+
+pub(crate) fn verify_flow_waits_clean(flow: &crate::flow::Flow, target: Target) -> bool {
+    let Ok(in_q) = analyze_asm_queues(flow, target) else {
+        return false;
+    };
+    let crate::flow::Flow {
+        instrs, reachable, ..
+    } = flow;
+    for i in 0..instrs.len() {
+        if !reachable[i] {
+            continue;
+        }
+        let ins = &instrs[i];
+        let st = &in_q[i];
+        let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
+        let cls = spec.map(|s| s.class);
+
+        if matches!(cls, Some(OpClass::Barrier)) {
+            if st.vm.iter().any(|p| p.class == OpClass::VmemLdsDma)
+                || st.lgkm.iter().any(|p| p.class == OpClass::DsWrite)
+            {
+                return false;
+            }
+            continue;
+        }
+
+        let (writes, reads) = physical_rw_sets(ins, cls);
+        for queue in [&st.vm, &st.lgkm] {
+            for r in &reads {
+                if queue.iter().any(|p| p.writes.contains(r)) {
+                    return false;
+                }
+            }
+        }
+        for (is_vm, queue) in [(true, &st.vm), (false, &st.lgkm)] {
+            for w in &writes {
+                for pending in queue.iter().rev() {
+                    if pending.writes.contains(w)
+                        && !same_ordered_load_queue(cls, pending.class, is_vm)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn same_ordered_load_queue(cur: Option<OpClass>, pending: OpClass, is_vm: bool) -> bool {
+    matches!(
+        (is_vm, cur, pending),
+        (true, Some(OpClass::VmemLoad), OpClass::VmemLoad)
+            | (true, Some(OpClass::ScratchLoad), OpClass::ScratchLoad)
+            | (false, Some(OpClass::DsRead), OpClass::DsRead)
+    )
 }
 
 pub(crate) fn verify_flow_waits(flow: &crate::flow::Flow, target: Target) -> Vec<Diag> {
@@ -348,11 +461,17 @@ pub(crate) fn verify_flow_waits(flow: &crate::flow::Flow, target: Target) -> Vec
         let st = &in_q[i];
         let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
 
-        // Check 1: s_barrier with unwaited VMEM-to-LDS DMA still in flight.
+        // Check 1: s_barrier with unwaited VMEM-to-LDS DMA or DS write still in flight.
         if matches!(spec.map(|s| s.class), Some(OpClass::Barrier)) {
             for pending in &st.vm {
                 if pending.class == OpClass::VmemLdsDma {
                     let younger = pending.younger;
+                    let wait_n =
+                        if st.vm_saturated && younger >= usize::from(target.spec().max_vmcnt) {
+                            0
+                        } else {
+                            younger
+                        };
                     diags.push(Diag {
                         severity: Severity::Error,
                         kind: DiagKind::WaitCount,
@@ -362,7 +481,32 @@ pub(crate) fn verify_flow_waits(flow: &crate::flow::Flow, target: Target) -> Vec
                         instr_text: ins.text.clone(),
                         message: format!(
                             "s_barrier executes while LDS DMA `{}` (line {}) is still in flight \
-                             ({younger} younger VMEM op(s)); insert `s_waitcnt vmcnt({younger})` before barrier",
+                             ({younger} younger VMEM op(s)); insert `s_waitcnt vmcnt({wait_n})` before barrier",
+                            pending.producer_text, pending.producer_line
+                        ),
+                    });
+                    break;
+                }
+            }
+            for pending in &st.lgkm {
+                if pending.class == OpClass::DsWrite {
+                    let younger = pending.younger;
+                    let wait_n =
+                        if st.lgkm_saturated && younger >= usize::from(target.spec().max_lgkmcnt) {
+                            0
+                        } else {
+                            younger
+                        };
+                    diags.push(Diag {
+                        severity: Severity::Error,
+                        kind: DiagKind::WaitCount,
+                        instr_index: Some(i),
+                        byte_offset: ins.byte_offset,
+                        line: Some(ins.line),
+                        instr_text: ins.text.clone(),
+                        message: format!(
+                            "s_barrier executes while DS write `{}` (line {}) is still in flight \
+                             ({younger} younger LGKM op(s)); insert `s_waitcnt lgkmcnt({wait_n})` before barrier",
                             pending.producer_text, pending.producer_line
                         ),
                     });
@@ -380,6 +524,12 @@ pub(crate) fn verify_flow_waits(flow: &crate::flow::Flow, target: Target) -> Vec
                 for pending in queue.iter().rev() {
                     if pending.writes.contains(r) {
                         let younger = pending.younger;
+                        let is_sat = if queue_name == "vmcnt" {
+                            st.vm_saturated && younger >= usize::from(target.spec().max_vmcnt)
+                        } else {
+                            st.lgkm_saturated && younger >= usize::from(target.spec().max_lgkmcnt)
+                        };
+                        let need = if is_sat { 0 } else { younger };
                         diags.push(Diag {
                             severity: Severity::Error,
                             kind: DiagKind::WaitCount,
@@ -389,7 +539,7 @@ pub(crate) fn verify_flow_waits(flow: &crate::flow::Flow, target: Target) -> Vec
                             instr_text: ins.text.clone(),
                             message: format!(
                                 "reads {}{} before `{}` (line {}) is covered by `{queue_name}` \
-                                 ({younger} younger op(s) in flight; need `s_waitcnt {queue_name}({younger})`)",
+                                 ({younger} younger op(s) in flight; need `s_waitcnt {queue_name}({need})`)",
                                 r.file.letter(),
                                 r.idx,
                                 pending.producer_text,
@@ -402,34 +552,38 @@ pub(crate) fn verify_flow_waits(flow: &crate::flow::Flow, target: Target) -> Vec
             }
         }
 
-        // Check 3: WAW hazard (VALU/SALU overwriting a register with an unwaited load still pending).
-        if !matches!(
-            spec.map(|s| s.class),
-            Some(OpClass::VmemLoad | OpClass::DsRead | OpClass::Smem)
-        ) {
-            for (queue_name, queue) in [("vmcnt", &st.vm), ("lgkmcnt", &st.lgkm)] {
-                'waw_loop: for w in &writes {
-                    for pending in queue.iter().rev() {
-                        if pending.writes.contains(w) {
-                            let younger = pending.younger;
-                            diags.push(Diag {
-                                severity: Severity::Error,
-                                kind: DiagKind::WaitCount,
-                                instr_index: Some(i),
-                                byte_offset: ins.byte_offset,
-                                line: Some(ins.line),
-                                instr_text: ins.text.clone(),
-                                message: format!(
-                                    "overwrites {}{} while earlier load `{}` (line {}) is still unwaited \
-                                     (WAW late-return hazard; need `s_waitcnt {queue_name}({younger})` or drop dead load)",
-                                    w.file.letter(),
-                                    w.idx,
-                                    pending.producer_text,
-                                    pending.producer_line
-                                ),
-                            });
-                            break 'waw_loop;
-                        }
+        // Check 3: WAW hazard (overwriting a register with an unwaited load still pending on another queue or ALU).
+        let cls = spec.map(|s| s.class);
+        for (is_vm, queue_name, queue) in [(true, "vmcnt", &st.vm), (false, "lgkmcnt", &st.lgkm)] {
+            'waw_loop: for w in &writes {
+                for pending in queue.iter().rev() {
+                    if pending.writes.contains(w)
+                        && !same_ordered_load_queue(cls, pending.class, is_vm)
+                    {
+                        let younger = pending.younger;
+                        let is_sat = if is_vm {
+                            st.vm_saturated && younger >= usize::from(target.spec().max_vmcnt)
+                        } else {
+                            st.lgkm_saturated && younger >= usize::from(target.spec().max_lgkmcnt)
+                        };
+                        let need = if is_sat { 0 } else { younger };
+                        diags.push(Diag {
+                            severity: Severity::Error,
+                            kind: DiagKind::WaitCount,
+                            instr_index: Some(i),
+                            byte_offset: ins.byte_offset,
+                            line: Some(ins.line),
+                            instr_text: ins.text.clone(),
+                            message: format!(
+                                "overwrites {}{} while earlier load `{}` (line {}) is still unwaited \
+                                 (WAW late-return hazard; need `s_waitcnt {queue_name}({need})` or drop dead load)",
+                                w.file.letter(),
+                                w.idx,
+                                pending.producer_text,
+                                pending.producer_line
+                            ),
+                        });
+                        break 'waw_loop;
                     }
                 }
             }
@@ -470,15 +624,23 @@ fn step_asm_queue(
     if ins.mnemonic == "s_waitcnt" {
         let (vm, lgkm, _) = ins.wait_counts();
         if let Some(v) = vm.filter(|&v| usize::from(v) < max_vm) {
-            st.vm.retain(|x| x.younger < usize::from(v));
             if v == 0 {
+                st.vm.clear();
                 st.vm_saturated = false;
+            } else {
+                let sat = st.vm_saturated;
+                st.vm
+                    .retain(|x| x.younger < usize::from(v) || (sat && x.younger >= max_vm));
             }
         }
         if let Some(l) = lgkm.filter(|&l| usize::from(l) < max_lgkm) {
-            st.lgkm.retain(|x| x.younger < usize::from(l));
             if l == 0 {
+                st.lgkm.clear();
                 st.lgkm_saturated = false;
+            } else {
+                let sat = st.lgkm_saturated;
+                st.lgkm
+                    .retain(|x| x.younger < usize::from(l) || (sat && x.younger >= max_lgkm));
             }
         }
         return;
@@ -503,14 +665,20 @@ fn step_asm_queue(
         WaitQueue::Lgkmcnt => (&mut st.lgkm, &mut st.lgkm_saturated, max_lgkm),
         _ => return,
     };
-    // SMEM completions cannot establish ordering for other LGKM events.
+    // SMEM and Clock completions cannot establish ordering for other LGKM events.
+    let op_unordered = matches!(op.class, OpClass::Smem | OpClass::Clock);
     pending.retain_mut(|old| {
-        if old.class != OpClass::Smem && op.class != OpClass::Smem {
+        let old_unordered = matches!(old.class, OpClass::Smem | OpClass::Clock);
+        if !old_unordered && !op_unordered {
             old.younger += 1;
         }
-        // A loop can issue the same producer again before its previous issue
-        // retires. Deduplication loses the queue depth until a full drain.
-        if old.younger >= cap || old.producer_idx == op.producer_idx {
+        if old.younger >= cap {
+            old.younger = cap;
+            *saturated = true;
+        }
+        // A loop can issue the same producer again before its previous issue retires.
+        // Deduplication loses queue depth until a full drain; mark saturated conservatively.
+        if old.producer_idx == op.producer_idx {
             *saturated = true;
             return false;
         }
@@ -548,6 +716,21 @@ pub(crate) fn physical_rw_sets(
         Some(
             OpClass::VmemStore | OpClass::DsWrite | OpClass::ScratchStore | OpClass::VmemLdsDma,
         ) => {
+            let returning_atomic = mnem.contains("_rtn")
+                || ((mnem.contains("_atomic_")
+                    || mnem.starts_with("ds_add")
+                    || mnem.starts_with("ds_sub")
+                    || mnem.starts_with("ds_min")
+                    || mnem.starts_with("ds_max"))
+                    && ins
+                        .mods
+                        .iter()
+                        .any(|m| matches!(m, mica_isa::asm::ParsedMod::Flag(f) if f == "glc")));
+            if returning_atomic {
+                if let Some(op0) = ins.operands.first() {
+                    expand_phys(op0, &mut writes);
+                }
+            }
             for op in &ins.operands {
                 expand_phys(op, &mut reads);
             }
@@ -565,31 +748,55 @@ pub(crate) fn physical_rw_sets(
             }
         }
         _ => {
+            let base = mnem
+                .strip_suffix("_e64")
+                .or_else(|| mnem.strip_suffix("_e32"))
+                .unwrap_or(mnem);
+            let is_swap = matches!(
+                base,
+                "v_swap_b32" | "v_permlane16_swap_b32" | "v_permlane32_swap_b32"
+            );
             let is_rmw = mnem.starts_with("s_addk_")
                 || mnem.starts_with("s_mulk_")
+                || mnem.starts_with("s_cmov_")
                 || mnem.starts_with("v_fmac_")
                 || mnem.starts_with("v_mac_")
+                || mnem.starts_with("v_pk_fmac_")
                 || mnem.starts_with("v_dot")
                 || mnem.starts_with("v_cvt_pk_fp8_")
-                || mnem.starts_with("v_cvt_pk_bf8_");
+                || mnem.starts_with("v_cvt_pk_bf8_")
+                || base == "v_writelane_b32"
+                || mnem.contains("_d16");
             let has_sdst = (mnem == "v_add_co_u32_e64" && ins.operands.len() == 4)
-                || (mnem == "v_addc_co_u32_e64" && ins.operands.len() == 5);
-            if let Some(op0) = ins.operands.first() {
-                expand_phys(op0, &mut writes);
-                if is_rmw {
-                    expand_phys(op0, &mut reads);
-                }
-            }
-            if has_sdst {
-                if let Some(op1) = ins.operands.get(1) {
-                    expand_phys(op1, &mut writes);
+                || (mnem == "v_addc_co_u32_e64" && ins.operands.len() == 5)
+                || (mnem == "v_sub_co_u32_e64" && ins.operands.len() == 4)
+                || (mnem == "v_subb_co_u32_e64" && ins.operands.len() == 5);
+            if is_swap {
+                for op in ins.operands.iter().take(2) {
+                    expand_phys(op, &mut writes);
+                    expand_phys(op, &mut reads);
                 }
                 for op in ins.operands.iter().skip(2) {
                     expand_phys(op, &mut reads);
                 }
             } else {
-                for op in ins.operands.iter().skip(1) {
-                    expand_phys(op, &mut reads);
+                if let Some(op0) = ins.operands.first() {
+                    expand_phys(op0, &mut writes);
+                    if is_rmw {
+                        expand_phys(op0, &mut reads);
+                    }
+                }
+                if has_sdst {
+                    if let Some(op1) = ins.operands.get(1) {
+                        expand_phys(op1, &mut writes);
+                    }
+                    for op in ins.operands.iter().skip(2) {
+                        expand_phys(op, &mut reads);
+                    }
+                } else {
+                    for op in ins.operands.iter().skip(1) {
+                        expand_phys(op, &mut reads);
+                    }
                 }
             }
         }

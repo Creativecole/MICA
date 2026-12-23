@@ -29,11 +29,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     flow,
-    hazards::{audit_asm_hazards_for_target, audit_flow_hazards, HazardModel},
-    waitcnt::{
-        analyze_asm_queues, fold_waits, physical_rw_sets, verify_asm_waits, verify_flow_waits,
-        PhysReg,
-    },
+    hazards::{audit_asm_hazards_for_target, audit_flow_hazards_clean, HazardModel},
+    waitcnt::{analyze_asm_queues, fold_waits, verify_asm_waits, verify_flow_waits_clean, PhysReg},
 };
 
 /// Summary metrics for an `optimize_asm_waits` rewrite.
@@ -220,7 +217,7 @@ fn is_verified_clean(items: &[Item], target: Target) -> bool {
     let Ok(f) = items_to_flow(items) else {
         return false;
     };
-    verify_flow_waits(&f, target).is_empty() && audit_flow_hazards(&f, target).is_empty()
+    verify_flow_waits_clean(&f, target) && audit_flow_hazards_clean(&f, target)
 }
 
 /// Optimize explicit `vmcnt`/`lgkmcnt` waits in a single-entry AMDGCN assembly body.
@@ -422,20 +419,19 @@ fn sink_waits_in_blocks(
         blocks.push(start..items.len());
     }
 
+    let whole_gpr_idx = items.iter().any(|it| {
+        matches!(
+            it,
+            Item::Instr(ins)
+                if matches!(ins.mnemonic.as_str(), "s_set_gpr_idx_on" | "s_set_gpr_idx_mode")
+        )
+    });
+    if whole_gpr_idx {
+        return Ok(false);
+    }
+
     let mut changed = false;
     for block in blocks {
-        // Dynamic GPR indexing changes physical register identity at runtime.
-        let has_gpr_idx = items[block.clone()].iter().any(|it| {
-            matches!(
-                it,
-                Item::Instr(ins)
-                    if matches!(ins.mnemonic.as_str(), "s_set_gpr_idx_on" | "s_set_gpr_idx_mode")
-            )
-        });
-        if has_gpr_idx {
-            continue;
-        }
-
         // Precompute intra-block value-versioned memory accesses for alias queries.
         let block_refs: Vec<&ParsedInstruction> = items[block.clone()]
             .iter()
@@ -444,7 +440,7 @@ fn sink_waits_in_blocks(
                 Item::Label(_) => None,
             })
             .collect();
-        let block_mems = alias::analyze_block_memory(&block_refs, kernarg_ok);
+        let mut block_mems = alias::analyze_block_memory(&block_refs, kernarg_ok);
         let mut prod_to_local = std::collections::HashMap::<usize, usize>::new();
         for (local_i, pos) in block.clone().enumerate() {
             if let Some(gi) = item_to_instr[pos] {
@@ -573,11 +569,13 @@ fn sink_waits_in_blocks(
                         break;
                     }
                 }
-                let (next_w, next_r) = physical_rw_sets(next, Some(next_spec.class));
-                if next_w
-                    .iter()
-                    .chain(&next_r)
-                    .any(|r| awaited_regs.contains(r))
+                let next_rw = dep::full_rw(next);
+                if next_rw.is_fence
+                    || next_rw
+                        .writes
+                        .iter()
+                        .chain(&next_rw.reads)
+                        .any(|r| awaited_regs.contains(r))
                 {
                     break;
                 }
@@ -587,17 +585,41 @@ fn sink_waits_in_blocks(
             if target_pos <= pos {
                 continue;
             }
-            // Backtrack from the farthest legal slot until wait & hazard checks both pass.
-            let mut cand = target_pos;
-            while cand > pos {
-                items[pos..=cand].rotate_left(1);
-                if is_verified_clean(items, target) {
-                    stats.instructions_sunk += cand - pos;
-                    changed = true;
-                    break;
+            // Binary-search the farthest legal slot passing both wait and hazard checks.
+            let mut best = pos;
+            let mut lo = pos + 1;
+            let mut hi = target_pos;
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                items[pos..=mid].rotate_left(1);
+                let ok = is_verified_clean(items, target);
+                items[pos..=mid].rotate_right(1);
+                if ok {
+                    best = mid;
+                    lo = mid + 1;
+                } else {
+                    if mid == 0 {
+                        break;
+                    }
+                    hi = mid - 1;
                 }
-                items[pos..=cand].rotate_right(1);
-                cand -= 1;
+            }
+            if best > pos {
+                items[pos..=best].rotate_left(1);
+                let local_pos = pos - block.start;
+                let local_best = best - block.start;
+                if local_best < block_mems.len() {
+                    block_mems[local_pos..=local_best].rotate_left(1);
+                }
+                for li in prod_to_local.values_mut() {
+                    if *li == local_pos {
+                        *li = local_best;
+                    } else if *li > local_pos && *li <= local_best {
+                        *li -= 1;
+                    }
+                }
+                stats.instructions_sunk += best - pos;
+                changed = true;
             }
         }
     }
