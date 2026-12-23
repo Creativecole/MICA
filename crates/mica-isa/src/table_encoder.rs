@@ -368,8 +368,8 @@ fn encode_sdst_dw(op: Option<&ParsedOperand>, dwords: u32) -> Result<u8, CodecEr
             start,
             count,
         }) if u32::from(*count) == dwords
-            && *start <= 105
-            && u32::from(*start) + u32::from(*count) <= 106
+            && *start < 102
+            && u32::from(*start) + u32::from(*count) <= 102
             && *start % sgpr_align(dwords) == 0 =>
         {
             Ok(*start as u8)
@@ -397,8 +397,8 @@ fn encode_ssrc_dw(
             start,
             count,
         }) if u32::from(*count) == dwords
-            && *start <= 105
-            && u32::from(*start) + u32::from(*count) <= 106
+            && *start < 102
+            && u32::from(*start) + u32::from(*count) <= 102
             && *start % sgpr_align(dwords) == 0 =>
         {
             Ok((*start as u8, None))
@@ -1202,8 +1202,48 @@ fn encode_vop2(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>, C
     Ok(out)
 }
 
+fn const_bus_source(word: u16, dwords: u32) -> Option<(u16, u32)> {
+    // Scalar registers (s0..s101), special scalar regs (flat_scratch/xnack/vcc/m0/exec),
+    // and literal constants share the CDNA scalar constant bus. Inline constants and VGPRs do not.
+    if word <= 107 || word == 124 || word == 126 || word == 127 || word == 255 {
+        Some((word, dwords))
+    } else {
+        None
+    }
+}
+
+fn check_const_bus_vop3(sources: &[(u16, u32); 3], present: &[bool; 3]) -> Result<(), CodecError> {
+    let mut seen: Option<(u16, u32)> = None;
+    for (idx, &(word, dw)) in sources.iter().enumerate() {
+        if !present[idx] {
+            continue;
+        }
+        if let Some(bus) = const_bus_source(word, dw) {
+            if let Some(prev) = seen {
+                if prev != bus {
+                    return Err(CodecError::new(
+                        None,
+                        "invalid operand (violates constant bus restrictions)",
+                    ));
+                }
+            } else {
+                seen = Some(bus);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn encode_vop2_dpp(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>, CodecError> {
-    if ins.operands.len() != entry.ops.len() {
+    let vcc_suffix = entry.mnem == "v_cndmask_b32"
+        && ins.operands.len() == entry.ops.len() + 1
+        && matches!(ins.operands.last(), Some(ParsedOperand::Named(n)) if n == "vcc");
+    let ops = if vcc_suffix {
+        &ins.operands[..entry.ops.len()]
+    } else {
+        ins.operands.as_slice()
+    };
+    if ops.len() != entry.ops.len() {
         return Err(CodecError::new(None, "invalid VOP2 DPP operand count"));
     }
     let mut vdst = 0u8;
@@ -1211,7 +1251,7 @@ fn encode_vop2_dpp(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8
     let mut src0_vgpr = 0u8;
     let mut s0_idx = 0usize;
     let mut s1_idx = None;
-    for (idx, (o, op)) in entry.ops.iter().zip(&ins.operands).enumerate() {
+    for (idx, (o, op)) in entry.ops.iter().zip(ops).enumerate() {
         match o.field.as_str() {
             "vdst" => vdst = encode_vgpr_dw(Some(op), o.dwords)?,
             "vsrc1" => {
@@ -1232,14 +1272,22 @@ fn encode_vop2_dpp(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8
 }
 
 fn encode_vop2_sdwa(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>, CodecError> {
-    if ins.operands.len() != entry.ops.len() {
+    let vcc_suffix = entry.mnem == "v_cndmask_b32"
+        && ins.operands.len() == entry.ops.len() + 1
+        && matches!(ins.operands.last(), Some(ParsedOperand::Named(n)) if n == "vcc");
+    let ops = if vcc_suffix {
+        &ins.operands[..entry.ops.len()]
+    } else {
+        ins.operands.as_slice()
+    };
+    if ops.len() != entry.ops.len() {
         return Err(CodecError::new(None, "invalid VOP2 SDWA operand count"));
     }
     let mut vdst = 0u8;
     let mut vsrc1 = 0u8;
     let mut s1_idx = None;
     let mut src0_info = None;
-    for (idx, (o, op)) in entry.ops.iter().zip(&ins.operands).enumerate() {
+    for (idx, (o, op)) in entry.ops.iter().zip(ops).enumerate() {
         match o.field.as_str() {
             "vdst" => vdst = encode_vgpr_dw(Some(op), o.dwords)?,
             "vsrc1" => {
@@ -1290,6 +1338,8 @@ fn encode_vop3(
     let mut abs_bits = 0u32;
     let mut neg_bits = 0u32;
     let mut src_words = [0u16; 3];
+    let mut src_bus = [(0u16, 1u32); 3];
+    let mut src_present = [false; 3];
 
     for (idx, (o, op)) in entry.ops.iter().zip(&ins.operands).enumerate() {
         match o.field.as_str() {
@@ -1317,6 +1367,8 @@ fn encode_vop3(
                     return Err(CodecError::new(None, "VOP3 literal not supported"));
                 }
                 src_words[slot] = v;
+                src_bus[slot] = (v, o.dwords);
+                src_present[slot] = true;
                 if (ins.op_abs & (1 << idx)) != 0 {
                     abs_bits |= 1 << slot;
                 }
@@ -1327,6 +1379,7 @@ fn encode_vop3(
             _ => {}
         }
     }
+    check_const_bus_vop3(&src_bus, &src_present)?;
     if (is_sd || is_bitop3) && (abs_bits != 0 || neg_bits != 0) {
         return Err(CodecError::new(None, "abs/neg invalid on VOP3SD/bitop3"));
     }
@@ -1443,6 +1496,8 @@ fn encode_vop3p(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>, 
 
     let mut vdst = 0u8;
     let mut src_words = [0u16; 3];
+    let mut src_bus = [(0u16, 1u32); 3];
+    let mut src_present = [false; 3];
     for (o, op) in entry.ops.iter().zip(&ins.operands) {
         match o.field.as_str() {
             "vdst" => {
@@ -1463,10 +1518,13 @@ fn encode_vop3p(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>, 
                     return Err(CodecError::new(None, "VOP3P literal not supported"));
                 }
                 src_words[slot] = v;
+                src_bus[slot] = (v, o.dwords);
+                src_present[slot] = true;
             }
             _ => {}
         }
     }
+    check_const_bus_vop3(&src_bus, &src_present)?;
     let w0: u32 = (0x1A7 << 23)
         | (u32::from(entry.op) << 16)
         | (clamp << 15)
@@ -1512,6 +1570,8 @@ fn encode_vop3p_mfma(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<
     }
 
     let mut vdst = 0u8;
+    let mut vdst_file: Option<RegFile> = None;
+    let mut src2_file: Option<RegFile> = None;
     let mut acc_cd = 0u32;
     let mut acc_ab = 0u32;
     let mut src_words = [0u16; 3];
@@ -1524,6 +1584,7 @@ fn encode_vop3p_mfma(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<
                     count,
                 } if u32::from(*count) == o.dwords => {
                     vdst = *start as u8;
+                    vdst_file = Some(RegFile::A);
                     acc_cd = 1;
                 }
                 ParsedOperand::Reg {
@@ -1532,6 +1593,7 @@ fn encode_vop3p_mfma(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<
                     count,
                 } if u32::from(*count) == o.dwords => {
                     vdst = *start as u8;
+                    vdst_file = Some(RegFile::V);
                     acc_cd = 0;
                 }
                 _ => return Err(CodecError::new(None, "MFMA dst must be AGPR or VGPR")),
@@ -1569,16 +1631,25 @@ fn encode_vop3p_mfma(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<
             }
             "src2" => match op {
                 ParsedOperand::Reg {
-                    file: RegFile::A | RegFile::V,
+                    file: f @ (RegFile::A | RegFile::V),
                     start,
                     count,
                 } if u32::from(*count) == o.dwords => {
+                    src2_file = Some(*f);
                     src_words[2] = 256 + *start;
                 }
                 ParsedOperand::Int(0) => src_words[2] = 128,
                 _ => return Err(CodecError::new(None, "MFMA src2 must be register or 0")),
             },
             _ => {}
+        }
+    }
+    if let (Some(df), Some(sf)) = (vdst_file, src2_file) {
+        if df != sf {
+            return Err(CodecError::new(
+                None,
+                "MFMA src2 must match dst register file (VGPR or AGPR)",
+            ));
         }
     }
     let w0: u32 = (0x1A7 << 23)
@@ -1639,6 +1710,8 @@ fn encode_vop3px2(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>
     }
 
     let mut vdst = 0u8;
+    let mut vdst_file: Option<RegFile> = None;
+    let mut src2_file: Option<RegFile> = None;
     let mut acc_cd = 0u32;
     let mut acc_ab = 0u32;
     let mut src0 = 0u16;
@@ -1656,6 +1729,7 @@ fn encode_vop3px2(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>
                     count,
                 } if u32::from(*count) == o.dwords => {
                     vdst = *start as u8;
+                    vdst_file = Some(RegFile::A);
                     acc_cd = 1;
                 }
                 ParsedOperand::Reg {
@@ -1664,6 +1738,7 @@ fn encode_vop3px2(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>
                     count,
                 } if u32::from(*count) == o.dwords => {
                     vdst = *start as u8;
+                    vdst_file = Some(RegFile::V);
                     acc_cd = 0;
                 }
                 _ => return Err(CodecError::new(None, "VOP3PX2 dst must be AGPR or VGPR")),
@@ -1696,10 +1771,13 @@ fn encode_vop3px2(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>
             "src2" => {
                 src2 = match op {
                     ParsedOperand::Reg {
-                        file: RegFile::A | RegFile::V,
+                        file: f @ (RegFile::A | RegFile::V),
                         start,
                         count,
-                    } if u32::from(*count) == o.dwords => 256 + *start,
+                    } if u32::from(*count) == o.dwords => {
+                        src2_file = Some(*f);
+                        256 + *start
+                    }
                     ParsedOperand::Int(0) => 128,
                     _ => return Err(CodecError::new(None, "invalid VOP3PX2 src2")),
                 };
@@ -1716,6 +1794,14 @@ fn encode_vop3px2(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>
                 }
             }
             _ => {}
+        }
+    }
+    if let (Some(df), Some(sf)) = (vdst_file, src2_file) {
+        if df != sf {
+            return Err(CodecError::new(
+                None,
+                "VOP3PX2 src2 must match dst register file (VGPR or AGPR)",
+            ));
         }
     }
 

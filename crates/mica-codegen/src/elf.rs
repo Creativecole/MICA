@@ -31,7 +31,7 @@ const NT_AMDGPU_METADATA: u32 = 32;
 /// Encodes a compiled kernel directly into an AMDGPU ELF64 `.co` byte vector using the
 /// native reversible CDNA codec (zero external assembler dependencies).
 pub fn emit_code_object(artifact: &CompileArtifact) -> Result<Vec<u8>, String> {
-    let code = assemble_text_body(&artifact.asm)?;
+    let code = assemble_text_body_for_target(&artifact.asm, artifact.manifest.target)?;
     let m = &artifact.manifest;
 
     // Virtual address layout: .text at 0x100 (256-byte aligned), .rodata at next 64B boundary.
@@ -361,10 +361,6 @@ pub(crate) fn assemble_text_body_for_target(asm: &str, target: Target) -> Result
         out.extend_from_slice(&enc);
     }
     Ok(out)
-}
-
-pub(crate) fn assemble_text_body(asm: &str) -> Result<Vec<u8>, String> {
-    assemble_text_body_for_target(asm, Target::Gfx950)
 }
 
 fn build_kernel_descriptor(

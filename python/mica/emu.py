@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import json
 import operator
+import struct
 from dataclasses import asdict, dataclass
 from typing import Any, Sequence
 
@@ -40,6 +41,11 @@ def emulate_co(
     buffers: list[memoryview] = []
     packed: list[tuple[bool, int]] = []
     for arg in args:
+        if isinstance(arg, bool):
+            raise ValueError("expected numeric buffer or u32/i32/f32 scalar, got bool")
+        if isinstance(arg, float):
+            packed.append((False, struct.unpack("<I", struct.pack("<f", arg))[0]))
+            continue
         try:
             value = operator.index(arg)
         except TypeError:
@@ -59,9 +65,9 @@ def emulate_co(
                 buffers.append(view)
             packed.append((True, spans.index(span)))
         else:
-            if not 0 <= value < 2**32:
-                raise ValueError("expected raw u32 scalar")
-            packed.append((False, value))
+            if not -(2**31) <= value < 2**32:
+                raise ValueError("expected raw u32/i32 scalar")
+            packed.append((False, value & 0xFFFF_FFFF))
 
     if trace is True:
         trace = TraceConfig()

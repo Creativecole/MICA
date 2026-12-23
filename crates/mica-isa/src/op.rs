@@ -312,6 +312,7 @@ pub const OP_TABLE: &[OpSpec] = &[
     },
     OpSpec {
         reads_m0: true,
+        gfx950_only: true,
         ..base_op(
             "global_load_lds_dwordx4",
             OpClass::VmemLdsDma,
@@ -433,8 +434,14 @@ pub const OP_TABLE: &[OpSpec] = &[
     valu("v_cvt_i32_f32", false, true),
     valu("v_rndne_f32", false, false),
     valu("v_cvt_pkrtz_f16_f32", false, true),
-    valu("v_cvt_pk_f16_f32", false, false),
-    valu("v_cvt_pk_bf16_f32", false, false),
+    OpSpec {
+        gfx950_only: true,
+        ..valu("v_cvt_pk_f16_f32", false, false)
+    },
+    OpSpec {
+        gfx950_only: true,
+        ..valu("v_cvt_pk_bf16_f32", false, false)
+    },
     valu("v_cvt_pk_fp8_f32", false, false),
     valu("v_cvt_pk_bf8_f32", false, false),
     valu("v_add_lshl_u32", false, false),
@@ -485,40 +492,44 @@ pub fn is_dpp_mnemonic(raw: &str) -> bool {
     raw.trim().ends_with("_dpp")
 }
 
+fn op_table_map() -> &'static std::collections::HashMap<&'static str, &'static OpSpec> {
+    static MAP: std::sync::OnceLock<std::collections::HashMap<&'static str, &'static OpSpec>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| OP_TABLE.iter().map(|spec| (spec.mnemonic, spec)).collect())
+}
+
 /// Looks up an instruction specification by mnemonic (case-insensitive, stripping `_e32`/`_e64`/`_dpp`).
 ///
 /// When `has_lds_mod` is true on a `buffer_load_*` or `global_load_*` instruction,
 /// promotes the lookup to the corresponding VMEM-to-LDS DMA entry so `m0` hazard
 /// tracking and `vmcnt` semantics apply accurately.
 pub fn lookup_op(raw_mnemonic: &str, has_lds_mod: bool) -> Option<&'static OpSpec> {
-    let lower = raw_mnemonic.trim().to_ascii_lowercase();
+    let trimmed = raw_mnemonic.trim();
+    let lower: std::borrow::Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    };
     let norm = normalize_mnemonic(&lower);
+    let table = op_table_map();
     if has_lds_mod {
         if norm == "buffer_load_dword" || norm == "buffer_load_ushort" {
-            return OP_TABLE
-                .iter()
-                .find(|o| o.mnemonic == "buffer_load_dword_lds");
+            return table.get("buffer_load_dword_lds").copied();
         }
         if norm == "buffer_load_dwordx4"
             || norm == "buffer_load_dwordx2"
             || norm == "buffer_load_dwordx3"
         {
-            return OP_TABLE
-                .iter()
-                .find(|o| o.mnemonic == "buffer_load_dwordx4_lds");
+            return table.get("buffer_load_dwordx4_lds").copied();
         }
         if norm == "global_load_dword" || norm == "global_load_lds_dword" {
-            return OP_TABLE
-                .iter()
-                .find(|o| o.mnemonic == "global_load_lds_dword");
+            return table.get("global_load_lds_dword").copied();
         }
         if norm == "global_load_dwordx4" || norm == "global_load_lds_dwordx4" {
-            return OP_TABLE
-                .iter()
-                .find(|o| o.mnemonic == "global_load_lds_dwordx4");
+            return table.get("global_load_lds_dwordx4").copied();
         }
     }
-    if let Some(exact) = OP_TABLE.iter().find(|o| o.mnemonic == norm) {
+    if let Some(&exact) = table.get(norm) {
         return Some(exact);
     }
 

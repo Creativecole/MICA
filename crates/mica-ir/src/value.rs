@@ -121,7 +121,7 @@ impl Operand {
             }
             Self::Named(n) => n.clone(),
             Self::Int(v) => {
-                if *v >= 0x1000 || *v <= -0x1000 {
+                if *v >= 0x1000 {
                     format!("{v:#x}")
                 } else {
                     v.to_string()

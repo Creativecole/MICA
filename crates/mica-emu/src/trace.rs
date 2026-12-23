@@ -163,6 +163,62 @@ impl super::Report {
             });
         }
     }
+
+    pub(crate) fn record_lds2(
+        &mut self,
+        op: &str,
+        offsets0: &[u32],
+        offsets1: &[u32],
+        width: usize,
+        mask: u64,
+    ) {
+        // Combine slot 0 and slot 1 into per-phase bank-conflict counts and a single issue entry.
+        let n = offsets0.len().min(offsets1.len());
+        let mut combined_ways = Vec::new();
+        for chunk in (0..n).step_by(self.lds.banks) {
+            let end = (chunk + self.lds.banks).min(n);
+            let mut words = Vec::with_capacity((end - chunk) * width * 2);
+            for lane in chunk..end {
+                if mask & (1u64 << lane) == 0 {
+                    continue;
+                }
+                for &base in &[offsets0[lane], offsets1[lane]] {
+                    for w in 0..width {
+                        words.push(base.wrapping_add((w * 4) as u32) / 4);
+                    }
+                }
+            }
+            words.sort_unstable();
+            let mut counts = [0usize; 64];
+            let mut worst = 0;
+            for (i, &word) in words.iter().enumerate() {
+                if i > 0 && word == words[i - 1] {
+                    continue;
+                }
+                let bank = word as usize % self.lds.banks;
+                counts[bank] += 1;
+                worst = worst.max(counts[bank]);
+            }
+            combined_ways.push(worst);
+        }
+        self.lds.totals.add(&combined_ways);
+        let site = self.lds.by_pc.entry(self.pc).or_insert_with(|| Site {
+            mnemonic: op.to_owned(),
+            ..Site::default()
+        });
+        site.counts.add(&combined_ways);
+        if let Some(event) = self.event() {
+            event.lds = Some(Access {
+                byte_offsets: offsets0[..n]
+                    .iter()
+                    .enumerate()
+                    .map(|(lane, &addr)| (mask & (1 << lane) != 0).then_some(addr))
+                    .collect(),
+                access_bytes: width * 8,
+                phase_ways: combined_ways,
+            });
+        }
+    }
 }
 
 #[cfg(test)]

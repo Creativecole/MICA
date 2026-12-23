@@ -293,6 +293,25 @@ impl Wave {
         if i.op_abs != 0 || i.op_neg != 0 || i.op_sext != 0 {
             return Err("unsupported source modifier".into());
         }
+        // Validate instruction modifiers up front so EXEC==0 cannot silently hide unsupported mods.
+        match op {
+            "v_cvt_scalef32_pk_bf16_fp8" => match i.mods.as_slice() {
+                [] => {}
+                [ParsedMod::KeyValue { key, value }] if key == "op_sel" && value == "[1,0,0]" => {}
+                _ => return Err("unsupported scale conversion selector".into()),
+            },
+            "v_cvt_pk_fp8_f32" | "v_cvt_pk_bf8_f32" => match i.mods.as_slice() {
+                [] => {}
+                [ParsedMod::KeyValue { key, value }]
+                    if key == "op_sel" && matches!(value.as_str(), "[0,0,0]" | "[0,0,1]") => {}
+                _ => return Err("unsupported packed FP8/BF8 modifier".into()),
+            },
+            _ => {
+                if !i.mods.is_empty() {
+                    return Err(format!("unsupported modifier on {op}"));
+                }
+            }
+        }
         let [dst, a, b, rest @ ..] = i.operands.as_slice() else {
             return Err("invalid vector operands".into());
         };
@@ -380,6 +399,8 @@ impl Wave {
                 }
                 ("v_add3_u32", [z]) => x.wrapping_add(y).wrapping_add(self.value(z, lane)?),
                 ("v_lshl_add_u32", [z]) => x.wrapping_shl(y).wrapping_add(self.value(z, lane)?),
+                ("v_lshl_or_b32", [z]) => x.wrapping_shl(y) | self.value(z, lane)?,
+                ("v_and_or_b32", [z]) => (x & y) | self.value(z, lane)?,
                 ("v_bfe_u32", [z]) => {
                     let off = y & 31;
                     let width = self.value(z, lane)? & 31;

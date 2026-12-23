@@ -799,6 +799,9 @@ fn decode_vop2(
         size += 4;
         parts.push(format!("{lit:#x}"));
     }
+    if entry.mnem == "v_cndmask_b32" {
+        parts.push("vcc".to_owned());
+    }
     Ok((size, format!("{}{}", join_mnem(&mnem, &parts), suffix_mods)))
 }
 

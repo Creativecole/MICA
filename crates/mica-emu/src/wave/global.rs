@@ -13,9 +13,12 @@ impl Wave {
         };
         let (load, width, bytes) = match i.mnemonic.as_str() {
             "global_load_dword" => (true, 1, 4),
+            "global_load_dwordx2" => (true, 2, 8),
             "global_load_dwordx4" => (true, 4, 16),
             "global_store_short" => (false, 1, 2),
             "global_store_dword" => (false, 1, 4),
+            "global_store_dwordx2" => (false, 2, 8),
+            "global_store_dwordx4" => (false, 4, 16),
             _ => return Err("unsupported GLOBAL access".into()),
         };
         if !load {
@@ -60,8 +63,17 @@ impl Wave {
                     }
                     report.loads += u64::from(width);
                 } else {
-                    self.store(index as usize, start, slice, self.v[d][lane].read()?)?;
-                    report.stores += 1;
+                    for j in 0..usize::from(width) {
+                        let lo = j * 4;
+                        let hi = (lo + 4).min(slice.len());
+                        self.store(
+                            index as usize,
+                            start + lo,
+                            &mut slice[lo..hi],
+                            self.v[d + j][lane].read()?,
+                        )?;
+                    }
+                    report.stores += u64::from(width);
                 }
             }
             self.vm.push_back(if load {
@@ -79,7 +91,7 @@ impl Wave {
             .get_mut(index as usize)
             .ok_or("unmapped GLOBAL buffer")?;
         for lane in self.active() {
-            let off = i64::from(base as u32) + i64::from(self.value(addr, lane)? as i32) + imm;
+            let off = i64::from(base as u32) + i64::from(self.value(addr, lane)?) + imm;
             let start = usize::try_from(off).map_err(|_| "negative GLOBAL offset")?;
             if start % bytes.min(4) != 0 {
                 return Err("unaligned GLOBAL access".into());
@@ -103,8 +115,17 @@ impl Wave {
                 }
                 report.loads += u64::from(width);
             } else {
-                self.store(index as usize, start, slice, self.v[d][lane].read()?)?;
-                report.stores += 1;
+                for j in 0..usize::from(width) {
+                    let lo = j * 4;
+                    let hi = (lo + 4).min(slice.len());
+                    self.store(
+                        index as usize,
+                        start + lo,
+                        &mut slice[lo..hi],
+                        self.v[d + j][lane].read()?,
+                    )?;
+                }
+                report.stores += u64::from(width);
             }
         }
         self.vm.push_back(if load {
