@@ -30,6 +30,8 @@ class TuneCandidate:
     occupancy_limiter: str = ""
     estimated_stall_cycles: int = 0
     load_to_wait_alu_slots: int = 0
+    lds_max_way_conflict: int = 0
+    lds_conflicted_ops: int = 0
     optimized: bool = False
     equivalence_verified: bool | None = None
     cpu_verified: bool | None = None
@@ -58,8 +60,23 @@ def _dominates(a: TuneCandidate, b: TuneCandidate) -> bool:
     """True if `a` is at least as good as `b` on every metric and strictly better on one."""
     if a.gpu_ms is not None and b.gpu_ms is not None:
         return a.gpu_ms < b.gpu_ms
-    a_key = (a.waves_per_simd, a.load_to_wait_alu_slots, -a.estimated_stall_cycles, -a.instructions)
-    b_key = (b.waves_per_simd, b.load_to_wait_alu_slots, -b.estimated_stall_cycles, -b.instructions)
+    # Prefer conflict-free LDS (<= 1-way) over conflicted layouts at equal or higher occupancy.
+    if a.waves_per_simd >= b.waves_per_simd and a.lds_max_way_conflict <= 1 and b.lds_max_way_conflict > 1:
+        return True
+    a_key = (
+        -a.lds_max_way_conflict,
+        a.waves_per_simd,
+        a.load_to_wait_alu_slots,
+        -a.estimated_stall_cycles,
+        -a.instructions,
+    )
+    b_key = (
+        -b.lds_max_way_conflict,
+        b.waves_per_simd,
+        b.load_to_wait_alu_slots,
+        -b.estimated_stall_cycles,
+        -b.instructions,
+    )
     return all(x >= y for x, y in zip(a_key, b_key)) and any(x > y for x, y in zip(a_key, b_key))
 
 
@@ -130,6 +147,7 @@ def autotune_kernel(
         analysis = analyze_binary(image)
         metrics = analysis["metrics"]
         pressure = metrics["pressure"]
+        lds_cf = metrics.get("lds_conflicts") or {}
         cpu_ok: bool | None = None
         if validate_fn is not None:
             try:
@@ -196,6 +214,8 @@ def autotune_kernel(
                 occupancy_limiter=str(pressure["occupancy_limiter"]),
                 estimated_stall_cycles=int(metrics["estimated_stall_cycles"]),
                 load_to_wait_alu_slots=int(metrics["load_to_wait_alu_slots"]),
+                lds_max_way_conflict=int(lds_cf.get("max_way_conflict", 0)),
+                lds_conflicted_ops=int(lds_cf.get("conflicted_ops", 0)),
                 optimized=did_opt,
                 equivalence_verified=eq_ok,
                 cpu_verified=cpu_ok,
@@ -297,4 +317,106 @@ def main(argv: list[str] | None = None) -> int:
 if __name__ == "__main__":
     raise SystemExit(main())
 
-__all__ = ["TuneCandidate", "TuneReport", "autotune_kernel", "gemm_config_space"]
+def build_gemm_dispatch_table(
+    shapes: list[tuple[int, int, int]],
+    *,
+    target: str = "gfx942",
+    optimize: bool = True,
+    epilogue: str = "none",
+    out_dtype: str = "fp32",
+) -> dict[str, Any]:
+    """Generate a static shape-keyed GEMM v5 dispatch table (tagged `hardware: NOT_RUN`)."""
+    from dataclasses import replace
+
+    try:
+        from kernels.gemm_v5_tiled import GEMM_V5_PRESETS, build_gemm_v5_tiled, gemm_v5_grid
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "build_gemm_dispatch_table requires a MICA repository checkout containing `kernels/`"
+        ) from exc
+
+    cus = 256 if target == "gfx950" else 304
+    table: dict[str, Any] = {}
+    cache: dict[tuple[str, int], dict[str, Any]] = {}
+
+    for m, n, k in shapes:
+        key = f"{m}x{n}x{k}"
+        best_entry: dict[str, Any] | None = None
+        best_score = -1.0
+        for preset_name, base_cfg in GEMM_V5_PRESETS.items():
+            if base_cfg.target != target:
+                continue
+            if m % base_cfg.tile_m or n % base_cfg.tile_n:
+                continue
+            base_tiles = (m // base_cfg.tile_m) * (n // base_cfg.tile_n)
+            split_choices = [1]
+            if base_tiles < cus // 2:
+                split_choices.extend([2, 4])
+            for sk in split_choices:
+                if k % (base_cfg.tile_k * sk):
+                    continue
+                cfg = replace(base_cfg, split_k=sk, epilogue=epilogue, out_dtype=out_dtype)
+                try:
+                    grid = gemm_v5_grid(m, n, k, cfg)
+                except ValueError:
+                    continue
+                ckey = (preset_name, sk)
+                if ckey not in cache:
+                    kdef = build_gemm_v5_tiled(cfg)
+                    comp = compile(kdef, verify_waits=True)
+                    img = comp.emit_co()
+                    eq_ok: bool | None = None
+                    if optimize:
+                        opt = optimize_binary(img)
+                        eq_ok = bool(verify_equivalence(img, opt.rebuilt)["verified"])
+                        if not eq_ok:
+                            continue
+                        img = opt.rebuilt
+                    metrics = analyze_binary(img)["metrics"]
+                    pressure = metrics["pressure"]
+                    lds_cf = metrics.get("lds_conflicts") or {}
+                    cache[ckey] = {
+                        "kernel": kdef.name,
+                        "preset": preset_name,
+                        "split_k": sk,
+                        "tile": [cfg.tile_m, cfg.tile_n, cfg.tile_k],
+                        "waves": [cfg.waves_m, cfg.waves_n],
+                        "pingpong": cfg.pingpong,
+                        "instructions": int(metrics["instructions"]),
+                        "waves_per_simd": int(pressure["estimated_waves_per_simd"]),
+                        "estimated_stall_cycles": int(metrics["estimated_stall_cycles"]),
+                        "lds_bytes": int(pressure.get("lds_bytes", 0)),
+                        "lds_max_way_conflict": int(lds_cf.get("max_way_conflict", 0)),
+                        "equivalence_verified": eq_ok,
+                    }
+                info = cache[ckey]
+                # Analytical score: CU utilization * tile AI * occupancy / stall / split-K overhead.
+                total_wgs = grid[0] * grid[1] * grid[2]
+                cu_util = min(total_wgs, cus * info["waves_per_simd"]) / cus
+                tile_ai = (2.0 * cfg.tile_m * cfg.tile_n) / (2.0 * (cfg.tile_m + cfg.tile_n))
+                conflict_penalty = 1.0 / max(1, info["lds_max_way_conflict"])
+                split_penalty = 1.0 if sk == 1 else (0.90 if sk == 2 else 0.80)
+                stall_factor = 100.0 / (100.0 + info["estimated_stall_cycles"])
+                score = cu_util * tile_ai * conflict_penalty * split_penalty * stall_factor
+                if score > best_score:
+                    best_score = score
+                    best_entry = {**info, "grid": list(grid), "score": round(score, 4)}
+        if best_entry is not None:
+            table[key] = best_entry
+
+    return {
+        "target": target,
+        "epilogue": epilogue,
+        "out_dtype": out_dtype,
+        "hardware": "NOT_RUN",
+        "shapes": table,
+    }
+
+
+__all__ = [
+    "TuneCandidate",
+    "TuneReport",
+    "autotune_kernel",
+    "build_gemm_dispatch_table",
+    "gemm_config_space",
+]

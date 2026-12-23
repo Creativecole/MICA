@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import argparse
 
-from mica import audit_code_object, compile, format_audit_markdown
+from mica import analyze_binary, audit_code_object, compile, format_audit_markdown, optimize_binary
+from mica.autotune import build_gemm_dispatch_table
 from inference_bench.torch_op import LinearDispatcher
 from kernels.decode_gemv import build_decode_gemv
 from kernels.gemm_v1_naive import build_gemm_v1_naive
 from kernels.gemm_v2_lds_mfma import build_gemm_v2_lds_mfma
 from kernels.gemm_v3_swizzle_db import build_gemm_v3_swizzle_db, verify_gemm_lds_swizzle
+from kernels.gemm_v5_tiled import GEMM_V5_PRESETS, build_gemm_v5_tiled
 from kernels.vadd import build_vadd
 
 
@@ -59,6 +61,37 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"| {row['M']} | {row['AI_flop_per_byte']} | {row['regime']} | "
             f"`{row['kernel']}` | {row['grid']} | {row['padded_shape'] or '-'} | {row['occupancy_pct']}% |"
+        )
+
+    print(f"\n=== GEMM v5 Presets Static Comparison ({args.target}, hardware=NOT_RUN) ===")
+    print("| Preset | Tile | Waves | LDS (B) | Ins (0->1) | Stall (0->1) | Waves/SIMD | LDS Max-Way |")
+    print("|---|---|---|---|---|---|---|---|")
+    for pname, cfg in GEMM_V5_PRESETS.items():
+        if cfg.target != args.target:
+            continue
+        co = compile(build_gemm_v5_tiled(cfg), verify_waits=True).emit_co()
+        m0 = analyze_binary(co)["metrics"]
+        opt = optimize_binary(co)
+        m1 = analyze_binary(opt.rebuilt)["metrics"]
+        lc = m0["lds_conflicts"]
+        print(
+            f"| `{pname}` | {cfg.tile_m}x{cfg.tile_n}x{cfg.tile_k} | {cfg.waves_m}x{cfg.waves_n} | "
+            f"{cfg.lds_bytes} | {m0['instructions']}->{m1['instructions']} | "
+            f"{m0['estimated_stall_cycles']}->{m1['estimated_stall_cycles']} | "
+            f"{m0['pressure']['estimated_waves_per_simd']} | {lc['max_way_conflict']}-way |"
+        )
+
+    llm_shapes = [(32, 4096, 4096), (64, 4096, 4096), (256, 4096, 4096), (1024, 4096, 4096), (4096, 4096, 4096)]
+    if args.target == "gfx950":
+        llm_shapes = [(128, 4096, 4096), (1024, 4096, 4096), (4096, 4096, 4096)]
+    dtab = build_gemm_dispatch_table(llm_shapes, target=args.target, optimize=True)
+    print(f"\n=== GEMM v5 Static Dispatch Table ({args.target}, hardware={dtab['hardware']}) ===")
+    print("| Shape | Selected Preset | Split-K | Grid | Waves/SIMD | LDS Max-Way |")
+    print("|---|---|---|---|---|---|")
+    for skey, info in dtab["shapes"].items():
+        print(
+            f"| {skey} | `{info['preset']}` | {info['split_k']} | {tuple(info['grid'])} | "
+            f"{info['waves_per_simd']} | {info['lds_max_way_conflict']}-way |"
         )
 
     return 0

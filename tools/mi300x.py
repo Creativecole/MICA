@@ -20,6 +20,13 @@ LLM_SHAPES = {
     "v3_4096": (4096, 4096, 4096),
     "v3_8192_4096": (4096, 8192, 4096),
 }
+HIPBLASLT_SHAPES = {
+    "lt_32": (32, 4096, 4096),
+    "lt_64": (64, 4096, 4096),
+    "lt_256": (256, 4096, 4096),
+    "lt_1024": (1024, 4096, 4096),
+    "lt_4096": (4096, 4096, 4096),
+}
 
 
 def _select_shapes(preset):
@@ -27,13 +34,15 @@ def _select_shapes(preset):
         return SHAPES
     if preset == "llm":
         return LLM_SHAPES
+    if preset == "hipblaslt":
+        return HIPBLASLT_SHAPES
     return {**SHAPES, **LLM_SHAPES}
 
 
 def _shape_kind(label):
     if label.startswith("decode"):
         return "decode"
-    if label.startswith("v3"):
+    if label.startswith(("v3", "lt_")):
         return "v3"
     return label
 
@@ -102,6 +111,9 @@ def benchmark(folder, profile, *, shapes="default", binary_opt=False):
     stream = torch.cuda.current_stream().cuda_stream
     rows = []
     opt_modules = []
+    lt_lib = None
+    lt_ctx = None
+    lt_status = "SKIPPED" if profile else "UNAVAILABLE"
     if not profile:
         lib = folder / "rocblas.so"
         subprocess.run(
@@ -122,6 +134,32 @@ def benchmark(folder, profile, *, shapes="default", binary_opt=False):
         handle = ptr()
         if blas.rocblas_create_handle(ct.byref(handle)):
             raise RuntimeError("rocblas_create_handle failed")
+
+        # Optionally compile hipBLASLt harness (falls back cleanly if unavailable).
+        lt_so = folder / "hipblaslt.so"
+        lt_proc = subprocess.run(
+            [
+                "hipcc",
+                "-shared",
+                "-fPIC",
+                str(Path(__file__).resolve().parents[1] / "inference_bench/hipblaslt.cpp"),
+                "-lhipblaslt",
+                "-o",
+                str(lt_so),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if lt_proc.returncode == 0 and lt_so.exists():
+            lt_lib = ct.CDLL(str(lt_so.resolve()))
+            lt_lib.lt_create.argtypes = [ct.c_size_t]
+            lt_lib.lt_create.restype = ptr
+            lt_lib.lt_destroy.argtypes = [ptr]
+            lt_lib.lt_project.argtypes = [ptr, ptr, *([ct.c_int] * 5), ptr, ptr, ptr, ptr]
+            lt_lib.lt_project.restype = ct.c_int
+            lt_ctx = lt_lib.lt_create(32 * 1024 * 1024)
+            lt_status = "AVAILABLE" if lt_ctx else "INIT_FAILED"
     try:
         for label, (m, n, k) in selected.items():
             kind = _shape_kind(label)
@@ -163,6 +201,21 @@ def benchmark(folder, profile, *, shapes="default", binary_opt=False):
             pytorch()
             torch.testing.assert_close(z, ref.to(dtype), atol=0, rtol=0)
             methods = {"mica": launch, "rocblas": rocblas, "torch": pytorch}
+            if lt_lib is not None and lt_ctx:
+                y_lt = torch.empty_like(ref)
+                lt_dtype_mode = 1 if bf16 else 0
+
+                def hipblaslt_run():
+                    st = lt_lib.lt_project(
+                        lt_ctx, stream, m, n, k, lt_dtype_mode, 0,
+                        x.data_ptr(), w.data_ptr(), None, y_lt.data_ptr(),
+                    )
+                    if st:
+                        raise RuntimeError(f"hipblasLtMatmul status {st}")
+
+                hipblaslt_run()
+                torch.testing.assert_close(y_lt, ref, atol=0, rtol=0)
+                methods["hipblaslt"] = hipblaslt_run
             if binary_opt:
                 opt_img = optimize_binary(raw_img).rebuilt
                 verify_equivalence(raw_img, opt_img)
@@ -211,11 +264,14 @@ def benchmark(folder, profile, *, shapes="default", binary_opt=False):
         for mod in opt_modules:
             mod.close()
         if not profile:
+            if lt_lib is not None and lt_ctx:
+                lt_lib.lt_destroy(lt_ctx)
             blas.rocblas_destroy_handle(handle)
     return dict(
         device=environment["name"],
         torch=torch.__version__,
         hip=torch.version.hip,
+        hipblaslt=dict(status=lt_status),
         amd_smi=None if profile else collect_amd_smi(),
         rows=rows,
     )
@@ -232,9 +288,9 @@ def main(argv=None):
     parser.add_argument("--binary", action="store_true", help="validate binary scheduling before timing")
     parser.add_argument(
         "--shapes",
-        choices=("default", "llm", "all"),
+        choices=("default", "llm", "hipblaslt", "all"),
         default="default",
-        help="problem shape suite for timing (llm adds 4096^3 and 4096x8192x4096)",
+        help="problem shape suite for timing (llm adds 4096^3 and 4096x8192x4096; hipblaslt sweeps M=32..4096)",
     )
     parser.add_argument("--aiter-cache", type=Path, help="include pinned gfx942 AITER cases from a local cache")
     parser.add_argument("--seed", type=int, default=7, help="validation input seed")

@@ -10,6 +10,7 @@ from typing import Any
 from mica.compiler import CompiledKernel, compile
 from kernels.decode_gemv import build_decode_gemv, decode_grid
 from kernels.gemm_v3_swizzle_db import build_gemm_v3_swizzle_db, gemm_v3_grid
+from kernels.gemm_v5_tiled import GEMM_V5_PRESETS, build_gemm_v5_tiled, gemm_v5_grid
 
 
 @dataclass
@@ -92,3 +93,53 @@ class LinearDispatcher:
                 }
             )
         return rows
+
+
+class GemmV5Dispatcher:
+    """Selects across `decode_gemv` and GEMM v5 presets (`32x128`, `64x128`, `128x128`, `128x256`)."""
+
+    def __init__(self, *, target: str = "gfx942", decode_threshold: int = 16) -> None:
+        self.target = target
+        self.decode_threshold = decode_threshold
+        self._decode = compile(build_decode_gemv(target=target))
+        self._presets: dict[str, tuple[Any, CompiledKernel]] = {}
+        preset_names = (
+            ("skinny_32x128", "mid_64x128", "balanced_128x128", "pingpong_128x256")
+            if target == "gfx942"
+            else ("cdna4_128x256_k64",)
+        )
+        for name in preset_names:
+            cfg = GEMM_V5_PRESETS[name]
+            self._presets[name] = (cfg, compile(build_gemm_v5_tiled(cfg), verify_waits=True))
+
+    def select(self, m: int, n: int, k: int) -> DispatchDecision:
+        if m <= self.decode_threshold:
+            return DispatchDecision(
+                kernel=self._decode,
+                regime="decode_memory_bound",
+                batch_invariant=False,
+                grid=decode_grid(m, n, k),
+            )
+        if self.target == "gfx950":
+            chosen = "cdna4_128x256_k64"
+        elif m <= 32:
+            chosen = "skinny_32x128"
+        elif m <= 64:
+            chosen = "mid_64x128"
+        elif m <= 256:
+            chosen = "balanced_128x128"
+        else:
+            chosen = "pingpong_128x256"
+        cfg, kern = self._presets[chosen]
+        padded = (
+            (m + cfg.tile_m - 1) // cfg.tile_m * cfg.tile_m,
+            (n + cfg.tile_n - 1) // cfg.tile_n * cfg.tile_n,
+            (k + cfg.tile_k - 1) // cfg.tile_k * cfg.tile_k,
+        )
+        return DispatchDecision(
+            kernel=kern,
+            regime="prefill_compute_bound",
+            batch_invariant=False,
+            grid=gemm_v5_grid(*padded, cfg),
+            padded_shape=padded,
+        )

@@ -9,6 +9,14 @@ from kernels.gemm_v4_fp8_splitk import (
     gemm_mxfp4_grid,
     splitk_reduce_grid,
 )
+from kernels.gemm_v5_tiled import (
+    GEMM_V5_PRESETS,
+    GemmV5Config,
+    build_gemm_v5_splitk_reduce,
+    build_gemm_v5_tiled,
+    gemm_v5_grid,
+    gemm_v5_reduce_grid,
+)
 from kernels.moe_topk_router import build_moe_topk_router, moe_router_grid
 from kernels.paged_attention import build_paged_attention, paged_attention_grid
 from kernels.rmsnorm import build_rmsnorm, rmsnorm_grid
@@ -16,9 +24,13 @@ from kernels.rope import build_rope, rope_grid
 from kernels.swiglu import build_swiglu, swiglu_grid
 
 __all__ = [
+    "GEMM_V5_PRESETS",
+    "GemmV5Config",
     "build_flash_attention",
     "build_gemm_fp8_splitk",
     "build_gemm_mxfp4_cdna4",
+    "build_gemm_v5_splitk_reduce",
+    "build_gemm_v5_tiled",
     "build_moe_topk_router",
     "build_paged_attention",
     "build_rmsnorm",
@@ -28,6 +40,8 @@ __all__ = [
     "flash_attention_grid",
     "gemm_fp8_splitk_grid",
     "gemm_mxfp4_grid",
+    "gemm_v5_grid",
+    "gemm_v5_reduce_grid",
     "moe_router_grid",
     "paged_attention_grid",
     "rmsnorm_grid",
