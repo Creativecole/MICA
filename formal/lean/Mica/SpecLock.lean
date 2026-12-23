@@ -368,4 +368,53 @@ def lock_RegAlloc_checkAllocation (prob : Mica.RegAlloc.AllocProblem) (assign : 
   prob.physBlocks.all (Mica.RegAlloc.checkPhysBlock prob.values assign) &&
   prob.asyncConflicts.all (Mica.RegAlloc.checkAsyncPair prob.values assign)
 
+def lock_Layout_offset : List Nat → List Nat → Nat
+  | [], _ => 0
+  | _, [] => 0
+  | d :: ds, c :: cs => c * d + lock_Layout_offset ds cs
+
+def lock_Swizzle_gemmV3WorstConflict (banks : Nat) (useSwizzle : Bool) : Nat :=
+  ([0, 1, 2, 3].map fun sub =>
+    let offs := if useSwizzle then Mica.Swizzle.gemmV3SwizzledOffsets sub 256 else Mica.Swizzle.gemmV3RawOffsets sub 256
+    (Mica.Swizzle.analyzeLdsBanks offs banks 8 banks).maxWayConflict).foldl max 1
+
+def lock_Address_mulHiU32 (a b : BitVec 32) : BitVec 32 :=
+  ((a.zeroExtend 64 * b.zeroExtend 64) >>> 32).truncate 32
+
+def lock_RegAlloc_checkInterferenceEdge (values : List Mica.RegAlloc.ValueSpec) (assign : Nat → Option Nat)
+    (edge : Nat × Nat) : Bool :=
+  let (u, v) := edge
+  if u == v then true
+  else
+    values.all fun vu =>
+      if vu.id != u then true
+      else
+        values.all fun vv =>
+          if vv.id != v || vu.file != vv.file then true
+          else
+            match assign u, assign v with
+            | some su, some sv =>
+                Mica.RegAlloc.intervalsDisjointBool ⟨su, vu.dwords⟩ ⟨sv, vv.dwords⟩
+            | _, _ => false
+
+def lock_RegAlloc_checkRewrite (values : List Mica.RegAlloc.ValueSpec) (assign : Nat → Option Nat)
+    (vOp : Mica.RegAlloc.VirtOperand) (pOp : Mica.RegAlloc.PhysOperand) : Bool :=
+  match vOp, pOp with
+  | .virt id, .phys file range =>
+      match Mica.RegAlloc.findValue values id, assign id with
+      | some v, some s =>
+          (v.file == file) && (range.start == s) && (range.dwords == v.dwords)
+      | _, _ => false
+  | .virtSlice id off cnt, .phys file range =>
+      match Mica.RegAlloc.findValue values id, assign id with
+      | some v, some s =>
+          decide (cnt > 0 ∧ off + cnt ≤ v.dwords) &&
+          (v.file == file) && (range.start == s + off) && (range.dwords == cnt)
+      | _, _ => false
+  | .phys f1 r1, .phys f2 r2 => (f1 == f2) && (r1 == r2)
+  | .named n1, .named n2 => n1 == n2
+  | .imm i1, .imm i2 => i1 == i2
+  | .label l1, .label l2 => l1 == l2
+  | _, _ => false
+
 end Mica.SpecLock

@@ -25,7 +25,7 @@ If every component below is sound, then a passing verification run guarantees th
 | Component | Role in TCB | Exposure / Mitigation |
 | --- | --- | --- |
 | **Lean 4 kernel (`v4.37.1`)** | Type-checks every theorem in `formal/lean/Mica/` and audits transitive axioms. | Upstream proof-assistant kernel; pinned via `formal/lean/lean-toolchain`. Only `{propext, Classical.choice, Quot.sound}` permitted; `sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`, and custom axioms are rejected. |
-| **`Mica/SpecLock.lean` & `Mica/AuditAxioms.lean`** | Locks all 48 required theorem types AND 9 core specification definition bodies via kernel definitional equality (`isDefEq`) and verifies axiom sets. | Small, human-readable files in the protected surface. |
+| **`Mica/SpecLock.lean` & `Mica/AuditAxioms.lean`** | Locks all 48 required theorem types AND 14 core specification definition bodies via kernel definitional equality (`isDefEq`) and verifies axiom sets. | Small, human-readable files in the protected surface. |
 | **Z3 (`z3-solver==4.16.0.0`)** | Discharges BitVec SMT safety queries (`Pre ∧ ¬Safe == UNSAT`) and checks precondition satisfiability (`Pre == SAT`). | Pinned in `pyproject.toml` and `uv.lock`; solver errors/timeouts/unknowns fail closed. |
 | **`crates/mica-verify`** | Independently validates register allocation `(virtual_ir, physical_ir, report)` with zero dependency on `crates/mica-passes`. | Core soundness invariants mirrored and proved in `Mica/RegAlloc.lean`; continuously attacked by 11+ mutation classes in CI. |
 | **`python/mica/verify_address.py`** | Lifts compiled physical IR to Z3 BitVec constraints and verifies inductive loop invariants. | Small, explicit instruction semantics table; unknown instructions or unmodeled control flow return `UNSUPPORTED` (fail-closed); validated by 13+ negative counterexample tests with concrete replay. |
@@ -49,6 +49,13 @@ Changes to any file below can weaken verification guarantees and must require hu
 - `formal/lean/Mica/`
 - `formal/lean/lean-toolchain`
 - `crates/mica-verify/`
+- `crates/mica-passes/src/rewrite/equiv.rs`
+- `crates/mica-passes/src/rewrite/dep.rs`
+- `crates/mica-passes/src/rewrite/alias.rs`
+- `crates/mica-passes/src/waitcnt.rs`
+- `crates/mica-passes/src/hazards.rs`
+- `crates/mica-codegen/src/roundtrip.rs`
+- `crates/mica-py/src/verifier.rs`
 - `python/mica/verify_address.py`
 - `python/mica/verify_artifact.py`
 - `python/mica/verify_regalloc.py`

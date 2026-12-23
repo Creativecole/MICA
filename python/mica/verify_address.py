@@ -772,9 +772,31 @@ class CDNASymbolicMachine:
             prev_no_ovf = a.ptr64_no_overflow_bv if a.ptr64_no_overflow_bv is not None else b.ptr64_no_overflow_bv
             combined_no_ovf = z3.And(prev_no_ovf, z3.Not(carry_out)) if prev_no_ovf is not None else z3.Not(carry_out)
 
+            # Propagate nowrap constraints: in the unpaired `hi_other == 0` path, carry
+            # `lo_other.nowrap_int` so a dropped `s_mul_hi_u32` fails on >4 GiB wraparound.
+            # In the paired 64-bit mul path, propagate operand nowrap from `a`/`b` only
+            # (the full 64-bit product IS permitted to exceed 2^32).
+            ni, nb = self._combine_nowrap(a, b)
+            if base_hi_op is not None and lo_other is not None:
+                if (
+                    hi_other.mul64_part == "hi"
+                    and lo_other.mul64_part == "lo"
+                    and hi_other.mul64_key == lo_other.mul64_key
+                ):
+                    ni.extend(hi_other.nowrap_int)
+                    nb.extend(hi_other.nowrap_bv)
+                elif hi_other.const == 0:
+                    ni.extend(lo_other.nowrap_int)
+                    nb.extend(lo_other.nowrap_bv)
+            elif base_hi_op is None:
+                ni.extend(a.nowrap_int)
+                ni.extend(b.nowrap_int)
+
             res = SymVal(
                 bv=bv_res,
                 exact=None,
+                nowrap_int=ni,
+                nowrap_bv=nb,
                 ptr64_exact=ptr64_exact,
                 ptr64_carry_valid=carry_valid,
                 ptr64_no_overflow_bv=combined_no_ovf,
@@ -898,12 +920,15 @@ class CDNASymbolicMachine:
             b = self._read_operand(srcs[1], pc)
             key, prod64_sym = self._get_mul64_prod(a, b)
             bv_res = z3.Extract(63, 32, z3.ZeroExt(32, a.bv) * z3.ZeroExt(32, b.bv))
+            ni, nb = self._combine_nowrap(a, b)
             ea = self._ensure_tid_exact(a, f"mulhi_a_pc{pc}") if a.tid_only else a.exact
             eb = self._ensure_tid_exact(b, f"mulhi_b_pc{pc}") if b.tid_only else b.exact
             exact_prod = (ea * eb) if (ea is not None and eb is not None) else None
             res = SymVal(
                 bv=bv_res,
                 exact=None,
+                nowrap_int=ni,
+                nowrap_bv=nb,
                 mul64_key=key,
                 mul64_part="hi",
                 mul64_prod_bv=prod64_sym,
@@ -1374,17 +1399,42 @@ class CDNASymbolicMachine:
             if dsts and "Phys" in dsts[0]:
                 p = dsts[0]["Phys"]
                 self.named_masks[(str(p["file"]), int(p["start"]))] = self.exec_bv
+                for k in range(int(p["count"])):
+                    rkey = (str(p["file"]), int(p["start"]) + k)
+                    self.regs[rkey] = SymVal(
+                        bv=z3.BitVec(f"saveexec_{rkey[0]}{rkey[1]}_pc{pc}", 32),
+                        exact=None,
+                        opaque=True,
+                    )
             self.exec_bv = z3.And(self.exec_bv, src_pred)
+            # SCC reflects wave-wide (new_exec != 0), not a single lane's exec bit.
+            self.scc_bv = z3.Bool(f"scc_saveexec_pc{pc}")
+            self.scc_int = None
+            self.scc_kind = "unknown"
             return None
 
         if mn in ("s_mov_b64", "s_or_b64"):
             if dsts and "Named" in dsts[0] and str(dsts[0]["Named"]).lower() == "exec":
                 src_op = srcs[-1]
+                if "Int" in src_op:
+                    iv = int(src_op["Int"])
+                    if iv == -1 or iv == 0xFFFF_FFFF_FFFF_FFFF:
+                        restored = z3.BoolVal(True)
+                    elif iv == 0:
+                        restored = z3.BoolVal(False)
+                    else:
+                        raise UnsupportedError(f"pc:{pc}", f"unsupported exec constant {iv}")
+                    self.exec_bv = restored if mn == "s_mov_b64" else z3.Or(self.exec_bv, restored)
+                    return None
                 if "Phys" in src_op:
                     p = src_op["Phys"]
-                    restored = self.named_masks.get((str(p["file"]), int(p["start"])), z3.BoolVal(True))
+                    key = (str(p["file"]), int(p["start"]))
+                    if key not in self.named_masks:
+                        raise UnsupportedError(f"pc:{pc}", f"restoring exec from unrecorded mask {key[0]}{key[1]}")
+                    restored = self.named_masks[key]
                     self.exec_bv = restored if mn == "s_mov_b64" else z3.Or(self.exec_bv, restored)
-                return None
+                    return None
+                raise UnsupportedError(f"pc:{pc}", f"unsupported exec write source {src_op!r}")
 
         # 9. Control flow branches
         if mn in ("s_branch", "s_cbranch_scc0", "s_cbranch_scc1", "s_cbranch_vccz", "s_cbranch_vccnz", "s_cbranch_execz"):
@@ -2524,8 +2574,9 @@ def _build_memory_obligations(
                     if num_rec_int is None:
                         raise UnsupportedError(f"pc:{acc.pc}", f"missing exact num_records model for '{buf_name}'")
 
-                    # Check num_records no-32-bit-wrap and descriptor fits within declared tensor allocation!
-                    desc_conds = list(r2.nowrap_int) + [
+                    # Check num_records and high-pointer nowrap (catches dropped s_mul_hi_u32)
+                    # and verify descriptor fits within declared tensor allocation!
+                    desc_conds = list(r1.nowrap_int) + list(r2.nowrap_int) + [
                         num_rec_int >= 0,
                         num_rec_int < _U32_LIMIT,
                         r1.ptr64_exact >= bspec.base_int,
@@ -3170,6 +3221,13 @@ def _execute_and_verify_program(
                 backedge_path_int = list(path_int)
             else:
                 raise UnsupportedError(f"pc:{backedge_idx}", f"unsupported backedge '{backedge_mn}'")
+
+            # Verify EXEC predicate is invariant across the loop backedge.
+            if loop_state.exec_bv.sexpr() != entry_state.exec_bv.sexpr():
+                raise UnsupportedError(
+                    "loop_backedge:exec",
+                    "EXEC mask changed across loop backedge without restoring entry value",
+                )
 
             # Phase E: Prove Inductive Step (value + ALL intermediate nowrap conditions) at the backedge!
             for rkey, (pre_v, delta_int, _) in iv_map.items():

@@ -285,6 +285,129 @@ const fn ranges_overlap(a_start: u16, a_len: u16, b_start: u16, b_len: u16) -> b
     a0 < b1 && b0 < a1
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveKey {
+    Virt(u32),
+    PhysS(u16),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExecState {
+    Full,
+    NarrowedFrom(Option<SaveKey>),
+    NarrowedUnknown,
+}
+
+fn operand_save_key(op: &Operand) -> Option<SaveKey> {
+    match op {
+        Operand::Virt(id) => Some(SaveKey::Virt(id.0)),
+        Operand::Phys {
+            file: RegFile::S,
+            start,
+            count: 2,
+        } => Some(SaveKey::PhysS(*start)),
+        _ => None,
+    }
+}
+
+fn compute_exec_narrowed(prog: &Program, cfg: &LocalCfg) -> Vec<bool> {
+    let n = prog.instrs.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut in_st: Vec<Option<ExecState>> = vec![None; n];
+    let mut out_st: Vec<Option<ExecState>> = vec![None; n];
+    let mut changed = true;
+    let mut iters = 0usize;
+    let max_iters = n.saturating_mul(4).saturating_add(64);
+    while changed && iters <= max_iters {
+        changed = false;
+        iters += 1;
+        for i in 0..n {
+            if !cfg.reachable[i] {
+                continue;
+            }
+            let incoming = if i == 0 && cfg.preds[i].is_empty() {
+                ExecState::Full
+            } else {
+                let mut acc: Option<ExecState> = (i == 0).then_some(ExecState::Full);
+                for &p in &cfg.preds[i] {
+                    if let Some(ps) = out_st[p] {
+                        acc = Some(match acc {
+                            None => ps,
+                            Some(cur) if cur == ps => cur,
+                            Some(_) => ExecState::NarrowedUnknown,
+                        });
+                    }
+                }
+                acc.unwrap_or(ExecState::Full)
+            };
+            let next = step_exec_state(incoming, &prog.instrs[i]);
+            if in_st[i] != Some(incoming) || out_st[i] != Some(next) {
+                in_st[i] = Some(incoming);
+                out_st[i] = Some(next);
+                changed = true;
+            }
+        }
+    }
+    in_st
+        .into_iter()
+        .map(|st| st.is_some_and(|s| s != ExecState::Full))
+        .collect()
+}
+
+fn step_exec_state(state: ExecState, ins: &Instr) -> ExecState {
+    let lower = ins.mnemonic.trim().to_ascii_lowercase();
+    let norm = normalize_mnemonic(&lower);
+    let is_saveexec = norm.starts_with("s_and_saveexec_")
+        || norm.starts_with("s_andn2_saveexec_")
+        || norm.starts_with("s_or_saveexec_")
+        || norm.starts_with("s_xor_saveexec_");
+    if is_saveexec {
+        if state == ExecState::Full {
+            return ExecState::NarrowedFrom(ins.dsts.first().and_then(operand_save_key));
+        }
+        return ExecState::NarrowedUnknown;
+    }
+    if norm.starts_with("v_cmpx_") {
+        return ExecState::NarrowedUnknown;
+    }
+    let writes_exec = ins.dsts.iter().any(|op| {
+        matches!(op, Operand::Named(n) if matches!(n.as_str(), "exec" | "exec_lo" | "exec_hi"))
+    });
+    if writes_exec {
+        if norm == "s_mov_b64" {
+            if matches!(ins.srcs.first(), Some(Operand::Int(-1))) {
+                return ExecState::Full;
+            }
+            if let ExecState::NarrowedFrom(Some(k)) = state {
+                if ins.srcs.first().and_then(operand_save_key) == Some(k) {
+                    return ExecState::Full;
+                }
+            }
+        }
+        return ExecState::NarrowedUnknown;
+    }
+    if let ExecState::NarrowedFrom(Some(k)) = state {
+        let clobbers = ins.dsts.iter().any(|op| match (k, op) {
+            (SaveKey::Virt(id), Operand::Virt(d) | Operand::VirtSlice { id: d, .. }) => d.0 == id,
+            (
+                SaveKey::PhysS(s),
+                Operand::Phys {
+                    file: RegFile::S,
+                    start,
+                    count,
+                },
+            ) => ranges_overlap(s, 2, *start, *count),
+            _ => false,
+        });
+        if clobbers {
+            return ExecState::NarrowedUnknown;
+        }
+    }
+    state
+}
+
 fn is_rmw_mnemonic(mnemonic: &str) -> bool {
     let lower = mnemonic.trim().to_ascii_lowercase();
     let norm = normalize_mnemonic(&lower);
@@ -292,10 +415,18 @@ fn is_rmw_mnemonic(mnemonic: &str) -> bool {
         || norm.starts_with("s_mulk_")
         || norm.starts_with("s_bitset0_")
         || norm.starts_with("s_bitset1_")
+        || norm.starts_with("s_cmov_")
         || norm.starts_with("v_fmac_")
         || norm.starts_with("v_mac_")
         || norm.starts_with("v_pk_fmac_")
         || norm.starts_with("v_dot")
+        || norm.starts_with("v_cvt_pk_fp8_")
+        || norm.starts_with("v_cvt_pk_bf8_")
+        || norm == "v_writelane_b32"
+        || norm == "v_swap_b32"
+        || norm == "v_permlane16_swap_b32"
+        || norm == "v_permlane32_swap_b32"
+        || norm.contains("_d16")
 }
 
 fn check_value_table_and_assignments<'a>(
@@ -748,6 +879,7 @@ fn check_liveness_and_interference(
     violations: &mut Vec<RegAllocViolation>,
 ) -> LivenessResult {
     let n = virtual_prog.instrs.len();
+    let exec_narrowed = compute_exec_narrowed(virtual_prog, cfg);
     let mut defs: Vec<Vec<u32>> = vec![Vec::new(); n];
     let mut whole_defs: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n];
     let mut uses: Vec<Vec<u32>> = vec![Vec::new(); n];
@@ -757,16 +889,26 @@ fn check_liveness_and_interference(
         for op in &ins.dsts {
             match op {
                 Operand::Virt(id) if val_index.get(id.0).is_some() => {
+                    let partial_exec = exec_narrowed[i]
+                        && matches!(
+                            val_index.get(id.0).map(|v| v.file),
+                            Some(RegFile::V | RegFile::A)
+                        );
                     defs[i].push(id.0);
-                    if rmw {
+                    if rmw || partial_exec {
                         uses[i].push(id.0);
                     } else {
                         whole_defs[i].insert(id.0);
                     }
                 }
                 Operand::VirtSlice { id, .. } if val_index.get(id.0).is_some() => {
+                    let partial_exec = exec_narrowed[i]
+                        && matches!(
+                            val_index.get(id.0).map(|v| v.file),
+                            Some(RegFile::V | RegFile::A)
+                        );
                     defs[i].push(id.0);
-                    if rmw {
+                    if rmw || partial_exec {
                         uses[i].push(id.0);
                     }
                 }
@@ -913,6 +1055,7 @@ fn check_liveness_and_interference(
     // Independent backward CFG liveness fixpoint over explicit `Operand::Phys` registers so
     // virtual values cannot clobber a live explicit physical register across instructions.
     let mut phys_defs: Vec<BTreeSet<(RegFile, u16)>> = vec![BTreeSet::new(); n];
+    let mut phys_whole_defs: Vec<BTreeSet<(RegFile, u16)>> = vec![BTreeSet::new(); n];
     let mut phys_uses: Vec<BTreeSet<(RegFile, u16)>> = vec![BTreeSet::new(); n];
     let mut has_explicit_phys = false;
     for (i, ins) in virtual_prog.instrs.iter().enumerate() {
@@ -920,12 +1063,15 @@ fn check_liveness_and_interference(
         for op in &ins.dsts {
             if let Operand::Phys { file, start, count } = op {
                 has_explicit_phys = true;
+                let partial_exec = exec_narrowed[i] && matches!(file, RegFile::V | RegFile::A);
                 let limit = file_limit(spec, *file);
                 let end = start.saturating_add(*count).min(limit);
                 for r in *start..end {
                     phys_defs[i].insert((*file, r));
-                    if rmw {
+                    if rmw || partial_exec {
                         phys_uses[i].insert((*file, r));
+                    } else {
+                        phys_whole_defs[i].insert((*file, r));
                     }
                 }
             }
@@ -954,7 +1100,7 @@ fn check_liveness_and_interference(
                     out_set.extend(&phys_live_in[s]);
                 }
                 let mut in_set = out_set.clone();
-                for d in &phys_defs[i] {
+                for d in &phys_whole_defs[i] {
                     in_set.remove(d);
                 }
                 for &u in &phys_uses[i] {
@@ -3200,6 +3346,118 @@ mod tests {
             rep0.status, "CHECKED",
             "expected uppercase S_WAITCNT lgkmcnt(0) to drain s_memtime, got: {:?}",
             rep0.violations
+        );
+    }
+
+    #[test]
+    fn rejects_overlap_across_exec_narrowed_vgpr_write() {
+        let vprog = Program {
+            name: "exec_narrow_verify".into(),
+            target: Target::Gfx942,
+            wgsize: 64,
+            lds_bytes: 0,
+            args: vec![],
+            values: vec![
+                ValueDef {
+                    id: ValId(0),
+                    name: "saved".into(),
+                    file: RegFile::S,
+                    dwords: 2,
+                    align: 2,
+                    pinned: None,
+                    entry_live: false,
+                },
+                ValueDef {
+                    id: ValId(1),
+                    name: "x".into(),
+                    file: RegFile::V,
+                    dwords: 1,
+                    align: 1,
+                    pinned: Some(0),
+                    entry_live: true,
+                },
+                ValueDef {
+                    id: ValId(2),
+                    name: "dst".into(),
+                    file: RegFile::V,
+                    dwords: 1,
+                    align: 1,
+                    pinned: None,
+                    entry_live: false,
+                },
+                ValueDef {
+                    id: ValId(3),
+                    name: "other".into(),
+                    file: RegFile::V,
+                    dwords: 1,
+                    align: 1,
+                    pinned: None,
+                    entry_live: false,
+                },
+            ],
+            instrs: vec![
+                Instr::op(
+                    "v_mov_b32",
+                    vec![Operand::Virt(ValId(2))],
+                    vec![Operand::Int(1)],
+                    vec![],
+                ),
+                Instr::op(
+                    "s_and_saveexec_b64",
+                    vec![Operand::Virt(ValId(0))],
+                    vec![Operand::Named("vcc".into())],
+                    vec![],
+                ),
+                Instr::op(
+                    "v_mov_b32",
+                    vec![Operand::Virt(ValId(3))],
+                    vec![Operand::Virt(ValId(1))],
+                    vec![],
+                ),
+                Instr::op(
+                    "v_mov_b32",
+                    vec![Operand::Virt(ValId(2))],
+                    vec![Operand::Int(2)],
+                    vec![],
+                ),
+                Instr::op(
+                    "s_mov_b64",
+                    vec![Operand::Named("exec".into())],
+                    vec![Operand::Virt(ValId(0))],
+                    vec![],
+                ),
+                Instr::op(
+                    "v_add_u32",
+                    vec![Operand::Virt(ValId(1))],
+                    vec![Operand::Virt(ValId(2)), Operand::Virt(ValId(3))],
+                    vec![],
+                ),
+                Instr::op("s_endpgm", vec![], vec![], vec![]),
+            ],
+            user_sgpr_count: 2,
+            workgroup_ids: [false, false, false],
+        };
+        let mut bad_assign = BTreeMap::new();
+        bad_assign.insert(0, 2);
+        bad_assign.insert(1, 0);
+        bad_assign.insert(2, 1);
+        bad_assign.insert(3, 1); // overlaps dst across EXEC-narrowed write!
+        let pprog = rewrite_program(&vprog, &bad_assign);
+        let claim = RegAllocClaim {
+            assignments: bad_assign,
+            vgpr_allocated: 2,
+            sgpr_allocated: 4,
+            agpr_allocated: 0,
+            vgpr_peak_live: None,
+            sgpr_peak_live: None,
+            agpr_peak_live: None,
+        };
+        let rep = validate_regalloc(&vprog, &pprog, &claim, false);
+        assert_eq!(rep.status, "FAILED");
+        assert!(
+            rep.violations.iter().any(|v| v.code == "LIVE_OVERLAP"),
+            "expected LIVE_OVERLAP for EXEC-narrowed partial write, got {:?}",
+            rep.violations
         );
     }
 }

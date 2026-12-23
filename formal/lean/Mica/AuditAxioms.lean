@@ -74,13 +74,18 @@ private def requiredEntries : List (Name × Name) := [
 
 private def lockedDefs : List (Name × Name) := [
   (`Mica.Layout.validShape, `Mica.SpecLock.lock_Layout_validShape),
+  (`Mica.Layout.offset, `Mica.SpecLock.lock_Layout_offset),
   (`Mica.Layout.cosize, `Mica.SpecLock.lock_Layout_cosize),
   (`Mica.Layout.byteOffset, `Mica.SpecLock.lock_Layout_byteOffset),
   (`Mica.Swizzle.swizzleTerm, `Mica.SpecLock.lock_Swizzle_swizzleTerm),
   (`Mica.Swizzle.swizzle, `Mica.SpecLock.lock_Swizzle_swizzle),
   (`Mica.Swizzle.swizzleInv, `Mica.SpecLock.lock_Swizzle_swizzleInv),
+  (`Mica.Swizzle.gemmV3WorstConflict, `Mica.SpecLock.lock_Swizzle_gemmV3WorstConflict),
+  (`Mica.Address.mulHiU32, `Mica.SpecLock.lock_Address_mulHiU32),
   (`Mica.RegAlloc.intervalsDisjoint, `Mica.SpecLock.lock_RegAlloc_intervalsDisjoint),
   (`Mica.RegAlloc.checkValue, `Mica.SpecLock.lock_RegAlloc_checkValue),
+  (`Mica.RegAlloc.checkInterferenceEdge, `Mica.SpecLock.lock_RegAlloc_checkInterferenceEdge),
+  (`Mica.RegAlloc.checkRewrite, `Mica.SpecLock.lock_RegAlloc_checkRewrite),
   (`Mica.RegAlloc.checkAllocation, `Mica.SpecLock.lock_RegAlloc_checkAllocation)
 ]
 

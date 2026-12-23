@@ -53,18 +53,26 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
     // 0. Validate value table and virtual/physical operand bounds before indexing.
     validate_program_values_and_operands(prog, &spec)?;
 
-    // 1. Collect per-instruction def and use virtual value sets (RMW dsts are also read).
+    // 0b. Forward CFG analysis: non-RMW V/A writes under possibly-narrowed EXEC preserve inactive lanes.
+    let exec_narrowed = compute_exec_narrowed(prog, &snap.preds, &snap.reachable);
+
+    // 1. Collect per-instruction def and use virtual value sets (RMW dsts and EXEC-masked V/A dsts are also read).
     let mut defs: Vec<Vec<ValId>> = vec![Vec::new(); n];
     let mut uses: Vec<Vec<ValId>> = vec![Vec::new(); n];
+    let mut whole_defs: Vec<Vec<ValId>> = vec![Vec::new(); n];
     let mut rmw_flags: Vec<bool> = vec![false; n];
     for (i, ins) in prog.instrs.iter().enumerate() {
         let rmw = is_rmw_mnemonic(&ins.mnemonic);
         rmw_flags[i] = rmw;
         for op in &ins.dsts {
             if let Some(id) = op.virt_id() {
+                let file = prog.values[id.0 as usize].file;
+                let partial_exec = exec_narrowed[i] && matches!(file, RegFile::V | RegFile::A);
                 defs[i].push(id);
-                if rmw {
+                if rmw || partial_exec {
                     uses[i].push(id);
+                } else if matches!(op, Operand::Virt(_)) {
+                    whole_defs[i].push(id);
                 }
             }
         }
@@ -93,17 +101,8 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
                 out_set.extend(&live_in[s]);
             }
             let mut in_set = out_set.clone();
-            if !rmw_flags[i] {
-                for d in &defs[i] {
-                    // Only remove from live_in if this instruction writes the whole value (not a sub-slice).
-                    let is_whole = prog.instrs[i]
-                        .dsts
-                        .iter()
-                        .any(|op| matches!(op, Operand::Virt(vid) if vid == d));
-                    if is_whole {
-                        in_set.remove(d);
-                    }
-                }
+            for d in &whole_defs[i] {
+                in_set.remove(d);
             }
             for u in &uses[i] {
                 in_set.insert(*u);
@@ -173,6 +172,7 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
     // Independent backward CFG liveness fixpoint over explicit `Operand::Phys` registers so
     // virtual values never clobber a live explicit physical register across instructions.
     let mut phys_defs: Vec<BTreeSet<(RegFile, u16)>> = vec![BTreeSet::new(); n];
+    let mut phys_whole_defs: Vec<BTreeSet<(RegFile, u16)>> = vec![BTreeSet::new(); n];
     let mut phys_uses: Vec<BTreeSet<(RegFile, u16)>> = vec![BTreeSet::new(); n];
     let mut has_explicit_phys = false;
     for (i, ins) in prog.instrs.iter().enumerate() {
@@ -180,11 +180,14 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
         for op in &ins.dsts {
             if let Operand::Phys { file, start, count } = op {
                 has_explicit_phys = true;
+                let partial_exec = exec_narrowed[i] && matches!(file, RegFile::V | RegFile::A);
                 let end = start.saturating_add(*count);
                 for r in *start..end {
                     phys_defs[i].insert((*file, r));
-                    if rmw {
+                    if rmw || partial_exec {
                         phys_uses[i].insert((*file, r));
+                    } else {
+                        phys_whole_defs[i].insert((*file, r));
                     }
                 }
             }
@@ -212,7 +215,7 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
                     out_set.extend(&phys_live_in[s]);
                 }
                 let mut in_set = out_set.clone();
-                for d in &phys_defs[i] {
+                for d in &phys_whole_defs[i] {
                     in_set.remove(d);
                 }
                 for &u in &phys_uses[i] {
@@ -597,6 +600,129 @@ const fn file_limit(spec: &TargetSpec, file: RegFile) -> u16 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveKey {
+    Virt(ValId),
+    PhysS(u16),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExecState {
+    Full,
+    NarrowedFrom(Option<SaveKey>),
+    NarrowedUnknown,
+}
+
+fn operand_save_key(op: &Operand) -> Option<SaveKey> {
+    match op {
+        Operand::Virt(id) => Some(SaveKey::Virt(*id)),
+        Operand::Phys {
+            file: RegFile::S,
+            start,
+            count: 2,
+        } => Some(SaveKey::PhysS(*start)),
+        _ => None,
+    }
+}
+
+fn compute_exec_narrowed(prog: &Program, preds: &[Vec<usize>], reachable: &[bool]) -> Vec<bool> {
+    let n = prog.instrs.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut in_st: Vec<Option<ExecState>> = vec![None; n];
+    let mut out_st: Vec<Option<ExecState>> = vec![None; n];
+    let mut changed = true;
+    let mut iters = 0usize;
+    let max_iters = n.saturating_mul(4).saturating_add(64);
+    while changed && iters <= max_iters {
+        changed = false;
+        iters += 1;
+        for i in 0..n {
+            if !reachable[i] {
+                continue;
+            }
+            let incoming = if i == 0 && preds[i].is_empty() {
+                ExecState::Full
+            } else {
+                let mut acc: Option<ExecState> = (i == 0).then_some(ExecState::Full);
+                for &p in &preds[i] {
+                    if let Some(ps) = out_st[p] {
+                        acc = Some(match acc {
+                            None => ps,
+                            Some(cur) if cur == ps => cur,
+                            Some(_) => ExecState::NarrowedUnknown,
+                        });
+                    }
+                }
+                acc.unwrap_or(ExecState::Full)
+            };
+            let next = step_exec_state(incoming, &prog.instrs[i]);
+            if in_st[i] != Some(incoming) || out_st[i] != Some(next) {
+                in_st[i] = Some(incoming);
+                out_st[i] = Some(next);
+                changed = true;
+            }
+        }
+    }
+    in_st
+        .into_iter()
+        .map(|st| st.is_some_and(|s| s != ExecState::Full))
+        .collect()
+}
+
+fn step_exec_state(state: ExecState, ins: &Instr) -> ExecState {
+    let lower = ins.mnemonic.trim().to_ascii_lowercase();
+    let norm = normalize_mnemonic(&lower);
+    let is_saveexec = norm.starts_with("s_and_saveexec_")
+        || norm.starts_with("s_andn2_saveexec_")
+        || norm.starts_with("s_or_saveexec_")
+        || norm.starts_with("s_xor_saveexec_");
+    if is_saveexec {
+        if state == ExecState::Full {
+            return ExecState::NarrowedFrom(ins.dsts.first().and_then(operand_save_key));
+        }
+        return ExecState::NarrowedUnknown;
+    }
+    if norm.starts_with("v_cmpx_") {
+        return ExecState::NarrowedUnknown;
+    }
+    let writes_exec = ins.dsts.iter().any(|op| {
+        matches!(op, Operand::Named(n) if matches!(n.as_str(), "exec" | "exec_lo" | "exec_hi"))
+    });
+    if writes_exec {
+        if norm == "s_mov_b64" {
+            if matches!(ins.srcs.first(), Some(Operand::Int(-1))) {
+                return ExecState::Full;
+            }
+            if let ExecState::NarrowedFrom(Some(k)) = state {
+                if ins.srcs.first().and_then(operand_save_key) == Some(k) {
+                    return ExecState::Full;
+                }
+            }
+        }
+        return ExecState::NarrowedUnknown;
+    }
+    if let ExecState::NarrowedFrom(Some(k)) = state {
+        let clobbers = ins.dsts.iter().any(|op| match (k, op) {
+            (SaveKey::Virt(id), Operand::Virt(d) | Operand::VirtSlice { id: d, .. }) => *d == id,
+            (
+                SaveKey::PhysS(s),
+                Operand::Phys {
+                    file: RegFile::S,
+                    start,
+                    count,
+                },
+            ) => ranges_overlap(s, 2, *start, *count),
+            _ => false,
+        });
+        if clobbers {
+            return ExecState::NarrowedUnknown;
+        }
+    }
+    state
+}
+
 fn is_rmw_mnemonic(mnemonic: &str) -> bool {
     let lower = mnemonic.trim().to_ascii_lowercase();
     let norm = normalize_mnemonic(&lower);
@@ -604,10 +730,18 @@ fn is_rmw_mnemonic(mnemonic: &str) -> bool {
         || norm.starts_with("s_mulk_")
         || norm.starts_with("s_bitset0_")
         || norm.starts_with("s_bitset1_")
+        || norm.starts_with("s_cmov_")
         || norm.starts_with("v_fmac_")
         || norm.starts_with("v_mac_")
         || norm.starts_with("v_pk_fmac_")
         || norm.starts_with("v_dot")
+        || norm.starts_with("v_cvt_pk_fp8_")
+        || norm.starts_with("v_cvt_pk_bf8_")
+        || norm == "v_writelane_b32"
+        || norm == "v_swap_b32"
+        || norm == "v_permlane16_swap_b32"
+        || norm == "v_permlane32_swap_b32"
+        || norm.contains("_d16")
 }
 
 fn dataflow_diag(instr_index: Option<usize>, instr_text: String, message: String) -> Diag {
@@ -1515,6 +1649,104 @@ mod tests {
         assert_ne!(
             clk_rep.assignments[&1], clk_rep.assignments[&3],
             "unordered s_memtime target must remain protected after lgkmcnt(1)"
+        );
+    }
+
+    #[test]
+    fn exec_narrowed_vgpr_write_preserves_inactive_lanes() {
+        // v_temp (id 2) is written before EXEC narrows, then v_dst (id 3) is written
+        // inside narrowed EXEC while v_temp is still read later. v_dst must NOT alias v_temp!
+        let prog = Program {
+            name: "exec_narrow_test".into(),
+            target: mica_isa::Target::Gfx942,
+            wgsize: 64,
+            lds_bytes: 0,
+            args: vec![],
+            values: vec![
+                ValueDef {
+                    id: ValId(0),
+                    name: "saved".into(),
+                    file: RegFile::S,
+                    dwords: 2,
+                    align: 2,
+                    pinned: None,
+                    entry_live: false,
+                },
+                ValueDef {
+                    id: ValId(1),
+                    name: "x".into(),
+                    file: RegFile::V,
+                    dwords: 1,
+                    align: 1,
+                    pinned: Some(0),
+                    entry_live: true,
+                },
+                ValueDef {
+                    id: ValId(2),
+                    name: "dst".into(),
+                    file: RegFile::V,
+                    dwords: 1,
+                    align: 1,
+                    pinned: None,
+                    entry_live: false,
+                },
+                ValueDef {
+                    id: ValId(3),
+                    name: "other".into(),
+                    file: RegFile::V,
+                    dwords: 1,
+                    align: 1,
+                    pinned: None,
+                    entry_live: false,
+                },
+            ],
+            instrs: vec![
+                Instr::op(
+                    "v_mov_b32",
+                    vec![Operand::Virt(ValId(2))],
+                    vec![Operand::Int(1)],
+                    vec![],
+                ),
+                Instr::op(
+                    "s_and_saveexec_b64",
+                    vec![Operand::Virt(ValId(0))],
+                    vec![Operand::Named("vcc".into())],
+                    vec![],
+                ),
+                Instr::op(
+                    "v_mov_b32",
+                    vec![Operand::Virt(ValId(3))],
+                    vec![Operand::Virt(ValId(1))],
+                    vec![],
+                ),
+                Instr::op(
+                    "v_mov_b32",
+                    vec![Operand::Virt(ValId(2))],
+                    vec![Operand::Int(2)],
+                    vec![],
+                ),
+                Instr::op(
+                    "s_mov_b64",
+                    vec![Operand::Named("exec".into())],
+                    vec![Operand::Virt(ValId(0))],
+                    vec![],
+                ),
+                Instr::op(
+                    "v_add_u32",
+                    vec![Operand::Virt(ValId(1))],
+                    vec![Operand::Virt(ValId(2)), Operand::Virt(ValId(3))],
+                    vec![],
+                ),
+                Instr::op("s_endpgm", vec![], vec![], vec![]),
+            ],
+            user_sgpr_count: 2,
+            workgroup_ids: [false, false, false],
+        };
+        let snap = Snapshot::build(prog).unwrap();
+        let (_out, rep) = allocate_registers(&snap).unwrap();
+        assert_ne!(
+            rep.assignments[&2], rep.assignments[&3],
+            "EXEC-masked write to dst (id 2) must preserve inactive lanes and not alias live other (id 3)"
         );
     }
 }

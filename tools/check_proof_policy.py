@@ -170,9 +170,9 @@ def check_lean_kernel_audit(repo_root: Path) -> tuple[list[str], dict[str, Any] 
 
     if audit_doc.get("status") != "ok":
         errors.append(f"AuditAxioms.lean reported non-ok status: {audit_doc.get('status')!r}")
-    if int(audit_doc.get("locked_def_count", 0)) < 9:
+    if int(audit_doc.get("locked_def_count", 0)) < 14:
         errors.append(
-            f"AuditAxioms.lean locked_def_count={audit_doc.get('locked_def_count', 0)} < 9 (core spec defs unlocked)"
+            f"AuditAxioms.lean locked_def_count={audit_doc.get('locked_def_count', 0)} < 14 (core spec defs unlocked)"
         )
 
     by_name = {row["name"]: row for row in audit_doc.get("theorems", [])}
@@ -380,7 +380,7 @@ def detect_protected_surface_changes(repo_root: Path, diff_base: str) -> list[st
     manifest = json.loads((repo_root / "formal" / "specs" / "coverage_manifest.json").read_text(encoding="utf-8"))
     protected = list(manifest["protected_paths"])
     proc = subprocess.run(
-        ["git", "--no-pager", "diff", "--name-only", f"{diff_base}...HEAD"],
+        ["git", "--no-pager", "diff", "--name-only", "--no-renames", f"{diff_base}...HEAD"],
         cwd=repo_root,
         text=True,
         capture_output=True,

@@ -148,3 +148,27 @@ def test_lean_source_scan_clean_and_negative_controls_reject_cheating() -> None:
         pytest.skip("Lean 4 `lake` not installed")
     for res in run_lean_negative_controls(ROOT):
         assert res["passed"] is True, res
+
+
+def test_dropped_s_mul_hi_u32_is_rejected() -> None:
+    if _import_z3() is None:
+        if REQUIRE_FORMAL:
+            pytest.fail("MICA_REQUIRE_FORMAL=1 but z3-solver missing")
+        pytest.skip("z3-solver not installed")
+    from mica.verify_address import _build_kernel_context, _execute_and_verify_program
+
+    z3_mod = _import_z3()
+    ctx = _build_kernel_context(z3_mod, "gemm_v1", target="gfx942")
+    instrs = ctx.physical_program["instrs"]
+    idx = next(i for i, ins in enumerate(instrs) if ins.get("mnemonic") == "s_mul_hi_u32")
+    hi_dst = instrs[idx]["dsts"][0]
+    instrs[idx] = {
+        "mnemonic": "s_mov_b32",
+        "label": None,
+        "dsts": [hi_dst],
+        "srcs": [{"Int": 0}],
+        "mods": [],
+    }
+    status, _, _, _, _, cxs, _ = _execute_and_verify_program(z3_mod, ctx, timeout_ms=15000)
+    assert status == "FAILED", f"expected FAILED when s_mul_hi_u32 is dropped, got {status} (cxs={cxs})"
+
