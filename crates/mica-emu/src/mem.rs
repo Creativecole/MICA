@@ -207,20 +207,6 @@ impl MemSpace<'_> {
     }
 
     #[inline]
-    pub(crate) fn read_u16(&mut self, buf: usize, start: usize) -> Option<u16> {
-        match self {
-            Self::Direct(b) => {
-                let src = b.get(buf)?.get(start..start + 2)?;
-                Some(u16::from_le_bytes(src.try_into().unwrap()))
-            }
-            Self::Parallel(w) => {
-                let bytes = w.read_bytes(buf, start, 2)?;
-                Some(u16::from_le_bytes([bytes[0], bytes[1]]))
-            }
-        }
-    }
-
-    #[inline]
     pub(crate) fn read_u32(&mut self, buf: usize, start: usize) -> Option<u32> {
         match self {
             Self::Direct(b) => {

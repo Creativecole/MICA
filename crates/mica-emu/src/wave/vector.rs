@@ -32,6 +32,36 @@ fn pack_f16_rtz(x: f32) -> u32 {
     sign | ((half_exp as u32) << 10) | (mant >> 13)
 }
 
+pub(super) fn pack_f16_rne(x: f32) -> u32 {
+    let bits = x.to_bits();
+    let sign = (bits >> 16) & 0x8000;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 255 {
+        return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let half_exp = exp - 112;
+    if half_exp >= 31 {
+        return sign | 0x7c00; // RNE overflows to infinity
+    }
+    if half_exp <= 0 {
+        let shift = 14 - half_exp;
+        if shift > 24 {
+            return sign;
+        }
+        let full = 0x0080_0000u32 | mant;
+        let q = full >> shift;
+        let rem = full & ((1u32 << shift) - 1);
+        let half = 1u32 << (shift - 1);
+        let rounded = q + u32::from(rem > half || (rem == half && (q & 1) != 0));
+        return sign | rounded;
+    }
+    let q = ((half_exp as u32) << 10) | (mant >> 13);
+    let rem = mant & 0x1fff;
+    let rounded = q + u32::from(rem > 0x1000 || (rem == 0x1000 && (q & 1) != 0));
+    sign | rounded
+}
+
 fn round_subnormal_fp8(fp8_exp: i32, mant: u32) -> u32 {
     let shift = (21 - fp8_exp) as u32;
     if shift > 24 {
@@ -389,6 +419,35 @@ impl Wave {
                 }
                 ("v_cvt_pkrtz_f16_f32", []) => {
                     pack_f16_rtz(f32::from_bits(x)) | (pack_f16_rtz(f32::from_bits(y)) << 16)
+                }
+                ("v_pk_add_f16", []) => {
+                    let lo = matrix::fp16(x & 0xffff) + matrix::fp16(y & 0xffff);
+                    let hi = matrix::fp16(x >> 16) + matrix::fp16(y >> 16);
+                    pack_f16_rne(lo) | (pack_f16_rne(hi) << 16)
+                }
+                ("v_pk_mul_f16", []) => {
+                    let lo = matrix::fp16(x & 0xffff) * matrix::fp16(y & 0xffff);
+                    let hi = matrix::fp16(x >> 16) * matrix::fp16(y >> 16);
+                    pack_f16_rne(lo) | (pack_f16_rne(hi) << 16)
+                }
+                ("v_pk_fma_f16", [z]) => {
+                    let c = self.value(z, lane)?;
+                    let lo = matrix::fp16(x & 0xffff)
+                        .mul_add(matrix::fp16(y & 0xffff), matrix::fp16(c & 0xffff));
+                    let hi =
+                        matrix::fp16(x >> 16).mul_add(matrix::fp16(y >> 16), matrix::fp16(c >> 16));
+                    pack_f16_rne(lo) | (pack_f16_rne(hi) << 16)
+                }
+                ("v_bfi_b32", [z]) => (x & y) | (!x & self.value(z, lane)?),
+                ("v_bfe_i32", [z]) => {
+                    let off = y & 31;
+                    let w = self.value(z, lane)? & 31;
+                    if w == 0 {
+                        0
+                    } else {
+                        let sh = 32 - w;
+                        (((x >> off) << sh) as i32 >> sh) as u32
+                    }
                 }
                 ("v_dot2_f32_bf16", [z]) => {
                     let acc = f32::from_bits(self.value(z, lane)?);

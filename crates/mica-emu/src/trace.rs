@@ -268,6 +268,10 @@ fn static_lds_name(op: &str) -> &'static str {
         "ds_read2st64_b64" => "ds_read2st64_b64",
         "ds_write2st64_b32" => "ds_write2st64_b32",
         "ds_write2st64_b64" => "ds_write2st64_b64",
+        "ds_add_u32" => "ds_add_u32",
+        "ds_add_f32" => "ds_add_f32",
+        "ds_min_f32" => "ds_min_f32",
+        "ds_max_f32" => "ds_max_f32",
         "buffer_load_dword_lds" => "buffer_load_dword_lds",
         _ => "ds_other",
     }
