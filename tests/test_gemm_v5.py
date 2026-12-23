@@ -14,9 +14,12 @@ from kernels import (
     GEMM_V5_PRESETS,
     GemmV5Config,
     build_gemm_v5_splitk_reduce,
+    build_gemm_v5_streamk,
+    build_gemm_v5_streamk_fixup,
     build_gemm_v5_tiled,
     gemm_v5_grid,
     gemm_v5_reduce_grid,
+    gemm_v5_streamk_plan,
 )
 from mica import analyze_binary, audit_code_object, compile, optimize_binary, roundtrip_co, verify_equivalence
 from mica.autotune import autotune_kernel, build_gemm_dispatch_table
@@ -68,6 +71,10 @@ def test_gemm_v5_presets_roundtrip_audit_lds_opt_and_emu(preset_name: str):
     assert lds["unanalyzed_ds_ops"] == 0
     assert lds["conflicted_ops"] == 0
     assert lds["max_way_conflict"] == 1
+    # Single-ds_write_b128 XOR-swizzle removes all mid-stage barriers on both gfx942 and gfx950.
+    assert m0["barriers"] == 5, f"{preset_name}: expected 5 barriers, got {m0['barriers']}"
+    if cfg.pingpong:
+        assert m0["pressure"]["estimated_waves_per_simd"] == 2
 
     opt = optimize_binary(co)
     assert verify_equivalence(co, opt.rebuilt)["verified"] is True
@@ -238,3 +245,77 @@ def test_bench_dry_run_and_hipblaslt_harness_structure():
         "lt_project",
     ):
         assert symbol in cpp, symbol
+
+
+@pytest.mark.parametrize("num_ctas", [2, 3, 5, 7])
+@pytest.mark.parametrize("epilogue,out_dtype", [("none", "fp32"), ("bias_gelu", "bf16")])
+def test_gemm_v5_streamk_deterministic_and_fused_fixup(num_ctas: int, epilogue: str, out_dtype: str):
+    cfg = GEMM_V5_PRESETS["skinny_32x128"]
+    sk_def = build_gemm_v5_streamk(cfg)
+    fx_def = build_gemm_v5_streamk_fixup(
+        cfg.tile_m, cfg.tile_n, epilogue="none", out_dtype="fp32", target=cfg.target
+    )
+    sk_co = compile(sk_def, verify_waits=True).emit_co()
+    fx_co = compile(fx_def, verify_waits=True).emit_co()
+    assert roundtrip_co(sk_co, target=cfg.target).rebuilt == sk_co
+    assert roundtrip_co(fx_co, target=cfg.target).rebuilt == fx_co
+    sk_opt = optimize_binary(sk_co)
+    fx_opt = optimize_binary(fx_co)
+    assert verify_equivalence(sk_co, sk_opt.rebuilt)["verified"] is True
+    assert verify_equivalence(fx_co, fx_opt.rebuilt)["verified"] is True
+
+    rng = np.random.default_rng(42 + num_ctas)
+    m, n, k = 64, 256, 128  # 4 tiles x 2 k_tiles = 8 work units
+    a_i = rng.integers(-3, 4, size=(m, k), dtype=np.int32).astype(np.float32)
+    b_i = rng.integers(-3, 4, size=(n, k), dtype=np.int32).astype(np.float32)
+    ref = (a_i @ b_i.T).ravel()
+    plan = gemm_v5_streamk_plan(m, n, k, cfg, num_ctas)
+    c = np.zeros(m * n, dtype=np.float32)
+    partials = np.zeros(max(1, plan["num_partials"]) * cfg.tile_m * cfg.tile_n, dtype=np.float32)
+    emulate_co(
+        sk_opt.rebuilt,
+        symbol=sk_def.name,
+        grid=(num_ctas, 1, 1),
+        args=(
+            bf16_bits(a_i.ravel()), bf16_bits(b_i.ravel()), c, partials,
+            plan["cta_offsets"], plan["work_desc"],
+            m, n, num_ctas, k * 2, plan["num_partials"], plan["num_segs"],
+        ),
+        check_async=True,
+    )
+    if plan["num_split_tiles"] > 0:
+        emulate_co(
+            fx_opt.rebuilt,
+            symbol=fx_def.name,
+            grid=(plan["num_split_tiles"], 1, 1),
+            args=(partials, c, plan["fixup_desc"], m, n, plan["num_partials"], plan["num_split_tiles"]),
+            check_async=True,
+        )
+    assert np.array_equal(c, ref), f"num_ctas={num_ctas} max_err={np.max(np.abs(c - ref))}"
+
+    # Verify fused bias_gelu + bf16 fixup path independently on split tiles.
+    if epilogue == "bias_gelu" and out_dtype == "bf16" and plan["num_split_tiles"] > 0:
+        fused_def = build_gemm_v5_streamk_fixup(
+            cfg.tile_m, cfg.tile_n, epilogue=epilogue, out_dtype=out_dtype, target=cfg.target
+        )
+        fused_co = compile(fused_def, verify_waits=True).emit_co()
+        assert roundtrip_co(fused_co, target=cfg.target).rebuilt == fused_co
+        assert verify_equivalence(fused_co, optimize_binary(fused_co).rebuilt)["verified"] is True
+        bias = rng.uniform(-0.5, 0.5, size=n).astype(np.float32)
+        out_bf = np.zeros(m * n, dtype=np.uint16)
+        emulate_co(
+            fused_co,
+            symbol=fused_def.name,
+            grid=(plan["num_split_tiles"], 1, 1),
+            args=(partials, bias, out_bf, plan["fixup_desc"], m, n, plan["num_partials"], plan["num_split_tiles"]),
+            check_async=True,
+        )
+        full_ref = _apply_epilogue((a_i @ b_i.T), bias, epilogue).astype(np.float32)
+        got_bf = _decode_bf16(out_bf.reshape(m, n))
+        # Check every split tile matches the fused reference.
+        for s_idx in range(plan["num_split_tiles"]):
+            packed = int(plan["fixup_desc"][s_idx * 4])
+            ty, tx = packed >> 16, packed & 0xFFFF
+            r0, r1 = ty * cfg.tile_m, (ty + 1) * cfg.tile_m
+            c0, c1 = tx * cfg.tile_n, (tx + 1) * cfg.tile_n
+            assert np.allclose(got_bf[r0:r1, c0:c1], full_ref[r0:r1, c0:c1], atol=3e-2, rtol=3e-2)

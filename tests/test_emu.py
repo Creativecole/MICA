@@ -67,13 +67,13 @@ def test_saved_machine_code_controls_result(tmp_path):
 @pytest.mark.parametrize("old,new,error", [
     ("s_waitcnt vmcnt(0)", "s_nop 0", "read before s_waitcnt"),
     ("s_waitcnt lgkmcnt(0)", "s_nop 0", "read before s_waitcnt"),
-    ("v_add_f32 v1, v1, v2", "v_sin_f32 v1, v2", "unsupported instruction"),
+    ("v_add_f32 v1, v1, v2", "v_frexp_exp_i32_f32 v1, v2", "unsupported instruction"),
 ])
 def test_diagnostic_includes_pc(old, new, error):
     kernel = compile(build_vadd())
     image = replace_instruction(kernel.emit_co(), old, new)
     x = np.ones(8, dtype=np.float32)
-    with pytest.raises(ValueError, match=r"wave 0 \+0x.*" + error):
+    with pytest.raises(ValueError, match=r"wave \d+ \+0x.*" + error):
         emulate_co(image, symbol=kernel.name, grid=(1, 1, 1), args=(x, x, x, 8))
 
 

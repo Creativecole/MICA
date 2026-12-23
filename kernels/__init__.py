@@ -13,9 +13,12 @@ from kernels.gemm_v5_tiled import (
     GEMM_V5_PRESETS,
     GemmV5Config,
     build_gemm_v5_splitk_reduce,
+    build_gemm_v5_streamk,
+    build_gemm_v5_streamk_fixup,
     build_gemm_v5_tiled,
     gemm_v5_grid,
     gemm_v5_reduce_grid,
+    gemm_v5_streamk_plan,
 )
 from kernels.moe_topk_router import build_moe_topk_router, moe_router_grid
 from kernels.paged_attention import build_paged_attention, paged_attention_grid
@@ -30,6 +33,8 @@ __all__ = [
     "build_gemm_fp8_splitk",
     "build_gemm_mxfp4_cdna4",
     "build_gemm_v5_splitk_reduce",
+    "build_gemm_v5_streamk",
+    "build_gemm_v5_streamk_fixup",
     "build_gemm_v5_tiled",
     "build_moe_topk_router",
     "build_paged_attention",
@@ -42,6 +47,7 @@ __all__ = [
     "gemm_mxfp4_grid",
     "gemm_v5_grid",
     "gemm_v5_reduce_grid",
+    "gemm_v5_streamk_plan",
     "moe_router_grid",
     "paged_attention_grid",
     "rmsnorm_grid",
