@@ -835,7 +835,7 @@ fn decode_vop3(
     let op_sel = (w0 >> 11) & 0xF;
     let omod = (w1 >> 27) & 0x3;
     let neg_bits = (w1 >> 29) & 0x7;
-    let is_bitop3 = entry.mnem == "v_bitop3_b16";
+    let is_bitop3 = matches!(entry.mnem.as_str(), "v_bitop3_b16" | "v_bitop3_b32");
     let is_permlane_swap = matches!(
         entry.mnem.as_str(),
         "v_permlane16_swap_b32" | "v_permlane32_swap_b32"
@@ -882,7 +882,7 @@ fn decode_vop3(
     }
     let mut text = join_mnem(&mnem, &parts);
     if is_bitop3 {
-        let imm8 = (abs_bits & 7) | ((omod & 3) << 3) | ((neg_bits & 7) << 5);
+        let imm8 = (neg_bits & 7) | ((abs_bits & 7) << 3) | ((omod & 3) << 6);
         text.push_str(&format!(" bitop3:{imm8:#x}"));
     } else if is_permlane_swap {
         if (op_sel & 2) != 0 {
@@ -1074,7 +1074,8 @@ fn decode_vop3p(
                 parts.push(fmt_vop3_src(src1, width(w1 >> 29, o.dwords), is_acc));
             }
             "src2" => {
-                let is_acc = o.kind == "OPR_SRC_ACCVGPR" || (is_mfma && acc_cd);
+                let is_smfmac = entry.mnem.starts_with("v_smfmac_");
+                let is_acc = !is_smfmac && (o.kind == "OPR_SRC_ACCVGPR" || (is_mfma && acc_cd));
                 parts.push(fmt_vop3_src(src2, o.dwords, is_acc));
             }
             _ => {}
@@ -1270,10 +1271,14 @@ fn decode_mtbuf(
     let offset = w0 & 0x0FFF;
     let offen = ((w0 >> 12) & 1) != 0;
     let idxen = ((w0 >> 13) & 1) != 0;
+    let sc0 = ((w0 >> 14) & 1) != 0;
     let op = ((w0 >> 15) & 0xF) as u16;
+    let dfmt = (w0 >> 19) & 0xF;
+    let nfmt = (w0 >> 23) & 0x7;
     let vaddr = w1 & 0xFF;
     let vdata = (w1 >> 8) & 0xFF;
     let srsrc = ((w1 >> 16) & 0x1F) * 4;
+    let nt = ((w1 >> 22) & 1) != 0;
     let acc = ((w1 >> 23) & 1) != 0;
     let soffset = ((w1 >> 24) & 0xFF) as u8;
 
@@ -1299,6 +1304,9 @@ fn decode_mtbuf(
         }
     }
     let mut text = join_mnem(&entry.mnem, &parts);
+    if dfmt != 0 || nfmt != 0 {
+        text.push_str(&format!(" format:[{dfmt},{nfmt}]"));
+    }
     if idxen {
         text.push_str(" idxen");
     }
@@ -1307,6 +1315,12 @@ fn decode_mtbuf(
     }
     if offset != 0 {
         text.push_str(&format!(" offset:{offset}"));
+    }
+    if sc0 {
+        text.push_str(" sc0");
+    }
+    if nt {
+        text.push_str(" nt");
     }
     Ok((8, text))
 }
@@ -1349,11 +1363,12 @@ fn decode_flat_global_scratch(
     let data_file = if acc { 'a' } else { 'v' };
     let saddr_is_off = saddr == 0x7F;
     let is_atomic = entry.mnem.contains("_atomic_");
+    let is_lds_dma = entry.mnem.contains("_load_lds_");
     let mut parts = Vec::with_capacity(entry.ops.len());
     for o in &entry.ops {
         match o.field.as_str() {
             "vdst" => {
-                if is_atomic && !sc0 {
+                if (is_atomic && !sc0) || is_lds_dma {
                     continue;
                 }
                 parts.push(fmt_reg(data_file, vdst, o.dwords));

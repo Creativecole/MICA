@@ -23,6 +23,7 @@ use std::sync::{
 };
 
 const KERNARG: u64 = 1 << 32;
+pub(crate) const DISPATCH_PTR: u64 = 0x0000_0000_8000_0000;
 pub(crate) const SHARED_APERTURE_HI: u32 = 0x0001_0000;
 pub(crate) const SHARED_APERTURE: u64 = (SHARED_APERTURE_HI as u64) << 32;
 pub(crate) const PRIVATE_APERTURE_HI: u32 = 0x0002_0000;
@@ -115,11 +116,23 @@ fn launch(
     // Some V4 assembly objects leave KERNARG_SIZE zero. The metadata
     // still has to describe each argument and exactly fill the segment.
     let metadata_size = abi == 4 && kd[8..12] == [0; 4] && size != 0;
+    let rsrc1 = u32::from_le_bytes(kd[48..52].try_into().unwrap());
+    let rsrc2 = u32::from_le_bytes(kd[52..56].try_into().unwrap());
+    let props = u16::from_le_bytes(kd[56..58].try_into().unwrap());
+    let props_hi = u16::from_le_bytes(kd[58..60].try_into().unwrap());
     let priv_meta = meta
         .get(".private_segment_fixed_size")
         .and_then(MpValue::as_u64)
         .unwrap_or(u64::from(desc.private_bytes));
-    // MICA uses the metadata maximum as its fixed 1-D local size.
+    // MICA uses the metadata maximum as its fixed 1-D local size (while honoring AMDHSA user/sys SGPRs & TIDs).
+    let expected_user_sgprs: u32 = u32::from((props & (1 << 0)) != 0) * 4
+        + u32::from((props & (1 << 1)) != 0) * 2
+        + u32::from((props & (1 << 2)) != 0) * 2
+        + u32::from((props & (1 << 3)) != 0) * 2
+        + u32::from((props & (1 << 4)) != 0) * 2
+        + u32::from((props & (1 << 5)) != 0) * 2
+        + u32::from((props & (1 << 6)) != 0);
+    let user_sgpr_cnt = (rsrc2 >> 1) & 0x1f;
     if !(1..=1024).contains(&wg)
         || field(meta, ".wavefront_size")? != 64
         || addr.checked_add_signed(desc.entry_byte_offset) != Some(k.vaddr)
@@ -129,14 +142,13 @@ fn launch(
         || priv_meta != u64::from(desc.private_bytes)
         || desc.lds_bytes % 4 != 0
         || field(meta, ".group_segment_fixed_size")? != desc.lds_bytes as usize
-        || !matches!(
-            u32::from_le_bytes(kd[52..56].try_into().unwrap()) & !1,
-            0x84 | 0x184 | 0x384
-        )
-        || kd[56..60] != 8u32.to_le_bytes()
+        || (props & (1 << 3)) == 0
+        || props_hi != 0
+        || user_sgpr_cnt < expected_user_sgprs
         || desc.float_round_mode & 12 != 0
         || desc.float_denorm_mode & 12 != 12
     {
+        let _ = rsrc1;
         return Err(
             "unsupported launch ABI (expected MICA Wave64, kernarg pointer and X, XY or XYZ workgroup IDs)"
                 .into(),
@@ -157,7 +169,12 @@ fn launch(
             && matches!(width, Some(4 | 8 | 12))
             && matches!(name, Some(n) if n == "pad" || n.ends_with("_pad"))
     };
-    let non_pad_count = specs.iter().filter(|s| !is_pad(s)).count();
+    let is_hidden = |spec: &MpValue| -> bool {
+        spec.get(".value_kind")
+            .and_then(MpValue::as_str)
+            .is_some_and(|k| k.starts_with("hidden_"))
+    };
+    let non_pad_count = specs.iter().filter(|s| !is_pad(s) && !is_hidden(s)).count();
     if non_pad_count != args.len() {
         return Err(format!("expected {non_pad_count} arguments"));
     }
@@ -175,6 +192,24 @@ fn launch(
             end = offset + width;
             continue;
         }
+        if is_hidden(spec) {
+            if offset > size || width > size - offset {
+                return Err(format!("invalid hidden argument layout at {i}"));
+            }
+            let hk = spec.get(".value_kind").and_then(MpValue::as_str).unwrap();
+            let hval: u64 = match hk {
+                "hidden_group_size_x" => wg as u64,
+                "hidden_group_size_y" | "hidden_group_size_z" => 1,
+                "hidden_grid_dims" => 1,
+                "hidden_shared_base" => SHARED_APERTURE,
+                "hidden_private_base" => PRIVATE_APERTURE,
+                _ => 0,
+            };
+            let take = width.min(8);
+            data[offset..offset + take].copy_from_slice(&hval.to_le_bytes()[..take]);
+            end = end.max(offset + width);
+            continue;
+        }
         let &(pointer, value) = arg_iter.next().expect("checked non-pad count");
         let kind = spec.get(".value_kind").and_then(MpValue::as_str);
         let bits = match (kind, width, pointer) {
@@ -186,7 +221,7 @@ fn launch(
                 }
                 (u64::from(value) + 2) << 32
             }
-            (Some("by_value"), 4, false) => u64::from(value),
+            (Some("by_value"), 1 | 2 | 4 | 8, false) => u64::from(value),
             _ => {
                 return Err(format!(
                 "argument {arg_index}: expected global buffer or 32-bit scalar matching metadata"
@@ -300,6 +335,9 @@ struct LaunchCtx<'a> {
     lds_words: usize,
     private_bytes: usize,
     agprs: usize,
+    rsrc1: u32,
+    rsrc2: u32,
+    props: u16,
     has_y: bool,
     has_z: bool,
     groups_z: u32,
@@ -341,6 +379,14 @@ fn run_workgroup_parallel_waves(
                 .alternate
                 .then(|| wave::PendingMemory::with_lds_words(ctx.lds_words));
             wave.fp = ctx.fp;
+            wave.configure_amdhsa(
+                ctx.rsrc2,
+                ctx.props,
+                (ctx.wg, 1, 1),
+                (x, y, z),
+                ctx.private_bytes as u32,
+                ctx.rsrc1,
+            );
             wave
         })
         .collect();
@@ -425,6 +471,10 @@ fn run_workgroup_parallel_waves(
                                     break;
                                 }
                                 FastOp::Endpgm => {
+                                    finished = true;
+                                    break;
+                                }
+                                _ if w.halted => {
                                     finished = true;
                                     break;
                                 }
@@ -547,6 +597,14 @@ fn run_workgroup(
                 .alternate
                 .then(|| wave::PendingMemory::with_lds_words(ctx.lds_words));
             wave.fp = ctx.fp;
+            wave.configure_amdhsa(
+                ctx.rsrc2,
+                ctx.props,
+                (ctx.wg, 1, 1),
+                (x, y, z),
+                ctx.private_bytes as u32,
+                ctx.rsrc1,
+            );
             wave
         })
         .collect();
@@ -615,6 +673,7 @@ fn run_workgroup(
                         break;
                     }
                     FastOp::Endpgm => break,
+                    _ if w.halted => break,
                     _ => {}
                 }
             }
@@ -699,6 +758,18 @@ fn execute(
         lds_words: desc.lds_bytes as usize / 4,
         private_bytes: desc.private_bytes as usize,
         agprs: desc.agpr_count as usize,
+        rsrc1: {
+            let (_, kd) = k.descriptor_image.as_ref().unwrap();
+            u32::from_le_bytes(kd[48..52].try_into().unwrap())
+        },
+        rsrc2: {
+            let (_, kd) = k.descriptor_image.as_ref().unwrap();
+            u32::from_le_bytes(kd[52..56].try_into().unwrap())
+        },
+        props: {
+            let (_, kd) = k.descriptor_image.as_ref().unwrap();
+            u16::from_le_bytes(kd[56..58].try_into().unwrap())
+        },
         has_y,
         has_z,
         groups_z: groups.2,
@@ -944,6 +1015,59 @@ impl Instruction {
             wave.write_sgpr64(&self.ins.operands[0], base.wrapping_add(self.pc as u64 + 4))?;
             wave.index = target;
             return Ok(());
+        } else if self.ins.mnemonic == "s_cbranch_i_fork" {
+            let target = self
+                .target
+                .ok_or_else(|| format!("unresolved s_cbranch_i_fork target at +{:#x}", self.pc))?;
+            let mask = wave.read_sgpr64(&self.ins.operands[0])?;
+            let orig_exec = wave.exec;
+            let taken = orig_exec & mask;
+            let fall = orig_exec & !mask;
+            if taken != 0 && fall != 0 {
+                wave.fork_stack.push((orig_exec, None));
+                wave.fork_stack.push((fall, Some(wave.index + 1)));
+                wave.exec = taken;
+                wave.index = target;
+                return Ok(());
+            } else if taken != 0 {
+                wave.exec = taken;
+                wave.index = target;
+                return Ok(());
+            }
+            wave.exec = fall;
+        } else if self.ins.mnemonic == "s_cbranch_g_fork" {
+            let mask = wave.read_sgpr64(&self.ins.operands[0])?;
+            let addr = wave.read_sgpr64(&self.ins.operands[1])?;
+            let target = program
+                .binary_search_by_key(&addr.wrapping_sub(base), |s| s.pc as u64)
+                .map_err(|_| format!("invalid s_cbranch_g_fork target {addr:#x}"))?;
+            let orig_exec = wave.exec;
+            let taken = orig_exec & mask;
+            let fall = orig_exec & !mask;
+            if taken != 0 && fall != 0 {
+                wave.fork_stack.push((orig_exec, None));
+                wave.fork_stack.push((fall, Some(wave.index + 1)));
+                wave.exec = taken;
+                wave.index = target;
+                return Ok(());
+            } else if taken != 0 {
+                wave.exec = taken;
+                wave.index = target;
+                return Ok(());
+            }
+            wave.exec = fall;
+        } else if self.ins.mnemonic == "s_cbranch_join" {
+            match wave.fork_stack.pop() {
+                Some((saved_mask, Some(resume_idx))) => {
+                    wave.exec = saved_mask;
+                    wave.index = resume_idx;
+                    return Ok(());
+                }
+                Some((orig_exec, None)) => {
+                    wave.exec = orig_exec;
+                }
+                None => {}
+            }
         } else if let Some(target) = self.target {
             if wave.taken(&self.ins.mnemonic)? {
                 wave.index = target;
@@ -981,6 +1105,7 @@ fn decode(k: &KernelEntry, target: mica_isa::Target) -> Result<Program, String> 
                 | "s_cbranch_vccz"
                 | "s_cbranch_vccnz"
                 | "s_call_b64"
+                | "s_cbranch_i_fork"
         ) {
             // SOPP displacements count dwords starting after the branch. A literal
             // extension word must never become an instruction entry point.

@@ -217,7 +217,7 @@ pub fn encode_instruction_for_target(
             Family::Flat => encode_flat_global_scratch(entry, ins, 0),
             Family::Scratch => encode_flat_global_scratch(entry, ins, 1),
             Family::Global => encode_flat_global_scratch(entry, ins, 2),
-            Family::Mtbuf => Err(CodecError::new(None, "MTBUF encoding not implemented")),
+            Family::Mtbuf => encode_mtbuf(entry, ins),
         };
         match res {
             Ok(bytes) => return Ok(bytes),
@@ -740,7 +740,7 @@ fn encode_smem(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>, C
     let mut offset_mod: Option<u32> = None;
     for m in &ins.mods {
         match m {
-            ParsedMod::Flag(f) if f == "glc" && !glc => glc = true,
+            ParsedMod::Flag(f) if (f == "glc" || f == "sc0") && !glc => glc = true,
             ParsedMod::KeyValue { key, value } if key == "offset" && offset_mod.is_none() => {
                 let v = parse_int_str(value)
                     .filter(|n| (0..=0x001F_FFFF).contains(n))
@@ -1159,7 +1159,10 @@ fn encode_vop2(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>, C
     } else {
         ins.operands.as_slice()
     };
-    if !ins.mods.is_empty() || ops.len() != entry.ops.len() {
+    let has_simm32_op = entry.ops.iter().any(|o| o.field == "simm32");
+    let needs_extra_lit = entry.lit && !has_simm32_op;
+    let expected = entry.ops.len() + usize::from(needs_extra_lit);
+    if !ins.mods.is_empty() || ops.len() != expected {
         return Err(CodecError::new(None, "invalid VOP2 operands or modifiers"));
     }
     let mut vdst = 0u8;
@@ -1190,6 +1193,22 @@ fn encode_vop2(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>, C
                 lit = Some(*v as u32);
             }
             _ => {}
+        }
+    }
+    if needs_extra_lit {
+        match ops.get(entry.ops.len()) {
+            Some(ParsedOperand::Int(v))
+                if (i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(v) =>
+            {
+                lit = Some(*v as u32);
+            }
+            Some(ParsedOperand::Float(f)) => {
+                let val: f32 = f
+                    .parse()
+                    .map_err(|_| CodecError::new(None, "invalid VOP2 float literal"))?;
+                lit = Some(val.to_bits());
+            }
+            _ => return Err(CodecError::new(None, "missing VOP2 literal")),
         }
     }
     let w: u32 = (u32::from(entry.op) << 25)
@@ -1328,7 +1347,7 @@ fn encode_vop3(
     if ins.op_sext != 0 || ins.operands.len() != entry.ops.len() {
         return Err(CodecError::new(None, "invalid VOP3 operand count or sext"));
     }
-    let is_bitop3 = entry.mnem == "v_bitop3_b16";
+    let is_bitop3 = matches!(entry.mnem.as_str(), "v_bitop3_b16" | "v_bitop3_b32");
     let is_permlane_swap = matches!(
         entry.mnem.as_str(),
         "v_permlane16_swap_b32" | "v_permlane32_swap_b32"
@@ -1436,9 +1455,9 @@ fn encode_vop3(
     } else if is_bitop3 {
         let imm8 = bitop3_val.unwrap_or(0);
         let lo3 = imm8 & 7;
-        let mid2 = (imm8 >> 3) & 3;
-        let hi3 = (imm8 >> 5) & 7;
-        ((lo3 << 8) | (op_sel << 11), (mid2 << 27) | (hi3 << 29))
+        let mid3 = (imm8 >> 3) & 7;
+        let hi2 = (imm8 >> 6) & 3;
+        ((mid3 << 8) | (op_sel << 11), (hi2 << 27) | (lo3 << 29))
     } else {
         (
             (abs_bits << 8) | (op_sel << 11),
@@ -1645,12 +1664,14 @@ fn encode_vop3p_mfma(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<
             _ => {}
         }
     }
-    if let (Some(df), Some(sf)) = (vdst_file, src2_file) {
-        if df != sf {
-            return Err(CodecError::new(
-                None,
-                "MFMA src2 must match dst register file (VGPR or AGPR)",
-            ));
+    if !entry.mnem.starts_with("v_smfmac_") {
+        if let (Some(df), Some(sf)) = (vdst_file, src2_file) {
+            if df != sf {
+                return Err(CodecError::new(
+                    None,
+                    "MFMA src2 must match dst register file (VGPR or AGPR)",
+                ));
+            }
         }
     }
     let w0: u32 = (0x1A7 << 23)
@@ -2027,6 +2048,116 @@ fn encode_mubuf(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>, 
     Ok([w0.to_le_bytes(), w1.to_le_bytes()].concat())
 }
 
+fn encode_mtbuf(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>, CodecError> {
+    check_no_operand_mods(ins)?;
+    let offen = has_flag(ins, "offen");
+    let idxen = has_flag(ins, "idxen");
+    let sc0 = has_flag(ins, "glc") || has_flag(ins, "sc0");
+    let nt = has_flag(ins, "slc") || has_flag(ins, "nt");
+    let mut dfmt = 0u32;
+    let mut nfmt = 0u32;
+    for m in &ins.mods {
+        match m {
+            ParsedMod::KeyValue { key, value } if key == "offset" => {}
+            ParsedMod::KeyValue { key, value } if key == "format" => {
+                let inner = value.trim_start_matches('[').trim_end_matches(']');
+                let mut parts = inner.split(',').map(str::trim);
+                if let Some(d) = parts.next() {
+                    dfmt = parse_int_str(d)
+                        .filter(|n| (0..=15).contains(n))
+                        .ok_or_else(|| CodecError::new(None, "invalid MTBUF dfmt"))?
+                        as u32;
+                }
+                if let Some(n) = parts.next() {
+                    nfmt = parse_int_str(n)
+                        .filter(|n| (0..=7).contains(n))
+                        .ok_or_else(|| CodecError::new(None, "invalid MTBUF nfmt"))?
+                        as u32;
+                }
+            }
+            ParsedMod::Flag(f)
+                if matches!(f.as_str(), "offen" | "idxen" | "glc" | "sc0" | "slc" | "nt") => {}
+            _ => return Err(CodecError::new(None, "unsupported MTBUF modifier")),
+        }
+    }
+    let offset = checked_offset_key(ins, "offset", 0, 0x0FFF)? as u32;
+    if ins.operands.len() != entry.ops.len() {
+        return Err(CodecError::new(None, "invalid MTBUF operand count"));
+    }
+    let mut vdata = 0u8;
+    let mut acc = 0u32;
+    let mut vaddr = 0u8;
+    let mut srsrc = 0u8;
+    let mut soff = 0u8;
+    for (o, op) in entry.ops.iter().zip(&ins.operands) {
+        match o.field.as_str() {
+            "vdata" => match op {
+                ParsedOperand::Reg {
+                    file: RegFile::A,
+                    start,
+                    count,
+                } if u32::from(*count) == o.dwords => {
+                    vdata = *start as u8;
+                    acc = 1;
+                }
+                ParsedOperand::Reg {
+                    file: RegFile::V,
+                    start,
+                    count,
+                } if u32::from(*count) == o.dwords => {
+                    vdata = *start as u8;
+                    acc = 0;
+                }
+                _ => return Err(CodecError::new(None, "invalid MTBUF vdata")),
+            },
+            "vaddr" => {
+                if offen || idxen {
+                    let dw = if offen && idxen { 2 } else { 1 };
+                    vaddr = encode_vgpr_dw(Some(op), dw)?;
+                } else if !matches!(op, ParsedOperand::Named(n) if n == "off") {
+                    return Err(CodecError::new(None, "expected 'off' for MTBUF vaddr"));
+                }
+            }
+            "srsrc" => match op {
+                ParsedOperand::Reg {
+                    file: RegFile::S,
+                    start,
+                    count: 4,
+                } if *start % 4 == 0 => srsrc = (*start / 4) as u8,
+                _ => {
+                    return Err(CodecError::new(
+                        None,
+                        "MTBUF srsrc must be a 4-aligned 4-SGPR descriptor",
+                    ))
+                }
+            },
+            "soffset" => {
+                let (s, lit) = encode_ssrc_dw(Some(op), 1)?;
+                if lit.is_some() {
+                    return Err(CodecError::new(None, "MTBUF soffset cannot be a literal"));
+                }
+                soff = s;
+            }
+            _ => {}
+        }
+    }
+    let w0: u32 = (0x3A << 26)
+        | (nfmt << 23)
+        | (dfmt << 19)
+        | (u32::from(entry.op) << 15)
+        | (u32::from(sc0) << 14)
+        | (u32::from(idxen) << 13)
+        | (u32::from(offen) << 12)
+        | offset;
+    let w1: u32 = (u32::from(soff) << 24)
+        | (acc << 23)
+        | (u32::from(nt) << 22)
+        | (u32::from(srsrc) << 16)
+        | (u32::from(vdata) << 8)
+        | u32::from(vaddr);
+    Ok([w0.to_le_bytes(), w1.to_le_bytes()].concat())
+}
+
 fn encode_flat_global_scratch(
     entry: &RawOpEntry,
     ins: &ParsedInstruction,
@@ -2054,7 +2185,9 @@ fn encode_flat_global_scratch(
         (checked_offset_key(ins, "offset", -4096, 4095)? as i32 as u32) & 0x1FFF
     };
     let is_atomic = entry.mnem.contains("_atomic_");
-    let skip_vdst = is_atomic && !sc0 && ins.operands.len() + 1 == entry.ops.len();
+    let is_lds_dma = entry.mnem.contains("_load_lds_");
+    let skip_vdst =
+        (is_lds_dma || (is_atomic && !sc0)) && ins.operands.len() + 1 == entry.ops.len();
     let active_ops: Vec<_> = entry
         .ops
         .iter()

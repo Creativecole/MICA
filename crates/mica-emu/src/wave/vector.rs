@@ -74,7 +74,7 @@ fn round_subnormal_fp8(fp8_exp: i32, mant: u32) -> u32 {
     q + u32::from(rem > half || (rem == half && (q & 1) != 0))
 }
 
-fn pack_fp8_fnuz(x: f32) -> u8 {
+pub(super) fn pack_fp8_fnuz(x: f32) -> u8 {
     let bits = x.to_bits();
     let sign = ((bits >> 24) & 0x80) as u8;
     let exp = ((bits >> 23) & 0xff) as i32;
@@ -107,7 +107,7 @@ fn pack_fp8_fnuz(x: f32) -> u8 {
     }
 }
 
-fn pack_fp8_ocp(x: f32) -> u8 {
+pub(super) fn pack_fp8_ocp(x: f32) -> u8 {
     let bits = x.to_bits();
     let sign = ((bits >> 24) & 0x80) as u8;
     let exp = ((bits >> 23) & 0xff) as i32;
@@ -139,7 +139,7 @@ fn pack_fp8_ocp(x: f32) -> u8 {
 }
 
 // E5M2 and E5M2FNUZ have different biases and exceptional codes.
-fn pack_bf8(x: f32, fnuz: bool) -> u8 {
+pub(super) fn pack_bf8(x: f32, fnuz: bool) -> u8 {
     let sign = ((x.to_bits() >> 24) & 128) as u8;
     if x.is_nan() {
         return if fnuz { 128 } else { 0xfe };
@@ -433,7 +433,8 @@ impl Wave {
             || cond.ends_with("_f64")
             || cond.ends_with("_f16")
             || cond == "class_f32"
-            || cond == "class_f64";
+            || cond == "class_f64"
+            || cond == "class_f16";
         if !is_fp && (i.op_abs != 0 || i.op_neg != 0) {
             return Err("unsupported source modifier".into());
         }
@@ -441,6 +442,10 @@ impl Wave {
         for lane in self.active() {
             let selected = if cond == "class_f32" {
                 let x = self.f32_src(i, 1, lane)?;
+                let m = self.value(&i.operands[2], lane)?;
+                (Self::fp_class_mask_f32(x) & m) != 0
+            } else if cond == "class_f16" {
+                let x = self.f16_src(i, 1, lane)?;
                 let m = self.value(&i.operands[2], lane)?;
                 (Self::fp_class_mask_f32(x) & m) != 0
             } else if cond == "class_f64" {

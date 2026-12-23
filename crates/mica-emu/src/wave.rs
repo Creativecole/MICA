@@ -1,9 +1,13 @@
+mod alu_cdna;
 mod alu_ext;
+mod buf_fmt;
 mod ds;
 mod flat;
 mod global;
 mod matrix;
+mod matrix_ext;
 mod memory;
+mod scalar_ext;
 mod vector;
 use super::{Report, KERNARG, PRIVATE_APERTURE, PRIVATE_APERTURE_HI, SHARED_APERTURE_HI};
 use crate::bytecode::{
@@ -245,7 +249,7 @@ pub(super) struct Wave {
     s: [Word; 102],
     v: Vec<[Word; 64]>,
     lanes: usize,
-    exec: u64,
+    pub(super) exec: u64,
     vcc: [Word; 2],
     scc: Option<bool>,
     gpr_idx: Option<(u8, u8)>,
@@ -259,6 +263,13 @@ pub(super) struct Wave {
     /// Per-lane private scratch memory (allocated when descriptor `private_bytes > 0`).
     scratch: Vec<Vec<u8>>,
     flat_scratch_base: u64,
+    pub(super) mode_reg: u32,
+    pub(super) status_reg: u32,
+    pub(super) trapsts_reg: u32,
+    pub(super) hw_id_reg: u32,
+    pub(super) ticks: u64,
+    pub(super) halted: bool,
+    pub(super) fork_stack: Vec<(u64, Option<usize>)>,
     pub(super) hazards: mica_passes::hazards::DynamicHazards,
     pub(super) index: usize,
     pub(super) budget: usize,
@@ -329,10 +340,136 @@ impl Wave {
                 Vec::new()
             },
             flat_scratch_base: PRIVATE_APERTURE,
+            mode_reg: 0x0000_0030,
+            status_reg: 0,
+            trapsts_reg: 0,
+            hw_id_reg: 0,
+            ticks: 0,
+            halted: false,
+            fork_stack: Vec::new(),
             hazards: Default::default(),
             index: 0,
             budget: 1_000_000,
         }
+    }
+
+    /// Initialize AMDHSA user SGPRs, system SGPRs, 2D/3D workitem IDs, and `HW_REG_MODE`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn configure_amdhsa(
+        &mut self,
+        rsrc2: u32,
+        props: u16,
+        wg_dims: (usize, usize, usize),
+        group: (u32, u32, u32),
+        private_bytes: u32,
+        rsrc1: u32,
+    ) {
+        // 1. User SGPRs in exact AMDHSA spec order (s0..):
+        let mut s_idx = 0usize;
+        if (props & (1 << 0)) != 0 {
+            // ENABLE_SGPR_PRIVATE_SEGMENT_BUFFER (4 SGPRs)
+            for _ in 0..4 {
+                if s_idx < self.s.len() {
+                    self.s[s_idx] = Word::Ready(0);
+                    s_idx += 1;
+                }
+            }
+        }
+        if (props & (1 << 1)) != 0 {
+            // ENABLE_SGPR_DISPATCH_PTR (2 SGPRs)
+            if s_idx + 1 < self.s.len() {
+                self.s[s_idx] = Word::Ready(crate::DISPATCH_PTR as u32);
+                self.s[s_idx + 1] = Word::Ready((crate::DISPATCH_PTR >> 32) as u32);
+                s_idx += 2;
+            }
+        }
+        if (props & (1 << 2)) != 0 {
+            // ENABLE_SGPR_QUEUE_PTR (2 SGPRs)
+            if s_idx + 1 < self.s.len() {
+                self.s[s_idx] = Word::Ready(0);
+                self.s[s_idx + 1] = Word::Ready(0);
+                s_idx += 2;
+            }
+        }
+        if (props & (1 << 3)) != 0 {
+            // ENABLE_SGPR_KERNARG_SEGMENT_PTR (2 SGPRs)
+            if s_idx + 1 < self.s.len() {
+                self.s[s_idx] = Word::Ready(KERNARG as u32);
+                self.s[s_idx + 1] = Word::Ready((KERNARG >> 32) as u32);
+                s_idx += 2;
+            }
+        }
+        if (props & (1 << 4)) != 0 {
+            // ENABLE_SGPR_DISPATCH_ID (2 SGPRs)
+            if s_idx + 1 < self.s.len() {
+                self.s[s_idx] = Word::Ready(0);
+                self.s[s_idx + 1] = Word::Ready(0);
+                s_idx += 2;
+            }
+        }
+        if (props & (1 << 5)) != 0 {
+            // ENABLE_SGPR_FLAT_SCRATCH_INIT (2 SGPRs, legacy)
+            if s_idx + 1 < self.s.len() {
+                self.s[s_idx] = Word::Ready(PRIVATE_APERTURE as u32);
+                self.s[s_idx + 1] = Word::Ready((PRIVATE_APERTURE >> 32) as u32);
+                s_idx += 2;
+            }
+        }
+        if (props & (1 << 6)) != 0 && s_idx < self.s.len() {
+            // ENABLE_SGPR_PRIVATE_SEGMENT_SIZE (1 SGPR)
+            self.s[s_idx] = Word::Ready(private_bytes);
+            s_idx += 1;
+        }
+        // Align system SGPR start to USER_SGPR_COUNT if greater.
+        let user_cnt = ((rsrc2 >> 1) & 0x1f) as usize;
+        if user_cnt > s_idx {
+            s_idx = user_cnt;
+        }
+        if (rsrc2 & (1 << 7)) != 0 && s_idx < self.s.len() {
+            self.s[s_idx] = Word::Ready(group.0);
+            s_idx += 1;
+        }
+        if (rsrc2 & (1 << 8)) != 0 && s_idx < self.s.len() {
+            self.s[s_idx] = Word::Ready(group.1);
+            s_idx += 1;
+        }
+        if (rsrc2 & (1 << 9)) != 0 && s_idx < self.s.len() {
+            self.s[s_idx] = Word::Ready(group.2);
+            s_idx += 1;
+        }
+        if (rsrc2 & (1 << 10)) != 0 && s_idx < self.s.len() {
+            // WORKGROUP_INFO: waves_in_wg in [5:0]
+            self.s[s_idx] = Word::Ready((wg_dims.0 * wg_dims.1 * wg_dims.2).div_ceil(64) as u32);
+        }
+
+        // 2. Workitem IDs (ENABLE_VGPR_WORKITEM_ID in rsrc2[12:11]).
+        let tid_mode = (rsrc2 >> 11) & 3;
+        if tid_mode >= 1 && self.v.len() >= 2 {
+            let (wx, wy, _) = wg_dims;
+            let base = match self.v[0][0] {
+                Word::Ready(b) => b as usize,
+                _ => 0,
+            };
+            for lane in 0..self.lanes {
+                let flat = base + lane;
+                let tx = flat % wx.max(1);
+                let rem = flat / wx.max(1);
+                let ty = rem % wy.max(1);
+                let tz = rem / wy.max(1);
+                self.v[0][lane] = Word::Ready(tx as u32);
+                self.v[1][lane] = Word::Ready(ty as u32);
+                if tid_mode >= 2 && self.v.len() >= 3 {
+                    self.v[2][lane] = Word::Ready(tz as u32);
+                }
+            }
+        }
+
+        // 3. Sync descriptor FP mode / IEEE / DX10_CLAMP / FP16_OVFL into HW_REG_MODE.
+        let ieee = (rsrc1 >> 23) & 1;
+        let dx10_clamp = (rsrc1 >> 21) & 1;
+        let fp16_ovfl = (rsrc1 >> 26) & 1;
+        self.mode_reg = (ieee << 9) | (dx10_clamp << 11) | (fp16_ovfl << 23);
+        self.sync_mode_from_fp();
     }
 
     #[inline]
@@ -1904,6 +2041,10 @@ impl Wave {
         if self.gpr_idx.is_some() && !matches!(op, "s_set_gpr_idx_off" | "v_writelane_b32") {
             return Err("unsupported GPR indexing on instruction".into());
         }
+        self.ticks = self.ticks.wrapping_add(1);
+        if op.starts_with("global_load_lds_") || op.starts_with("scratch_load_lds_") {
+            return self.global_or_scratch_load_lds(i, lds.len(), buffers, report);
+        }
         if op.starts_with("scratch_") {
             if i.op_abs != 0 || i.op_neg != 0 {
                 return Err("unsupported source modifier".into());
@@ -1949,6 +2090,13 @@ impl Wave {
         ) {
             return self.packed(op, i);
         }
+        if op.starts_with("buffer_load_format_")
+            || op.starts_with("buffer_store_format_")
+            || op.starts_with("tbuffer_")
+            || matches!(op, "buffer_inv" | "buffer_wbl2")
+        {
+            return self.mubuf_or_mtbuf_format(op, i, buffers, report);
+        }
         if op.starts_with("buffer_load_")
             || op.starts_with("buffer_store_")
             || op.starts_with("buffer_atomic_")
@@ -1966,14 +2114,24 @@ impl Wave {
         }
         let is_smem_op = op.starts_with("s_load_")
             || op.starts_with("s_buffer_load_")
-            || op.starts_with("s_store_");
+            || op.starts_with("s_store_")
+            || op.starts_with("s_buffer_store_")
+            || op.starts_with("s_scratch_")
+            || op.starts_with("s_atomic_")
+            || op.starts_with("s_buffer_atomic_")
+            || op.starts_with("s_dcache_")
+            || op.starts_with("s_atc_");
         let is_alu_ext_mod_ok = op.starts_with("v_pk_")
+            || op.starts_with("v_cvt_scalef32_")
+            || op.starts_with("v_mad_mix")
+            || op.starts_with("v_bitop3_")
+            || op.starts_with("v_permlane")
             || i.mods.iter().all(|m| match m {
                 ParsedMod::Flag(f) => f == "clamp",
                 ParsedMod::KeyValue { key, .. } => {
                     matches!(
                         key.as_str(),
-                        "op_sel" | "op_sel_hi" | "neg_lo" | "neg_hi" | "mul" | "div"
+                        "op_sel" | "op_sel_hi" | "neg_lo" | "neg_hi" | "mul" | "div" | "bound_ctrl"
                     )
                 }
                 _ => false,
@@ -1982,6 +2140,7 @@ impl Wave {
             let smem_ok = is_smem_op
                 && i.mods.iter().all(|m| {
                     matches!(m, ParsedMod::Flag(f) if matches!(f.as_str(), "glc" | "sc0" | "sc1" | "slc" | "nt"))
+                        || matches!(m, ParsedMod::KeyValue { key, .. } if key == "offset")
                 });
             if !smem_ok && !is_alu_ext_mod_ok {
                 return Err("unsupported modifier".into());
@@ -1990,7 +2149,16 @@ impl Wave {
         if op.starts_with("v_cmp_") || op.starts_with("v_cmpx_") {
             return self.compare(op, i);
         }
+        if self.try_matrix_ext(op, i)? {
+            return Ok(());
+        }
         if self.try_alu_ext(op, i)? {
+            return Ok(());
+        }
+        if self.try_alu_cdna(op, i)? {
+            return Ok(());
+        }
+        if self.try_scalar_ext(op, i, buffers, report)? {
             return Ok(());
         }
         let allow_fp_mods = matches!(
