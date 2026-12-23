@@ -67,7 +67,7 @@ def test_saved_machine_code_controls_result(tmp_path):
 @pytest.mark.parametrize("old,new,error", [
     ("s_waitcnt vmcnt(0)", "s_nop 0", "read before s_waitcnt"),
     ("s_waitcnt lgkmcnt(0)", "s_nop 0", "read before s_waitcnt"),
-    ("v_add_f32 v1, v1, v2", "v_frexp_exp_i32_f32 v1, v2", "unsupported instruction"),
+    ("v_add_f32 v1, v1, v2", "s_rfe_b64 s[0:1]", "unsupported instruction"),
 ])
 def test_diagnostic_includes_pc(old, new, error):
     kernel = compile(build_vadd())
