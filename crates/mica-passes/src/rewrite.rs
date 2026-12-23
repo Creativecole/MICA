@@ -13,6 +13,8 @@ pub mod alias;
 mod binary;
 mod dep;
 pub mod equiv;
+pub mod latency;
+pub mod lds;
 pub mod metrics;
 pub mod pressure;
 mod schedule;

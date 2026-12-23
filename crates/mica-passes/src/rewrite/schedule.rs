@@ -5,7 +5,9 @@ use mica_isa::{asm::ParsedOperand, lookup_op, OpClass, Target, WaitQueue};
 use super::{
     alias::{self, AliasResult},
     clause_protected, dep, is_block_boundary, is_flow_verified_clean, is_verified_clean,
-    items_to_flow, make_nop_instr, pressure, Item, WaitOptStats,
+    items_to_flow,
+    latency::{op_profile, ExecPipe, OpProfile},
+    make_nop_instr, pressure, Item, WaitOptStats,
 };
 
 fn is_load_class(class: Option<OpClass>) -> bool {
@@ -13,22 +15,6 @@ fn is_load_class(class: Option<OpClass>) -> bool {
         class,
         Some(OpClass::VmemLoad | OpClass::Smem | OpClass::DsRead | OpClass::ScratchLoad)
     )
-}
-
-fn op_latency(class: Option<OpClass>, mnem: &str) -> u32 {
-    match class {
-        Some(OpClass::VmemLoad | OpClass::VmemLdsDma | OpClass::ScratchLoad) => 120,
-        Some(OpClass::Smem) => 40,
-        Some(OpClass::DsRead) => 20,
-        Some(OpClass::Mfma) => {
-            if mnem.contains("32x32") {
-                32
-            } else {
-                16
-            }
-        }
-        _ => 4,
-    }
 }
 
 fn has_gpr_idx(items: &[Item]) -> bool {
@@ -58,8 +44,13 @@ fn collect_blocks(items: &[Item]) -> Vec<std::ops::Range<usize>> {
     blocks
 }
 
+fn has_raw_dep(src: &dep::FullRw, dst: &dep::FullRw) -> bool {
+    src.writes.iter().any(|r| dst.reads.contains(r))
+}
+
 fn schedule_region(
     region: &[mica_isa::asm::ParsedInstruction],
+    target: Target,
     kernarg_ok: bool,
     stats: &mut WaitOptStats,
 ) -> Option<Vec<usize>> {
@@ -76,12 +67,21 @@ fn schedule_region(
         .collect();
     let classes: Vec<_> = specs.iter().map(|s| s.map(|x| x.class)).collect();
     let queues: Vec<_> = specs.iter().map(|s| s.map(|x| x.queue)).collect();
+    let profiles: Vec<OpProfile> = region
+        .iter()
+        .zip(&classes)
+        .map(|(ins, &cls)| op_profile(target, cls, &ins.mnemonic))
+        .collect();
 
-    if !classes.iter().any(|&c| is_load_class(c)) {
+    let interesting = classes
+        .iter()
+        .zip(&profiles)
+        .any(|(&c, p)| is_load_class(c) || c == Some(OpClass::Mfma) || p.pipe == ExecPipe::Trans);
+    if !interesting {
         return None;
     }
 
-    let mut succs = vec![Vec::<usize>::new(); n];
+    let mut succs = vec![Vec::<(usize, u32)>::new(); n];
     let mut indeg = vec![0usize; n];
     let mut alias_queries = 0usize;
     let mut no_alias_proven = 0usize;
@@ -89,6 +89,11 @@ fn schedule_region(
     for i in 0..n {
         for j in (i + 1)..n {
             let mut must_order = dep::regs_conflict(&rws[i], &rws[j]);
+            let mut edge_lat = if must_order && has_raw_dep(&rws[i], &rws[j]) {
+                profiles[i].result_latency
+            } else {
+                4
+            };
             if !must_order
                 && queues[i].is_some()
                 && queues[i] == queues[j]
@@ -96,32 +101,40 @@ fn schedule_region(
             {
                 // Preserve FIFO issue order on the same wait counter queue.
                 must_order = true;
+                edge_lat = 4;
             }
             if !must_order {
                 if let (Some(ma), Some(mb)) = (&mems[i], &mems[j]) {
                     alias_queries += 1;
                     match alias::may_alias(ma, mb) {
-                        AliasResult::MayAlias => must_order = true,
+                        AliasResult::MayAlias => {
+                            must_order = true;
+                            edge_lat = 4;
+                        }
                         AliasResult::NoAlias => no_alias_proven += 1,
                     }
                 }
             }
             if must_order {
-                succs[i].push(j);
+                succs[i].push((j, edge_lat));
                 indeg[j] += 1;
             }
         }
     }
 
-    // Critical-path height (longest latency chain to region end).
+    // Critical-path height using target-specific result latencies.
     let mut height = vec![0u32; n];
     for i in (0..n).rev() {
-        let self_lat = op_latency(classes[i], &region[i].mnemonic);
-        let child = succs[i].iter().map(|&j| height[j]).max().unwrap_or(0);
+        let self_lat = profiles[i].result_latency;
+        let child = succs[i].iter().map(|&(j, _)| height[j]).max().unwrap_or(0);
         height[i] = self_lat + child;
     }
 
-    // Greedy list scheduling: hoist loads first, then highest critical path, then original order.
+    // Pipe- and latency-aware list scheduler: avoid issuing into occupied MFMA/Trans pipes
+    // while independent VALU/SALU/LDS/VMEM instructions are ready to fill the shadow cycles.
+    let mut cycle = 0u32;
+    let mut pipe_free = [0u32; ExecPipe::PIPE_COUNT];
+    let mut node_ready = vec![0u32; n];
     let mut ready: Vec<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
     let mut order = Vec::with_capacity(n);
     while !ready.is_empty() {
@@ -129,14 +142,25 @@ fn schedule_region(
             .iter()
             .enumerate()
             .min_by_key(|&(_, &idx)| {
+                let earliest = node_ready[idx]
+                    .max(pipe_free[profiles[idx].pipe.index()])
+                    .max(cycle);
                 let load_pri = usize::from(!is_load_class(classes[idx]));
-                (load_pri, std::cmp::Reverse(height[idx]), idx)
+                (earliest, load_pri, std::cmp::Reverse(height[idx]), idx)
             })
             .map(|(p, _)| p)
             .unwrap();
         let node = ready.swap_remove(best_pos);
+        let p_idx = profiles[node].pipe.index();
+        let issue = node_ready[node].max(pipe_free[p_idx]).max(cycle);
+        pipe_free[p_idx] = issue + profiles[node].issue_cycles;
+        cycle = issue + 4;
         order.push(node);
-        for &s in &succs[node] {
+        for &(s, edge_lat) in &succs[node] {
+            let ready_at = issue + edge_lat;
+            if ready_at > node_ready[s] {
+                node_ready[s] = ready_at;
+            }
             indeg[s] -= 1;
             if indeg[s] == 0 {
                 ready.push(s);
@@ -196,7 +220,7 @@ pub(super) fn schedule_blocks(
                         Item::Label(_) => None,
                     })
                     .collect();
-                if let Some(order) = schedule_region(&region_instrs, kernarg_ok, stats) {
+                if let Some(order) = schedule_region(&region_instrs, target, kernarg_ok, stats) {
                     let saved: Vec<Item> = items[r_start..r_end].to_vec();
                     let mut load_hoist = 0usize;
                     let mut moved = 0usize;

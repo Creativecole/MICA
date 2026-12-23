@@ -9,6 +9,8 @@ use crate::{
     flow,
     rewrite::{
         explicit_vm_lgkm_wait,
+        latency::op_profile,
+        lds::{analyze_flow_lds_conflicts, StaticLdsConflictReport},
         pressure::{analyze_register_pressure, RegisterPressureReport},
     },
 };
@@ -50,36 +52,26 @@ pub struct StaticMetrics {
     pub estimated_stall_cycles: usize,
     /// Register pressure and occupancy estimate.
     pub pressure: RegisterPressureReport,
-}
-
-fn issue_cost(class: Option<OpClass>, mnem: &str) -> usize {
-    match class {
-        Some(OpClass::Mfma) => {
-            if mnem.contains("32x32") {
-                32
-            } else {
-                16
-            }
-        }
-        Some(OpClass::Nop) => 4,
-        _ => 4,
-    }
+    /// Static Wave64 LDS bank-conflict report.
+    pub lds_conflicts: StaticLdsConflictReport,
 }
 
 fn is_latency_hiding_op(class: Option<OpClass>) -> bool {
     matches!(class, Some(OpClass::Valu | OpClass::Salu | OpClass::Mfma))
 }
 
-/// Computes static mix, load-to-wait distance, stall-cycle proxy, and register pressure.
+/// Computes static mix, load-to-wait distance, stall-cycle proxy, register pressure, and LDS conflicts.
 pub fn analyze_asm_metrics(asm_text: &str, target: Target) -> Result<StaticMetrics, String> {
     let f = flow::flow(asm_text)?;
     let pressure = analyze_register_pressure(asm_text, target)?;
+    let lds_conflicts = analyze_flow_lds_conflicts(&f, target);
     let mut m = StaticMetrics {
         pressure,
+        lds_conflicts,
         ..StaticMetrics::default()
     };
 
-    // Simple per-block FIFO latency model matching nominal CDNA3/4 wait latencies.
+    // Per-block FIFO latency model using target-specific CDNA 3/4 issue and retire latencies.
     let mut cycle = 0usize;
     let mut vm_q: VecDeque<(usize, usize)> = VecDeque::new(); // (ready_cycle, alu_slots_since_issue)
     let mut lgkm_q: VecDeque<(usize, usize)> = VecDeque::new();
@@ -102,23 +94,25 @@ pub fn analyze_asm_metrics(asm_text: &str, target: Target) -> Result<StaticMetri
         m.instructions += 1;
         let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
         let class = spec.map(|s| s.class);
+        let prof = op_profile(target, class, &ins.mnemonic);
+        let lat = prof.result_latency as usize;
 
         match class {
             Some(OpClass::VmemLoad | OpClass::ScratchLoad) => {
                 m.vmem_loads += 1;
-                vm_q.push_back((cycle + 120, 0));
+                vm_q.push_back((cycle + lat, 0));
             }
             Some(OpClass::VmemLdsDma) => {
                 m.vmem_loads += 1;
-                vm_q.push_back((cycle + 120, 0));
+                vm_q.push_back((cycle + lat, 0));
             }
             Some(OpClass::DsRead) => {
                 m.ds_reads += 1;
-                lgkm_q.push_back((cycle + 20, 0));
+                lgkm_q.push_back((cycle + lat, 0));
             }
             Some(OpClass::Smem) => {
                 m.smem_loads += 1;
-                lgkm_q.push_back((cycle + 40, 0));
+                lgkm_q.push_back((cycle + lat, 0));
             }
             Some(OpClass::VmemStore | OpClass::DsWrite | OpClass::ScratchStore) => {
                 m.stores += 1;
@@ -185,7 +179,7 @@ pub fn analyze_asm_metrics(asm_text: &str, target: Target) -> Result<StaticMetri
                 *slots += 1;
             }
         }
-        cycle += issue_cost(class, &ins.mnemonic);
+        cycle += prof.issue_cycles as usize;
     }
 
     Ok(m)

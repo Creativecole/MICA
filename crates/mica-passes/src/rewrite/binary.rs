@@ -211,11 +211,11 @@ pub(super) fn move_across_branches(
     let mut moved: HashMap<usize, Item> = HashMap::new();
     let mut removed: HashSet<usize> = HashSet::new();
 
-    // Pass 1: unconditional s_branch -> single-predecessor forward target.
+    // Pass 1: unconditional s_branch -> single-predecessor target (forward or backward, dst > 0).
     for (dst, preds) in cfg.preds.iter().enumerate().skip(1) {
         let &[src] = preds.as_slice() else { continue };
         let branch = &cfg.instrs[src];
-        if src >= dst
+        if src == dst
             || branch.mnemonic != "s_branch"
             || !cfg.reachable[src]
             || !matches!(branch.operands.first(), Some(ParsedOperand::Symbol(_)))
@@ -291,26 +291,89 @@ pub(super) fn move_across_branches(
     }
 
     let count = moved.len();
-    if count == 0 {
+    if count > 0 {
+        let mut trial = Vec::with_capacity(items.len());
+        for (pos, item) in items.iter().enumerate() {
+            if let Some(m) = moved.remove(&pos) {
+                trial.push(m);
+            }
+            if !removed.contains(&pos) {
+                trial.push(item.clone());
+            }
+        }
+        if is_verified_clean(&trial, target) {
+            *items = trial;
+            stats.branch_waits_moved += count;
+            return Ok(true);
+        }
         return Ok(false);
     }
 
-    let mut trial = Vec::with_capacity(items.len());
-    for (pos, item) in items.iter().enumerate() {
-        if let Some(m) = moved.remove(&pos) {
-            trial.push(m);
+    // Pass 3: conditional s_cbranch_* where neither arm starts with a covering wait or s_endpgm,
+    // yet only one arm actually consumes the awaited register(s) (verified by full CFG wait+hazard check).
+    let build_single_arm_trial = |remove_pos: usize, insert_before: usize| -> Vec<Item> {
+        let wait_item = items[remove_pos].clone();
+        let mut trial = Vec::with_capacity(items.len());
+        for (pos, item) in items.iter().enumerate() {
+            if pos == insert_before {
+                trial.push(wait_item.clone());
+            }
+            if pos != remove_pos {
+                trial.push(item.clone());
+            }
         }
-        if !removed.contains(&pos) {
-            trial.push(item.clone());
+        trial
+    };
+    for (src, branch) in cfg.instrs.iter().enumerate() {
+        if src == 0
+            || !cfg.reachable[src]
+            || !branch.mnemonic.starts_with("s_cbranch_")
+            || cfg.succs[src].len() != 2
+        {
+            continue;
+        }
+        let i = positions[src];
+        if i == 0 || protected.contains(&(i - 1)) {
+            continue;
+        }
+        let Item::Instr(wait_ins) = &items[i - 1] else {
+            continue;
+        };
+        let Some(wait_spec) = explicit_vm_lgkm_wait(wait_ins) else {
+            continue;
+        };
+        let s0 = cfg.succs[src][0];
+        let s1 = cfg.succs[src][1];
+        if s0 <= src || s1 <= src || cfg.preds[s0] != [src] || cfg.preds[s1] != [src] {
+            continue;
+        }
+        if wait_has_pending_side_effect(&in_q[src - 1], wait_spec.0, wait_spec.1) {
+            continue;
+        }
+        let p0 = positions[s0];
+        let p1 = positions[s1];
+        let t0 = if !protected.contains(&p0) {
+            let trial = build_single_arm_trial(i - 1, p0);
+            is_verified_clean(&trial, target).then_some(trial)
+        } else {
+            None
+        };
+        let t1 = if !protected.contains(&p1) {
+            let trial = build_single_arm_trial(i - 1, p1);
+            is_verified_clean(&trial, target).then_some(trial)
+        } else {
+            None
+        };
+        match (t0, t1) {
+            (Some(trial), None) | (None, Some(trial)) => {
+                *items = trial;
+                stats.branch_waits_moved += 1;
+                return Ok(true);
+            }
+            _ => {}
         }
     }
-    if is_verified_clean(&trial, target) {
-        *items = trial;
-        stats.branch_waits_moved += count;
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+    Ok(false)
 }
 
 /// Removes fully redundant `s_nop` instructions and shrinks oversized `s_nop k` using an
