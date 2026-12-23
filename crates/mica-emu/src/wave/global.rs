@@ -1,11 +1,12 @@
 //! Scalar base plus per-lane byte offsets, or 64-bit VGPR addresses in virtual device memory.
 use super::{reg, Op, ParsedInstruction, RegFile, Report, VmOp, Wave, Word};
+use crate::mem::MemSpace;
 
 impl Wave {
     pub(super) fn global(
         &mut self,
         i: &ParsedInstruction,
-        buffers: &mut [Vec<u8>],
+        buffers: &mut MemSpace<'_>,
         report: &mut Report,
     ) -> Result<(), String> {
         let [a, b, s] = i.operands.as_slice() else {
@@ -38,15 +39,17 @@ impl Wave {
                     .ok_or("GLOBAL address overflow")?;
                 let index = (eff >> 32).checked_sub(2).ok_or("invalid GLOBAL pointer")?;
                 let start = eff as u32 as usize;
-                let mem = buffers
-                    .get_mut(index as usize)
-                    .ok_or("unmapped GLOBAL buffer")?;
+                if !buffers.can_access(index as usize, start, bytes) {
+                    if buffers.buf_len(index as usize).is_none() {
+                        return Err("unmapped GLOBAL buffer".into());
+                    }
+                    return Err(format!(
+                        "lane {lane}: buffer {index} out of bounds at {start}"
+                    ));
+                }
                 if start % bytes.min(4) != 0 {
                     return Err("unaligned GLOBAL access".into());
                 }
-                let slice = mem.get_mut(start..start + bytes).ok_or_else(|| {
-                    format!("lane {lane}: buffer {index} out of bounds at {start}")
-                })?;
                 if let Some(event) = report.event() {
                     if event.lane == lane {
                         event.global = Some(crate::trace::Global {
@@ -57,7 +60,12 @@ impl Wave {
                     }
                 }
                 if load {
-                    for (j, word) in slice.chunks_exact(4).enumerate() {
+                    let raw = buffers
+                        .read_bytes(index as usize, start, bytes)
+                        .ok_or_else(|| {
+                            format!("lane {lane}: buffer {index} out of bounds at {start}")
+                        })?;
+                    for (j, word) in raw[..bytes].chunks_exact(4).enumerate() {
                         self.v[d + j][lane]
                             .write(Word::Pending(u32::from_le_bytes(word.try_into().unwrap())))?;
                     }
@@ -65,12 +73,13 @@ impl Wave {
                 } else {
                     for j in 0..usize::from(width) {
                         let lo = j * 4;
-                        let hi = (lo + 4).min(slice.len());
-                        self.store(
+                        let hi = (lo + 4).min(bytes);
+                        self.store_direct(
                             index as usize,
                             start + lo,
-                            &mut slice[lo..hi],
                             self.v[d + j][lane].read()?,
+                            hi - lo,
+                            buffers,
                         )?;
                     }
                     report.stores += u64::from(width);
@@ -87,18 +96,20 @@ impl Wave {
         let index = (base >> 32)
             .checked_sub(2)
             .ok_or("invalid GLOBAL pointer")?;
-        let mem = buffers
-            .get_mut(index as usize)
-            .ok_or("unmapped GLOBAL buffer")?;
+        if buffers.buf_len(index as usize).is_none() {
+            return Err("unmapped GLOBAL buffer".into());
+        }
         for lane in self.active() {
             let off = i64::from(base as u32) + i64::from(self.value(addr, lane)?) + imm;
             let start = usize::try_from(off).map_err(|_| "negative GLOBAL offset")?;
             if start % bytes.min(4) != 0 {
                 return Err("unaligned GLOBAL access".into());
             }
-            let slice = mem
-                .get_mut(start..start + bytes)
-                .ok_or_else(|| format!("lane {lane}: buffer {index} out of bounds at {off}"))?;
+            if !buffers.can_access(index as usize, start, bytes) {
+                return Err(format!(
+                    "lane {lane}: buffer {index} out of bounds at {off}"
+                ));
+            }
             if let Some(event) = report.event() {
                 if event.lane == lane {
                     event.global = Some(crate::trace::Global {
@@ -109,7 +120,10 @@ impl Wave {
                 }
             }
             if load {
-                for (j, word) in slice.chunks_exact(4).enumerate() {
+                let raw = buffers
+                    .read_bytes(index as usize, start, bytes)
+                    .ok_or_else(|| format!("lane {lane}: buffer {index} out of bounds at {off}"))?;
+                for (j, word) in raw[..bytes].chunks_exact(4).enumerate() {
                     self.v[d + j][lane]
                         .write(Word::Pending(u32::from_le_bytes(word.try_into().unwrap())))?;
                 }
@@ -117,12 +131,13 @@ impl Wave {
             } else {
                 for j in 0..usize::from(width) {
                     let lo = j * 4;
-                    let hi = (lo + 4).min(slice.len());
-                    self.store(
+                    let hi = (lo + 4).min(bytes);
+                    self.store_direct(
                         index as usize,
                         start + lo,
-                        &mut slice[lo..hi],
                         self.v[d + j][lane].read()?,
+                        hi - lo,
+                        buffers,
                     )?;
                 }
                 report.stores += u64::from(width);

@@ -1,16 +1,26 @@
 //! Functional Wave64 interpreter for MICA kernels.
 //! Device addresses are virtual. No kernel can dereference a host pointer.
 
+mod bytecode;
+mod mem;
 mod trace;
 mod wave;
 pub use trace::TraceConfig;
 
+use bytecode::{compute_vgpr_slots, lower_fast_op, FastOp};
+use mem::{
+    commit_writes, commit_writes_to_mem, has_inter_wg_raw_conflict, MemSpace, WgMem, WgMemResult,
+};
 use mica_audit::{read_code_object, KernelEntry, MpValue};
 use mica_isa::{
     decode_stream_for_target, encode_instruction_for_target, parse_asm, AsmItem, ParsedInstruction,
 };
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Barrier, Mutex,
+};
 
 const KERNARG: u64 = 1 << 32;
 
@@ -23,7 +33,11 @@ pub struct Report {
     #[serde(skip)]
     pc: usize,
     #[serde(skip)]
+    pc_idx: usize,
+    #[serde(skip)]
     recording: bool,
+    #[serde(skip)]
+    op_counts: Vec<u64>,
     /// Number of launched wavefronts, including partial waves.
     pub waves: u64,
     /// Completed workgroup barrier generations.
@@ -36,6 +50,41 @@ pub struct Report {
     pub stores: u64,
     /// Lane accesses suppressed by buffer bounds.
     pub suppressed: u64,
+}
+
+impl Report {
+    fn new_hot(lds_banks: usize, num_instrs: usize, num_mnems: usize) -> Self {
+        let mut r = Self::default();
+        r.lds.banks = lds_banks;
+        r.lds.init_hot(num_instrs);
+        r.op_counts = vec![0u64; num_mnems];
+        r
+    }
+
+    fn merge_hot(&mut self, other: &Self) {
+        self.waves += other.waves;
+        self.barriers += other.barriers;
+        self.loads += other.loads;
+        self.stores += other.stores;
+        self.suppressed += other.suppressed;
+        if self.op_counts.len() < other.op_counts.len() {
+            self.op_counts.resize(other.op_counts.len(), 0);
+        }
+        for (dst, src) in self.op_counts.iter_mut().zip(&other.op_counts) {
+            *dst += *src;
+        }
+        self.lds.merge_hot(&other.lds);
+    }
+
+    fn finalize(&mut self, mnemonics: &[String]) {
+        self.instructions.clear();
+        for (id, &cnt) in self.op_counts.iter().enumerate() {
+            if cnt > 0 {
+                self.instructions.insert(mnemonics[id].clone(), cnt);
+            }
+        }
+        self.lds.finalize();
+    }
 }
 
 fn field(meta: &MpValue, name: &str) -> Result<usize, String> {
@@ -169,7 +218,10 @@ pub fn emulate_with_trace(
     buffers: &mut [Vec<u8>],
     config: Option<TraceConfig>,
 ) -> Result<Report, String> {
-    execute(image, symbol, groups, args, buffers, config, false)
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    execute(image, symbol, groups, args, buffers, config, false, cpus)
 }
 
 /// Optionally replay the launch against private buffers in the opposite wave order.
@@ -186,10 +238,40 @@ pub fn emulate_checked(
     if !check_async {
         return emulate_with_trace(image, symbol, groups, args, buffers, config);
     }
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let half_cpus = (cpus / 2).max(1);
     let mut baseline = buffers.to_vec();
     let mut alternate = baseline.clone();
-    let report = execute(image, symbol, groups, args, &mut baseline, config, false)?;
-    execute(image, symbol, groups, args, &mut alternate, None, true)?;
+    let (res_b, res_a) = std::thread::scope(|s| {
+        let h_b = s.spawn(|| {
+            execute(
+                image,
+                symbol,
+                groups,
+                args,
+                &mut baseline,
+                config,
+                false,
+                half_cpus,
+            )
+        });
+        let r_a = execute(
+            image,
+            symbol,
+            groups,
+            args,
+            &mut alternate,
+            None,
+            true,
+            half_cpus,
+        );
+        let r_b = h_b.join().expect("baseline emulator thread panicked");
+        (r_b, r_a)
+    });
+    let report = res_b?;
+    res_a?;
     for (i, (a, b)) in baseline.iter().zip(alternate).enumerate() {
         if let Some(byte) = a.iter().zip(&b).position(|(x, y)| x != y) {
             return Err(format!("async replay differs at buffer {i} byte {byte}"));
@@ -199,6 +281,351 @@ pub fn emulate_checked(
     Ok(report)
 }
 
+struct LaunchCtx<'a> {
+    symbol: &'a str,
+    target: mica_isa::Target,
+    base_vaddr: u64,
+    program: &'a Program,
+    wg: usize,
+    data: &'a [u8],
+    lds_words: usize,
+    agprs: usize,
+    has_y: bool,
+    has_z: bool,
+    groups_z: u32,
+    fp: wave::FpMode,
+    alternate: bool,
+}
+
+struct WaveBarrierState {
+    lds: Vec<Option<u32>>,
+    snapshot: Arc<[Option<u32>]>,
+    publishes: Vec<Vec<(usize, wave::LdsWord)>>,
+    waiting: usize,
+    barriers: u64,
+    err: Option<String>,
+    done: bool,
+}
+
+fn run_workgroup_parallel_waves(
+    ctx: &LaunchCtx<'_>,
+    (x, y, z): (u32, u32, u32),
+    base_global: &[Vec<u8>],
+) -> Result<(bool, Report, Vec<WgMemResult>), String> {
+    let mut waves: Vec<_> = (0..ctx.wg)
+        .step_by(64)
+        .map(|base| {
+            let mut wave = wave::Wave::with_sizes(
+                ctx.target,
+                x,
+                ctx.has_y.then_some(y),
+                ctx.has_z.then_some(z),
+                base,
+                (ctx.wg - base).min(64),
+                ctx.agprs,
+                ctx.program.vgpr_slots,
+                ctx.lds_words,
+            );
+            wave.pending = ctx
+                .alternate
+                .then(|| wave::PendingMemory::with_lds_words(ctx.lds_words));
+            wave.fp = ctx.fp;
+            wave
+        })
+        .collect();
+    if ctx.alternate {
+        waves.reverse();
+    }
+    let num_waves = waves.len();
+    let init_lds = vec![None; ctx.lds_words];
+    let init_snap: Arc<[Option<u32>]> = Arc::from(init_lds.as_slice());
+    let sync = Mutex::new(WaveBarrierState {
+        lds: init_lds,
+        snapshot: init_snap,
+        publishes: vec![Vec::new(); num_waves],
+        waiting: 0,
+        barriers: 0,
+        err: None,
+        done: false,
+    });
+    let b1 = Barrier::new(num_waves);
+    let b2 = Barrier::new(num_waves);
+    let instrs = &ctx.program.instrs;
+    let lds_banks = ctx.target.spec().lds_banks as usize;
+    let num_instrs = instrs.len();
+    let num_mnems = ctx.program.mnemonics.len();
+
+    let outcomes: Vec<Mutex<Option<(Report, WgMemResult)>>> =
+        (0..num_waves).map(|_| Mutex::new(None)).collect();
+
+    std::thread::scope(|s| {
+        for (slot, mut w) in waves.into_iter().enumerate() {
+            let sync = &sync;
+            let b1 = &b1;
+            let b2 = &b2;
+            let outcomes = &outcomes;
+            let id = if ctx.alternate {
+                num_waves - 1 - slot
+            } else {
+                slot
+            };
+            s.spawn(move || {
+                let mut local_report = Report::new_hot(lds_banks, num_instrs, num_mnems);
+                let mut mem = MemSpace::Parallel(WgMem::new(base_global));
+                let mut snap = {
+                    let st = sync.lock().unwrap();
+                    Arc::clone(&st.snapshot)
+                };
+                let mut finished = false;
+                loop {
+                    let mut hit_barrier = false;
+                    let mut local_err: Option<String> = None;
+                    if !finished {
+                        loop {
+                            let idx = w.index;
+                            let ins = &instrs[idx];
+                            local_report.pc = ins.pc;
+                            local_report.pc_idx = idx;
+                            local_report.recording = false;
+                            if let Err(e) = ins.execute(
+                                (ctx.base_vaddr, instrs),
+                                &mut w,
+                                ctx.data,
+                                &snap,
+                                &mut mem,
+                                &mut local_report,
+                            ) {
+                                local_err = Some(if ctx.groups_z > 1 {
+                                    format!(
+                                        "{} group ({x},{y},{z}) wave {id} +{:#x} ({}): {e}",
+                                        ctx.symbol, ins.pc, ins.ins.text
+                                    )
+                                } else {
+                                    format!(
+                                        "{} group ({x},{y}) wave {id} +{:#x} ({}): {e}",
+                                        ctx.symbol, ins.pc, ins.ins.text
+                                    )
+                                });
+                                break;
+                            }
+                            match ins.fast {
+                                FastOp::Barrier => {
+                                    hit_barrier = true;
+                                    break;
+                                }
+                                FastOp::Endpgm => {
+                                    finished = true;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    {
+                        let mut st = sync.lock().unwrap();
+                        if let Some(e) = local_err {
+                            if st.err.is_none() {
+                                st.err = Some(e);
+                            }
+                        }
+                        if hit_barrier {
+                            st.waiting += 1;
+                            st.publishes[slot] = w.take_local_publishes();
+                        }
+                    }
+                    b1.wait();
+                    if slot == 0 {
+                        let mut st = sync.lock().unwrap();
+                        if st.err.is_some() || st.waiting == 0 {
+                            st.done = true;
+                        } else if st.waiting != num_waves {
+                            st.err = Some(if ctx.groups_z > 1 {
+                                format!("group ({x},{y},{z}): divergent barrier")
+                            } else {
+                                format!("group ({x},{y}): divergent barrier")
+                            });
+                            st.done = true;
+                        } else {
+                            let WaveBarrierState {
+                                lds,
+                                publishes,
+                                snapshot,
+                                waiting,
+                                barriers,
+                                ..
+                            } = &mut *st;
+                            for pub_vec in publishes.iter_mut() {
+                                for (idx, word) in pub_vec.drain(..) {
+                                    lds[idx] = match word {
+                                        wave::LdsWord::Value(v) => Some(v),
+                                        wave::LdsWord::Unpublished(_) => None,
+                                    };
+                                }
+                            }
+                            *snapshot = Arc::from(lds.as_slice());
+                            *waiting = 0;
+                            *barriers += 1;
+                        }
+                    }
+                    b2.wait();
+                    let (done, next_snap) = {
+                        let st = sync.lock().unwrap();
+                        (
+                            st.done,
+                            if st.done {
+                                None
+                            } else {
+                                Some(Arc::clone(&st.snapshot))
+                            },
+                        )
+                    };
+                    if done {
+                        break;
+                    }
+                    snap = next_snap.unwrap();
+                }
+                let MemSpace::Parallel(wg_mem) = mem else {
+                    unreachable!()
+                };
+                *outcomes[slot].lock().unwrap() = Some((local_report, wg_mem.finish()));
+            });
+        }
+    });
+
+    let st = sync.into_inner().unwrap();
+    if let Some(err) = st.err {
+        return Err(err);
+    }
+    let mut combined_report = Report::new_hot(lds_banks, num_instrs, num_mnems);
+    combined_report.waves = num_waves as u64;
+    combined_report.barriers = st.barriers;
+    let mut wave_mems = Vec::with_capacity(num_waves);
+    for slot in outcomes {
+        let (wr, wm) = slot.into_inner().unwrap().expect("wave slot filled");
+        combined_report.merge_hot(&wr);
+        wave_mems.push(wm);
+    }
+    let raw_conflict = has_inter_wg_raw_conflict(&wave_mems, base_global.len());
+    Ok((raw_conflict, combined_report, wave_mems))
+}
+
+fn run_workgroup(
+    ctx: &LaunchCtx<'_>,
+    (x, y, z): (u32, u32, u32),
+    mem: &mut MemSpace<'_>,
+    report: &mut Report,
+    trace_cfg: Option<&TraceConfig>,
+) -> Result<(), String> {
+    let mut lds = vec![None; ctx.lds_words];
+    let mut waves: Vec<_> = (0..ctx.wg)
+        .step_by(64)
+        .map(|base| {
+            let mut wave = wave::Wave::with_sizes(
+                ctx.target,
+                x,
+                ctx.has_y.then_some(y),
+                ctx.has_z.then_some(z),
+                base,
+                (ctx.wg - base).min(64),
+                ctx.agprs,
+                ctx.program.vgpr_slots,
+                ctx.lds_words,
+            );
+            wave.pending = ctx
+                .alternate
+                .then(|| wave::PendingMemory::with_lds_words(ctx.lds_words));
+            wave.fp = ctx.fp;
+            wave
+        })
+        .collect();
+    if ctx.alternate {
+        waves.reverse();
+    }
+    report.waves += waves.len() as u64;
+    let instrs = &ctx.program.instrs;
+    loop {
+        let mut waiting = 0;
+        let count = waves.len();
+        for (id, w) in waves.iter_mut().enumerate() {
+            let id = if ctx.alternate { count - 1 - id } else { id };
+            let selected =
+                trace_cfg.filter(|c| c.group == (x, y) && c.group_z == z && c.wave == id);
+            loop {
+                let idx = w.index;
+                let ins = &instrs[idx];
+                report.pc = ins.pc;
+                report.pc_idx = idx;
+                report.recording = false;
+                let snapshot = selected.and_then(|c| {
+                    let trace = report.trace.as_mut()?;
+                    if trace.events.len() >= c.limit {
+                        trace.truncated = true;
+                        return None;
+                    }
+                    report.recording = true;
+                    trace.events.push(trace::Event {
+                        hazard: w.hazards.issue(ctx.target, &ins.ins),
+                        group: (x, y),
+                        group_z: z,
+                        wave: id,
+                        lane: c.lane,
+                        pc: ins.pc,
+                        instruction: ins.ins.text.clone(),
+                        ..Default::default()
+                    });
+                    Some(w.snapshot(c.lane))
+                });
+                ins.execute((ctx.base_vaddr, instrs), w, ctx.data, &lds, mem, report)
+                    .map_err(|e| {
+                        if ctx.groups_z > 1 {
+                            format!(
+                                "{} group ({x},{y},{z}) wave {id} +{:#x} ({}): {e}",
+                                ctx.symbol, ins.pc, ins.ins.text
+                            )
+                        } else {
+                            format!(
+                                "{} group ({x},{y}) wave {id} +{:#x} ({}): {e}",
+                                ctx.symbol, ins.pc, ins.ins.text
+                            )
+                        }
+                    })?;
+                if let (Some(before), Some(event)) = (snapshot, report.event()) {
+                    event.next_pc = if matches!(ins.fast, FastOp::Endpgm) {
+                        None
+                    } else {
+                        Some(instrs[w.index].pc)
+                    };
+                    w.finish_event(before, event);
+                }
+                match ins.fast {
+                    FastOp::Barrier => {
+                        waiting += 1;
+                        break;
+                    }
+                    FastOp::Endpgm => break,
+                    _ => {}
+                }
+            }
+        }
+        if waiting == 0 {
+            break;
+        }
+        if waiting != waves.len() {
+            if ctx.groups_z > 1 {
+                return Err(format!("group ({x},{y},{z}): divergent barrier"));
+            }
+            return Err(format!("group ({x},{y}): divergent barrier"));
+        }
+        // Publish only after every wave reaches this barrier generation.
+        for w in &mut waves {
+            w.publish(&mut lds)
+        }
+        report.barriers += 1;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute(
     image: &[u8],
     symbol: &str,
@@ -207,6 +634,7 @@ fn execute(
     buffers: &mut [Vec<u8>],
     config: Option<TraceConfig>,
     alternate: bool,
+    max_threads: usize,
 ) -> Result<Report, String> {
     if groups.0 == 0 || groups.1 == 0 || groups.2 == 0 {
         return Err("empty grid".into());
@@ -219,8 +647,11 @@ fn execute(
         .ok_or_else(|| format!("unknown kernel {symbol}"))?;
     let (wg, data) = launch(k, image[8], args, buffers)?;
     let program = decode(k, obj.target)?;
-    let mut report = Report::default();
-    report.lds.banks = obj.target.spec().lds_banks as usize;
+    let mut report = Report::new_hot(
+        obj.target.spec().lds_banks as usize,
+        program.instrs.len(),
+        program.mnemonics.len(),
+    );
     if let Some(c) = &config {
         if c.group.0 >= groups.0
             || c.group.1 >= groups.1
@@ -246,143 +677,237 @@ fn execute(
     if desc.lds_bytes > obj.target.spec().lds_bytes_per_cu {
         return Err("LDS exceeds target limit".into());
     }
+    let ctx = LaunchCtx {
+        symbol,
+        target: obj.target,
+        base_vaddr: k.vaddr,
+        program: &program,
+        wg,
+        data: &data,
+        lds_words: desc.lds_bytes as usize / 4,
+        agprs: desc.agpr_count as usize,
+        has_y,
+        has_z,
+        groups_z: groups.2,
+        fp: wave::FpMode {
+            denorm: desc.float_denorm_mode & 3,
+            rounding: desc.float_round_mode & 3,
+        },
+        alternate,
+    };
+
+    let total_groups = (groups.0 as usize) * (groups.1 as usize) * (groups.2 as usize);
     let order = |n: u32| (0..n).map(move |i| if alternate { n - 1 - i } else { i });
-    for z in order(groups.2) {
-        for y in order(groups.1) {
-            for x in order(groups.0) {
-                let mut lds = vec![None; desc.lds_bytes as usize / 4];
-                let mut waves: Vec<_> = (0..wg)
-                    .step_by(64)
-                    .map(|base| {
-                        let mut wave = wave::Wave::new(
-                            obj.target,
-                            x,
-                            has_y.then_some(y),
-                            has_z.then_some(z),
-                            base,
-                            (wg - base).min(64),
-                            desc.agpr_count as usize,
-                        );
-                        wave.pending = alternate.then(Default::default);
-                        wave.fp = wave::FpMode {
-                            denorm: desc.float_denorm_mode & 3,
-                            rounding: desc.float_round_mode & 3,
-                        };
-                        wave
-                    })
-                    .collect();
-                if alternate {
-                    waves.reverse();
-                }
-                report.waves += waves.len() as u64;
-                loop {
-                    let mut waiting = 0;
-                    let count = waves.len();
-                    for (id, w) in waves.iter_mut().enumerate() {
-                        let id = if alternate { count - 1 - id } else { id };
-                        let selected = config
-                            .as_ref()
-                            .filter(|c| c.group == (x, y) && c.group_z == z && c.wave == id);
-                        loop {
-                            let ins = &program[w.index];
-                            report.pc = ins.pc;
-                            report.recording = false;
-                            let snapshot = selected.and_then(|c| {
-                                let trace = report.trace.as_mut()?;
-                                if trace.events.len() >= c.limit {
-                                    trace.truncated = true;
-                                    return None;
-                                }
-                                report.recording = true;
-                                trace.events.push(trace::Event {
-                                    hazard: w.hazards.issue(obj.target, &ins.ins),
-                                    group: (x, y),
-                                    group_z: z,
-                                    wave: id,
-                                    lane: c.lane,
-                                    pc: ins.pc,
-                                    instruction: ins.ins.text.clone(),
-                                    ..Default::default()
-                                });
-                                Some(w.snapshot(c.lane))
-                            });
-                            ins.execute((k.vaddr,&program),w, &data, &lds, buffers, &mut report)
-                                .map_err(|e| {
-                                    if groups.2 > 1 {
-                                        format!(
-                                            "{symbol} group ({x},{y},{z}) wave {id} +{:#x} ({}): {e}",
-                                            ins.pc, ins.ins.text
-                                        )
-                                    } else {
-                                        format!(
-                                            "{symbol} group ({x},{y}) wave {id} +{:#x} ({}): {e}",
-                                            ins.pc, ins.ins.text
-                                        )
-                                    }
-                                })?;
-                            if let (Some(before), Some(event)) = (snapshot, report.event()) {
-                                event.next_pc = if ins.ins.mnemonic == "s_endpgm" {
-                                    None
-                                } else {
-                                    Some(program[w.index].pc)
-                                };
-                                w.finish_event(before, event);
-                            }
-                            match ins.ins.mnemonic.as_str() {
-                                "s_barrier" => {
-                                    waiting += 1;
-                                    break;
-                                }
-                                "s_endpgm" => break,
-                                _ => {}
-                            }
-                        }
-                    }
-                    if waiting == 0 {
-                        break;
-                    }
-                    if waiting != waves.len() {
-                        if groups.2 > 1 {
-                            return Err(format!("group ({x},{y},{z}): divergent barrier"));
-                        }
-                        return Err(format!("group ({x},{y}): divergent barrier"));
-                    }
-                    // Publish only after every wave reaches this barrier generation.
-                    for w in &mut waves {
-                        w.publish(&mut lds)
-                    }
-                    report.barriers += 1;
+    let coords: Vec<(u32, u32, u32)> = {
+        let mut v = Vec::with_capacity(total_groups);
+        for z in order(groups.2) {
+            for y in order(groups.1) {
+                for x in order(groups.0) {
+                    v.push((x, y, z));
                 }
             }
         }
+        v
+    };
+
+    let use_parallel = config.is_none() && total_groups > 1 && max_threads > 1;
+    let num_waves_per_wg = wg.div_ceil(64);
+    let use_parallel_waves_single =
+        config.is_none() && total_groups == 1 && num_waves_per_wg > 1 && max_threads > 1;
+    let mut need_seq_fallback = !use_parallel && !use_parallel_waves_single;
+
+    if use_parallel_waves_single {
+        let base_ref: &[Vec<u8>] = buffers;
+        let (raw_conflict, wr, wave_mems) =
+            run_workgroup_parallel_waves(&ctx, coords[0], base_ref)?;
+        if raw_conflict {
+            need_seq_fallback = true;
+        } else {
+            commit_writes(buffers, &wave_mems);
+            report.merge_hot(&wr);
+        }
+    } else if use_parallel {
+        let n_workers = max_threads.min(total_groups);
+        let par_waves_in_wg = num_waves_per_wg > 1
+            && total_groups.saturating_mul(num_waves_per_wg) <= max_threads * 2;
+        let base_ref: &[Vec<u8>] = buffers;
+        type WgOutcome = Result<(Report, WgMemResult), String>;
+        let results: Vec<Mutex<Option<WgOutcome>>> =
+            (0..total_groups).map(|_| Mutex::new(None)).collect();
+
+        let ctx_ref = &ctx;
+        let coords_ref = &coords;
+        if total_groups >= n_workers * 4 {
+            // Static chunking avoids per-workgroup atomic/mutex contention on large grids.
+            let chunk = total_groups.div_ceil(n_workers);
+            std::thread::scope(|s| {
+                for w_id in 0..n_workers {
+                    let start = w_id * chunk;
+                    let end = (start + chunk).min(total_groups);
+                    if start >= end {
+                        continue;
+                    }
+                    let results = &results;
+                    s.spawn(move || {
+                        let lds_banks = ctx_ref.target.spec().lds_banks as usize;
+                        let num_instrs = ctx_ref.program.instrs.len();
+                        let num_mnems = ctx_ref.program.mnemonics.len();
+                        for idx in start..end {
+                            let mut local_report =
+                                Report::new_hot(lds_banks, num_instrs, num_mnems);
+                            let mut mem = MemSpace::Parallel(WgMem::new(base_ref));
+                            let res = run_workgroup(
+                                ctx_ref,
+                                coords_ref[idx],
+                                &mut mem,
+                                &mut local_report,
+                                None,
+                            )
+                            .map(|()| {
+                                let MemSpace::Parallel(wg_mem) = mem else {
+                                    unreachable!()
+                                };
+                                (local_report, wg_mem.finish())
+                            });
+                            *results[idx].lock().unwrap() = Some(res);
+                        }
+                    });
+                }
+            });
+        } else {
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..n_workers {
+                    let next = &next;
+                    let results = &results;
+                    s.spawn(move || loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= total_groups {
+                            break;
+                        }
+                        if par_waves_in_wg {
+                            let res =
+                                run_workgroup_parallel_waves(ctx_ref, coords_ref[idx], base_ref)
+                                    .and_then(|(raw_conflict, wr, wave_mems)| {
+                                        let mut mem = MemSpace::Parallel(WgMem::new(base_ref));
+                                        if raw_conflict {
+                                            let mut lr = Report::new_hot(
+                                                ctx_ref.target.spec().lds_banks as usize,
+                                                ctx_ref.program.instrs.len(),
+                                                ctx_ref.program.mnemonics.len(),
+                                            );
+                                            run_workgroup(
+                                                ctx_ref,
+                                                coords_ref[idx],
+                                                &mut mem,
+                                                &mut lr,
+                                                None,
+                                            )?;
+                                            let MemSpace::Parallel(wg_mem) = mem else {
+                                                unreachable!()
+                                            };
+                                            Ok((lr, wg_mem.finish()))
+                                        } else {
+                                            commit_writes_to_mem(&mut mem, &wave_mems);
+                                            let MemSpace::Parallel(wg_mem) = mem else {
+                                                unreachable!()
+                                            };
+                                            Ok((wr, wg_mem.finish()))
+                                        }
+                                    });
+                            *results[idx].lock().unwrap() = Some(res);
+                        } else {
+                            let mut local_report = Report::new_hot(
+                                ctx_ref.target.spec().lds_banks as usize,
+                                ctx_ref.program.instrs.len(),
+                                ctx_ref.program.mnemonics.len(),
+                            );
+                            let mut mem = MemSpace::Parallel(WgMem::new(base_ref));
+                            let res = run_workgroup(
+                                ctx_ref,
+                                coords_ref[idx],
+                                &mut mem,
+                                &mut local_report,
+                                None,
+                            )
+                            .map(|()| {
+                                let MemSpace::Parallel(wg_mem) = mem else {
+                                    unreachable!()
+                                };
+                                (local_report, wg_mem.finish())
+                            });
+                            *results[idx].lock().unwrap() = Some(res);
+                        }
+                    });
+                }
+            });
+        }
+
+        let mut wg_reports = Vec::with_capacity(total_groups);
+        let mut wg_mems = Vec::with_capacity(total_groups);
+        for slot in results {
+            let (lr, lm) = slot.into_inner().unwrap().expect("workgroup slot filled")?;
+            wg_reports.push(lr);
+            wg_mems.push(lm);
+        }
+        if has_inter_wg_raw_conflict(&wg_mems, buffers.len()) {
+            need_seq_fallback = true;
+        } else {
+            commit_writes(buffers, &wg_mems);
+            for lr in &wg_reports {
+                report.merge_hot(lr);
+            }
+        }
     }
+
+    if need_seq_fallback {
+        let mut mem = MemSpace::Direct(buffers);
+        for coord in coords {
+            run_workgroup(&ctx, coord, &mut mem, &mut report, config.as_ref())?;
+        }
+    }
+
+    report.finalize(&program.mnemonics);
     Ok(report)
+}
+
+struct Program {
+    instrs: Vec<Instruction>,
+    mnemonics: Vec<String>,
+    vgpr_slots: usize,
 }
 
 struct Instruction {
     pc: usize,
+    mnem_id: u16,
+    fast: FastOp,
     ins: ParsedInstruction,
     target: Option<usize>,
 }
 
 impl Instruction {
+    #[inline]
     fn execute(
         &self,
         (base, program): (u64, &[Instruction]),
         wave: &mut wave::Wave,
         args: &[u8],
         lds: &[Option<u32>],
-        buffers: &mut [Vec<u8>],
+        buffers: &mut MemSpace<'_>,
         report: &mut Report,
     ) -> Result<(), String> {
         wave.budget = wave
             .budget
             .checked_sub(1)
             .ok_or("wave instruction limit reached")?;
-        *report
-            .instructions
-            .entry(self.ins.mnemonic.clone())
-            .or_default() += 1;
+        report.op_counts[self.mnem_id as usize] += 1;
+        if !matches!(self.fast, FastOp::Slow) {
+            if wave.exec_fast(self.fast, &self.ins, args, lds, buffers, report)? {
+                return Ok(());
+            }
+            wave.index += 1;
+            return Ok(());
+        }
         if self.ins.mnemonic == "s_getpc_b64" {
             wave.write_sgpr64(&self.ins.operands[0], base.wrapping_add(self.pc as u64 + 4))?;
         } else if self.ins.mnemonic == "s_setpc_b64" {
@@ -404,8 +929,11 @@ impl Instruction {
     }
 }
 
-fn decode(k: &KernelEntry, target: mica_isa::Target) -> Result<Vec<Instruction>, String> {
-    let mut program = Vec::new();
+fn decode(k: &KernelEntry, target: mica_isa::Target) -> Result<Program, String> {
+    let mut instrs = Vec::new();
+    let mut raw_ins = Vec::new();
+    let mut mnemonics = Vec::new();
+    let mut mnem_map: HashMap<String, u16> = HashMap::new();
     let words = decode_stream_for_target(&k.code_bytes, target).map_err(|e| e.to_string())?;
     for word in &words {
         let mut items = parse_asm(&word.text).map_err(|e| e.to_string())?;
@@ -441,14 +969,70 @@ fn decode(k: &KernelEntry, target: mica_isa::Target) -> Result<Vec<Instruction>,
         if encoded != k.code_bytes[word.offset..word.offset + word.size] {
             return Err(format!("lossy decode at +{:#x}", word.offset));
         }
-        program.push(Instruction {
+        let mnem_id = if let Some(&id) = mnem_map.get(&ins.mnemonic) {
+            id
+        } else {
+            let id = u16::try_from(mnemonics.len()).map_err(|_| "too many distinct mnemonics")?;
+            mnemonics.push(ins.mnemonic.clone());
+            mnem_map.insert(ins.mnemonic.clone(), id);
+            id
+        };
+        let fast = lower_fast_op(&ins, target_index, target);
+        raw_ins.push(ins.clone());
+        instrs.push(Instruction {
             pc: word.offset,
+            mnem_id,
+            fast,
             ins,
             target: target_index,
         });
     }
-    if program.last().map(|i| i.ins.mnemonic.as_str()) != Some("s_endpgm") {
+    if instrs.last().map(|i| i.ins.mnemonic.as_str()) != Some("s_endpgm") {
         return Err("expected final s_endpgm".into());
     }
-    Ok(program)
+    let vgpr_slots = compute_vgpr_slots(&raw_ins);
+    Ok(Program {
+        instrs,
+        mnemonics,
+        vgpr_slots,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_workgroup_memory_commits_in_grid_order_and_detects_raw() {
+        let mut base = vec![vec![0u8; 16]];
+        let mut w0 = WgMem::new(&base);
+        let mut w1 = WgMem::new(&base);
+        // Overlapping write by WG0 then WG1: deterministic grid order keeps WG1's bytes.
+        assert!(w0.write_bytes(0, 0, &11u32.to_le_bytes()));
+        assert!(w1.write_bytes(0, 0, &22u32.to_le_bytes()));
+        let r0 = w0.finish();
+        let r1 = w1.finish();
+        assert!(!has_inter_wg_raw_conflict(&[r0, r1], 1));
+
+        let mut w0 = WgMem::new(&base);
+        let mut w1 = WgMem::new(&base);
+        assert!(w0.write_bytes(0, 0, &11u32.to_le_bytes()));
+        assert!(w1.write_bytes(0, 0, &22u32.to_le_bytes()));
+        let results = vec![w0.finish(), w1.finish()];
+        commit_writes(&mut base, &results);
+        assert_eq!(u32::from_le_bytes(base[0][0..4].try_into().unwrap()), 22);
+
+        // Same-WG read-after-write sees its own overlay without touching base.
+        let mut w_self = WgMem::new(&base);
+        assert!(w_self.write_bytes(0, 4, &99u32.to_le_bytes()));
+        assert_eq!(w_self.read_u32(0, 4), Some(99));
+        assert_eq!(u32::from_le_bytes(base[0][4..8].try_into().unwrap()), 0);
+
+        // Inter-WG RAW conflict triggers sequential fallback.
+        let mut wa = WgMem::new(&base);
+        let mut wb = WgMem::new(&base);
+        assert!(wa.write_bytes(0, 0, &7u32.to_le_bytes()));
+        assert_eq!(wb.read_u32(0, 0), Some(22));
+        assert!(has_inter_wg_raw_conflict(&[wa.finish(), wb.finish()], 1));
+    }
 }

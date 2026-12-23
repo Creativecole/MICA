@@ -70,7 +70,36 @@ struct Counts {
     ways: BTreeMap<usize, u64>,
 }
 
-impl Counts {
+#[derive(Default, Serialize)]
+struct Site {
+    mnemonic: String,
+    #[serde(flatten)]
+    counts: Counts,
+}
+
+#[derive(Clone)]
+pub(crate) struct HotCounts {
+    issues: u64,
+    phases: u64,
+    conflicted_phases: u64,
+    max_way_conflict: usize,
+    ways: [u64; 65],
+}
+
+impl Default for HotCounts {
+    fn default() -> Self {
+        Self {
+            issues: 0,
+            phases: 0,
+            conflicted_phases: 0,
+            max_way_conflict: 0,
+            ways: [0u64; 65],
+        }
+    }
+}
+
+impl HotCounts {
+    #[inline]
     fn add(&mut self, ways: &[usize]) {
         self.issues += 1;
         for &n in ways {
@@ -79,17 +108,49 @@ impl Counts {
             }
             self.phases += 1;
             self.conflicted_phases += u64::from(n > 1);
-            self.max_way_conflict = self.max_way_conflict.max(n);
-            *self.ways.entry(n).or_default() += 1;
+            if n > self.max_way_conflict {
+                self.max_way_conflict = n;
+            }
+            if n < self.ways.len() {
+                self.ways[n] += 1;
+            }
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.issues += other.issues;
+        self.phases += other.phases;
+        self.conflicted_phases += other.conflicted_phases;
+        if other.max_way_conflict > self.max_way_conflict {
+            self.max_way_conflict = other.max_way_conflict;
+        }
+        for (dst, src) in self.ways.iter_mut().zip(&other.ways) {
+            *dst += *src;
+        }
+    }
+
+    fn to_counts(&self) -> Counts {
+        let mut ways = BTreeMap::new();
+        for (n, &cnt) in self.ways.iter().enumerate() {
+            if cnt > 0 {
+                ways.insert(n, cnt);
+            }
+        }
+        Counts {
+            issues: self.issues,
+            phases: self.phases,
+            conflicted_phases: self.conflicted_phases,
+            max_way_conflict: self.max_way_conflict,
+            ways,
         }
     }
 }
 
-#[derive(Default, Serialize)]
-struct Site {
-    mnemonic: String,
-    #[serde(flatten)]
-    counts: Counts,
+#[derive(Clone, Default)]
+pub(crate) struct HotSite {
+    pc: usize,
+    mnemonic: &'static str,
+    counts: HotCounts,
 }
 
 #[derive(Default, Serialize)]
@@ -98,40 +159,118 @@ pub(crate) struct Banks {
     #[serde(flatten)]
     totals: Counts,
     by_pc: BTreeMap<usize, Site>,
+    #[serde(skip)]
+    hot_totals: HotCounts,
+    #[serde(skip)]
+    by_pc_hot: Vec<Option<HotSite>>,
+}
+
+impl Banks {
+    pub(crate) fn init_hot(&mut self, num_instrs: usize) {
+        self.by_pc_hot = vec![None; num_instrs];
+    }
+
+    pub(crate) fn merge_hot(&mut self, other: &Self) {
+        self.hot_totals.merge(&other.hot_totals);
+        if self.by_pc_hot.len() < other.by_pc_hot.len() {
+            self.by_pc_hot.resize(other.by_pc_hot.len(), None);
+        }
+        for (dst, src) in self.by_pc_hot.iter_mut().zip(&other.by_pc_hot) {
+            if let Some(s) = src {
+                match dst {
+                    Some(d) => d.counts.merge(&s.counts),
+                    None => *dst = Some(s.clone()),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn finalize(&mut self) {
+        if self.hot_totals.issues == 0 && self.by_pc_hot.is_empty() {
+            return;
+        }
+        self.totals = self.hot_totals.to_counts();
+        self.by_pc.clear();
+        for site in self.by_pc_hot.iter().flatten() {
+            self.by_pc.insert(
+                site.pc,
+                Site {
+                    mnemonic: site.mnemonic.to_owned(),
+                    counts: site.counts.to_counts(),
+                },
+            );
+        }
+    }
 }
 
 // Sorting dwords makes broadcasts adjacent. Each phase touches at most 64 dwords.
+#[inline]
+fn phases_stack(offsets: &[u32], width: usize, banks: usize, mask: u64) -> ([usize; 16], usize) {
+    let chunk_len = banks / width;
+    let mut out = [0usize; 16];
+    let mut phase_count = 0usize;
+    for (phase, chunk) in offsets.chunks(chunk_len).enumerate() {
+        let mut words = [0u32; 64];
+        let mut n = 0;
+        let base_lane = phase * chunk_len;
+        for (lane, &addr) in chunk.iter().enumerate() {
+            if mask & (1u64 << (base_lane + lane)) == 0 {
+                continue;
+            }
+            let w0 = addr / 4;
+            for j in 0..width {
+                words[n] = w0 + j as u32;
+                n += 1;
+            }
+        }
+        let used = &mut words[..n];
+        used.sort_unstable();
+        let mut counts = [0u8; 64];
+        let mut worst = 0usize;
+        let mut prev = u32::MAX;
+        for (i, &word) in used.iter().enumerate() {
+            if i > 0 && word == prev {
+                continue;
+            }
+            prev = word;
+            let bank = (word as usize) % banks;
+            counts[bank] += 1;
+            let c = usize::from(counts[bank]);
+            if c > worst {
+                worst = c;
+            }
+        }
+        out[phase_count] = worst;
+        phase_count += 1;
+    }
+    (out, phase_count)
+}
+
+#[cfg(test)]
 fn phases(offsets: &[u32], width: usize, banks: usize, mask: u64) -> Vec<usize> {
-    offsets
-        .chunks(banks / width)
-        .enumerate()
-        .map(|(phase, chunk)| {
-            let mut words = [0u32; 64];
-            let mut n = 0;
-            for (lane, &addr) in chunk.iter().enumerate() {
-                if mask & (1 << (phase * (banks / width) + lane)) == 0 {
-                    continue;
-                }
-                for j in 0..width {
-                    words[n] = addr / 4 + j as u32;
-                    n += 1;
-                }
-            }
-            let used = &mut words[..n];
-            used.sort_unstable();
-            let mut counts = [0usize; 64];
-            let mut worst = 0;
-            for (i, &word) in used.iter().enumerate() {
-                if i > 0 && word == used[i - 1] {
-                    continue;
-                }
-                let bank = word as usize % banks;
-                counts[bank] += 1;
-                worst = worst.max(counts[bank]);
-            }
-            worst
-        })
-        .collect()
+    let (arr, len) = phases_stack(offsets, width, banks, mask);
+    arr[..len].to_vec()
+}
+
+fn static_lds_name(op: &str) -> &'static str {
+    match op {
+        "ds_read_b32" => "ds_read_b32",
+        "ds_read_b64" => "ds_read_b64",
+        "ds_read_b128" => "ds_read_b128",
+        "ds_write_b32" => "ds_write_b32",
+        "ds_write_b64" => "ds_write_b64",
+        "ds_write_b128" => "ds_write_b128",
+        "ds_read2_b32" => "ds_read2_b32",
+        "ds_read2_b64" => "ds_read2_b64",
+        "ds_write2_b32" => "ds_write2_b32",
+        "ds_write2_b64" => "ds_write2_b64",
+        "ds_read2st64_b32" => "ds_read2st64_b32",
+        "ds_read2st64_b64" => "ds_read2st64_b64",
+        "ds_write2st64_b32" => "ds_write2st64_b32",
+        "ds_write2st64_b64" => "ds_write2st64_b64",
+        "buffer_load_dword_lds" => "buffer_load_dword_lds",
+        _ => "ds_other",
+    }
 }
 
 impl super::Report {
@@ -143,14 +282,19 @@ impl super::Report {
         }
     }
 
+    #[inline]
     pub(crate) fn record_lds(&mut self, op: &str, offsets: &[u32], width: usize, mask: u64) {
-        let ways = phases(offsets, width, self.lds.banks, mask);
-        self.lds.totals.add(&ways);
-        let site = self.lds.by_pc.entry(self.pc).or_insert_with(|| Site {
-            mnemonic: op.to_owned(),
-            ..Site::default()
-        });
-        site.counts.add(&ways);
+        let (ways_arr, ways_len) = phases_stack(offsets, width, self.lds.banks, mask);
+        let ways = &ways_arr[..ways_len];
+        self.lds.hot_totals.add(ways);
+        if let Some(slot) = self.lds.by_pc_hot.get_mut(self.pc_idx) {
+            let site = slot.get_or_insert_with(|| HotSite {
+                pc: self.pc,
+                mnemonic: static_lds_name(op),
+                counts: HotCounts::default(),
+            });
+            site.counts.add(ways);
+        }
         if let Some(event) = self.event() {
             event.lds = Some(Access {
                 byte_offsets: offsets
@@ -159,11 +303,12 @@ impl super::Report {
                     .map(|(lane, &addr)| (mask & (1 << lane) != 0).then_some(addr))
                     .collect(),
                 access_bytes: width * 4,
-                phase_ways: ways,
+                phase_ways: ways.to_vec(),
             });
         }
     }
 
+    #[inline]
     pub(crate) fn record_lds2(
         &mut self,
         op: &str,
@@ -174,39 +319,58 @@ impl super::Report {
     ) {
         // Combine slot 0 and slot 1 into per-phase bank-conflict counts and a single issue entry.
         let n = offsets0.len().min(offsets1.len());
-        let mut combined_ways = Vec::new();
-        for chunk in (0..n).step_by(self.lds.banks) {
-            let end = (chunk + self.lds.banks).min(n);
-            let mut words = Vec::with_capacity((end - chunk) * width * 2);
+        let banks = self.lds.banks;
+        let mut ways_arr = [0usize; 4];
+        let mut ways_len = 0usize;
+        for chunk in (0..n).step_by(banks) {
+            let end = (chunk + banks).min(n);
+            let mut words = [0u32; 256];
+            let mut wn = 0usize;
             for lane in chunk..end {
                 if mask & (1u64 << lane) == 0 {
                     continue;
                 }
-                for &base in &[offsets0[lane], offsets1[lane]] {
-                    for w in 0..width {
-                        words.push(base.wrapping_add((w * 4) as u32) / 4);
-                    }
+                let b0 = offsets0[lane] / 4;
+                let b1 = offsets1[lane] / 4;
+                for w in 0..width {
+                    words[wn] = b0.wrapping_add(w as u32);
+                    wn += 1;
+                }
+                for w in 0..width {
+                    words[wn] = b1.wrapping_add(w as u32);
+                    wn += 1;
                 }
             }
-            words.sort_unstable();
-            let mut counts = [0usize; 64];
-            let mut worst = 0;
-            for (i, &word) in words.iter().enumerate() {
-                if i > 0 && word == words[i - 1] {
+            let used = &mut words[..wn];
+            used.sort_unstable();
+            let mut counts = [0u8; 64];
+            let mut worst = 0usize;
+            let mut prev = u32::MAX;
+            for (i, &word) in used.iter().enumerate() {
+                if i > 0 && word == prev {
                     continue;
                 }
-                let bank = word as usize % self.lds.banks;
+                prev = word;
+                let bank = (word as usize) % banks;
                 counts[bank] += 1;
-                worst = worst.max(counts[bank]);
+                let c = usize::from(counts[bank]);
+                if c > worst {
+                    worst = c;
+                }
             }
-            combined_ways.push(worst);
+            ways_arr[ways_len] = worst;
+            ways_len += 1;
         }
-        self.lds.totals.add(&combined_ways);
-        let site = self.lds.by_pc.entry(self.pc).or_insert_with(|| Site {
-            mnemonic: op.to_owned(),
-            ..Site::default()
-        });
-        site.counts.add(&combined_ways);
+        let combined_ways = &ways_arr[..ways_len];
+        self.lds.hot_totals.add(combined_ways);
+        if let Some(slot) = self.lds.by_pc_hot.get_mut(self.pc_idx) {
+            let site = slot.get_or_insert_with(|| HotSite {
+                pc: self.pc,
+                mnemonic: static_lds_name(op),
+                counts: HotCounts::default(),
+            });
+            site.counts.add(combined_ways);
+        }
         if let Some(event) = self.event() {
             event.lds = Some(Access {
                 byte_offsets: offsets0[..n]
@@ -215,7 +379,7 @@ impl super::Report {
                     .map(|(lane, &addr)| (mask & (1 << lane) != 0).then_some(addr))
                     .collect(),
                 access_bytes: width * 8,
-                phase_ways: combined_ways,
+                phase_ways: combined_ways.to_vec(),
             });
         }
     }

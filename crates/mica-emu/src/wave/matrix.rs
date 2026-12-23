@@ -88,7 +88,20 @@ fn exponent(x: f64) -> i32 {
 }
 
 impl Term {
+    #[inline]
+    fn new_unscaled(value: f32, least: i32) -> Self {
+        let v = f64::from(value);
+        Self {
+            value: v,
+            exponent: exponent(v).max(least),
+        }
+    }
+
+    #[inline]
     fn new(value: f32, least: i32, scale: i32) -> Self {
+        if scale == 0 {
+            return Self::new_unscaled(value, least);
+        }
         let v = f64::from(value) * power(scale);
         Self {
             value: v,
@@ -104,43 +117,73 @@ enum Reduction {
     Mx,
 }
 
+#[inline]
+fn div_pow2_trunc(x: f64, exp: i32) -> f64 {
+    if (-900..=900).contains(&exp) {
+        (x * power(-exp)).trunc()
+    } else {
+        (x / power(exp)).trunc()
+    }
+}
+
+#[inline]
+fn align_pow2(x: f64, exp: i32) -> f64 {
+    if (-900..=900).contains(&exp) {
+        (x * power(-exp)).floor() * power(exp)
+    } else {
+        let q = power(exp);
+        (x / q).floor() * q
+    }
+}
+
 // CPU floating-point models for grouped MFMA dot-product accumulation.
-fn dot(a: &[Term], b: &[Term], mut c: f32, group: usize, mode: Reduction) -> u32 {
-    for (xs, ys) in a.chunks_exact(group).zip(b.chunks_exact(group)) {
+#[inline]
+fn dot_group<const G: usize>(a: &[Term], b: &[Term], mut c: f32, mode: Reduction) -> u32 {
+    let shift = if matches!(mode, Reduction::Mx) {
+        13
+    } else {
+        24
+    };
+    for (xs, ys) in a.chunks_exact(G).zip(b.chunks_exact(G)) {
         let mut peak = i32::MIN;
-        let mut products = [0.0; 16];
-        for (p, (x, y)) in products.iter_mut().zip(xs.iter().zip(ys)) {
-            *p = x.value * y.value;
+        let mut products = [0.0f64; G];
+        for i in 0..G {
+            let p = xs[i].value * ys[i].value;
+            products[i] = p;
             if !p.is_finite() {
-                c += *p as f32;
+                c += p as f32;
             }
-            if *p != 0.0 {
-                peak = peak.max(x.exponent + y.exponent);
+            if p != 0.0 {
+                let pe = xs[i].exponent + ys[i].exponent;
+                if pe > peak {
+                    peak = pe;
+                }
             }
         }
         if !c.is_finite() || peak == i32::MIN {
             continue;
         }
-        let unit = power(
-            peak - if matches!(mode, Reduction::Mx) {
-                13
-            } else {
-                24
-            },
-        );
-        let subtotal = products[..group]
-            .iter()
-            .map(|p| (p / unit).trunc())
-            .sum::<f64>()
-            * unit;
+        let unit_exp = peak - shift;
+        let unit = power(unit_exp);
+        let mut sum_t = 0.0f64;
+        if (-900..=900).contains(&unit_exp) {
+            let inv_unit = power(-unit_exp);
+            for &p in &products {
+                sum_t += (p * inv_unit).trunc();
+            }
+        } else {
+            for &p in &products {
+                sum_t += div_pow2_trunc(p, unit_exp);
+            }
+        }
+        let subtotal = sum_t * unit;
         let acc = f64::from(c);
-        let align = |x: f64, q: f64| (x / q).floor() * q;
         c = match mode {
             Reduction::Mx => c + subtotal as f32,
-            Reduction::Grouped => (align(acc, unit) + subtotal) as f32,
+            Reduction::Grouped => (align_pow2(acc, unit_exp) + subtotal) as f32,
             Reduction::Aligned => {
                 let e = (peak + 1).max(exponent(acc).max(-126) - 1);
-                (align(acc, power(e - 25)) + align(subtotal, power(e - 30))) as f32
+                (align_pow2(acc, e - 25) + align_pow2(subtotal, e - 30)) as f32
             }
         };
         if c == 0.0 && subtotal == -acc {
@@ -154,7 +197,42 @@ fn dot(a: &[Term], b: &[Term], mut c: f32, group: usize, mode: Reduction) -> u32
     }
 }
 
+#[inline]
+fn dot(a: &[Term], b: &[Term], c: f32, group: usize, mode: Reduction) -> u32 {
+    if group == 8 {
+        dot_group::<8>(a, b, c, mode)
+    } else {
+        dot_group::<16>(a, b, c, mode)
+    }
+}
+
 impl Wave {
+    fn fragment_raw<const N: usize, const K: usize, const WORDS: usize>(
+        &self,
+        file: RegFile,
+        start: usize,
+        decode: fn(u32) -> f32,
+        least: i32,
+    ) -> Result<[[Term; K]; N], String> {
+        let src = if file == RegFile::A { &self.a } else { &self.v };
+        let mut rows = [[Term::default(); K]; N];
+        let per_lane = K * N / 64;
+        let bits = WORDS * 32 / per_lane;
+        let mask = (1u32 << bits) - 1;
+        // Lane N*g+j supplies group g of row j of A or column j of B.
+        for (j, row) in rows.iter_mut().enumerate() {
+            for (g, chunk) in row.chunks_exact_mut(per_lane).enumerate() {
+                for (r, packed) in chunk.chunks_exact_mut(per_lane / WORDS).enumerate() {
+                    let word = src[start + r][N * g + j].read()?;
+                    for (i, element) in packed.iter_mut().enumerate() {
+                        *element = Term::new_unscaled(decode((word >> (bits * i)) & mask), least);
+                    }
+                }
+            }
+        }
+        Ok(rows)
+    }
+
     fn fragment<const N: usize, const K: usize, const WORDS: usize>(
         &self,
         op: &Op,
@@ -162,23 +240,65 @@ impl Wave {
         least: i32,
     ) -> Result<[[Term; K]; N], String> {
         let (file, start) = self.vector_range(op, WORDS as u16)?;
-        let src = if file == RegFile::A { &self.a } else { &self.v };
-        let mut rows = [[Term::default(); K]; N];
-        let per_lane = K * N / 64;
-        let bits = WORDS * 32 / per_lane;
-        // Lane N*g+j supplies group g of row j of A or column j of B.
-        for (j, row) in rows.iter_mut().enumerate() {
-            for (g, chunk) in row.chunks_exact_mut(per_lane).enumerate() {
-                for (r, packed) in chunk.chunks_exact_mut(per_lane / WORDS).enumerate() {
-                    let word = src[start + r][N * g + j].read()?;
-                    for (i, element) in packed.iter_mut().enumerate() {
-                        *element =
-                            Term::new(decode((word >> (bits * i)) & ((1 << bits) - 1)), least, 0);
-                    }
-                }
+        self.fragment_raw::<N, K, WORDS>(file, start, decode, least)
+    }
+
+    pub(super) fn mfma_compiled<const N: usize, const K: usize, const WORDS: usize>(
+        &mut self,
+        dst: (RegFile, usize),
+        a: (RegFile, usize),
+        b: (RegFile, usize),
+        c: Option<(RegFile, usize)>,
+        kind: crate::bytecode::MfmaKind,
+    ) -> Result<(), String> {
+        if self.lanes != 64 || self.exec != u64::MAX {
+            return Err("MFMA requires a full Wave64".into());
+        }
+        let width = (N * N / 64) as u16;
+        if dst.0 == RegFile::A && dst.1 + usize::from(width) > self.a.len() {
+            return Err("AGPR outside descriptor allocation".into());
+        }
+        if a.0 == RegFile::A && a.1 + WORDS > self.a.len() {
+            return Err("AGPR outside descriptor allocation".into());
+        }
+        if b.0 == RegFile::A && b.1 + WORDS > self.a.len() {
+            return Err("AGPR outside descriptor allocation".into());
+        }
+        if let Some((RegFile::A, cs)) = c {
+            if cs + usize::from(width) > self.a.len() {
+                return Err("AGPR outside descriptor allocation".into());
             }
         }
-        Ok(rows)
+        if dst.0 == RegFile::V && dst.1 + usize::from(width) > self.v.len() {
+            return Err("invalid VGPR range".into());
+        }
+        let aligned = self.target == mica_isa::Target::Gfx942;
+        use crate::bytecode::MfmaKind as Knd;
+        type DecodeSpec = (fn(u32) -> f32, i32);
+        let ((fa, min_a), (fb, min_b), group, prod_frac): (DecodeSpec, DecodeSpec, usize, i32) =
+            match kind {
+                Knd::F16 => ((fp16, -14), (fp16, -14), 8, 20),
+                Knd::Bf16 => ((bf16, -126), (bf16, -126), 8, 14),
+                Knd::Fp8Fp8 if aligned => ((fnuz, -7), (fnuz, -7), 16, 6),
+                Knd::Fp8Fp8 => ((ocp, -6), (ocp, -6), 16, 6),
+                Knd::Fp8Bf8 if aligned => ((fnuz, -7), (bf8_fnuz, -15), 16, 6),
+                Knd::Fp8Bf8 => ((ocp, -6), (bf8_ocp, -14), 16, 6),
+                Knd::Bf8Fp8 if aligned => ((bf8_fnuz, -15), (fnuz, -7), 16, 6),
+                Knd::Bf8Fp8 => ((bf8_ocp, -14), (ocp, -6), 16, 6),
+                Knd::Bf8Bf8 if aligned => ((bf8_fnuz, -15), (bf8_fnuz, -15), 16, 6),
+                Knd::Bf8Bf8 => ((bf8_ocp, -14), (bf8_ocp, -14), 16, 6),
+            };
+        let left =
+            self.fragment_raw::<N, K, WORDS>(a.0, a.1, fa, if aligned { min_a } else { -512 })?;
+        let right =
+            self.fragment_raw::<N, K, WORDS>(b.0, b.1, fb, if aligned { min_b } else { -512 })?;
+        let mode = if aligned {
+            Reduction::Aligned
+        } else {
+            Reduction::Grouped
+        };
+        let slack = 24 - prod_frac;
+        self.accumulate_fast(dst.0, dst.1, c, &left, &right, group, mode, slack)
     }
 
     pub(super) fn acc_index(&self, op: &Op, width: u16) -> Result<usize, String> {
@@ -361,6 +481,157 @@ impl Wave {
         Ok(rows)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_fast<const N: usize, const K: usize>(
+        &mut self,
+        file: RegFile,
+        dst: usize,
+        acc: Option<(RegFile, usize)>,
+        left: &[[Term; K]; N],
+        right: &[[Term; K]; N],
+        group: usize,
+        mode: Reduction,
+        slack: i32,
+    ) -> Result<(), String> {
+        let mut all_finite = true;
+        let mut a_min = i32::MAX;
+        let mut a_max = i32::MIN;
+        let mut b_min = i32::MAX;
+        let mut b_max = i32::MIN;
+        let mut lvals = [[0.0f64; K]; N];
+        let mut rvals = [[0.0f64; K]; N];
+        for (j, row) in left.iter().enumerate() {
+            for (k, t) in row.iter().enumerate() {
+                lvals[j][k] = t.value;
+                if !t.value.is_finite() {
+                    all_finite = false;
+                } else if t.value != 0.0 {
+                    a_min = a_min.min(t.exponent);
+                    a_max = a_max.max(t.exponent);
+                }
+            }
+        }
+        for (j, row) in right.iter().enumerate() {
+            for (k, t) in row.iter().enumerate() {
+                rvals[j][k] = t.value;
+                if !t.value.is_finite() {
+                    all_finite = false;
+                } else if t.value != 0.0 {
+                    b_min = b_min.min(t.exponent);
+                    b_max = b_max.max(t.exponent);
+                }
+            }
+        }
+        let any_a = a_min <= a_max;
+        let any_b = b_min <= b_max;
+        let a_span = if any_a {
+            a_max.saturating_sub(a_min)
+        } else {
+            0
+        };
+        let b_span = if any_b {
+            b_max.saturating_sub(b_min)
+        } else {
+            0
+        };
+        let exact_products = all_finite && a_span.saturating_add(b_span) <= slack;
+        if !exact_products || matches!(mode, Reduction::Mx) {
+            return self.accumulate(file, dst, acc, left, right, (group, mode));
+        }
+
+        let tile_min_prod = if any_a && any_b {
+            a_min.saturating_add(b_min)
+        } else {
+            0
+        };
+        let tile_max_prod = if any_a && any_b {
+            a_max.saturating_add(b_max)
+        } else {
+            0
+        };
+        let width = N * N / 64;
+        // Snapshot C before any writes in case accumulator ranges overlap.
+        let mut out_bits = [[0u32; 64]; 16];
+        let is_aligned = matches!(mode, Reduction::Aligned);
+        let row_step = 256 / N;
+        for (r, reg) in out_bits.iter_mut().take(width).enumerate() {
+            let r_base = (r / 4) * row_step + (r % 4);
+            for (lane, slot) in reg.iter_mut().enumerate() {
+                let row_idx = r_base + 4 * (lane / N);
+                let col_idx = lane % N;
+                let mut c = if let Some((src, index)) = acc {
+                    f32::from_bits(self.vectors(src)[index + r][lane].read()?)
+                } else {
+                    0.0
+                };
+                if !any_a || !any_b {
+                    *slot = if c.is_nan() {
+                        super::CANONICAL_NAN
+                    } else {
+                        c.to_bits()
+                    };
+                    continue;
+                }
+                let lv = &lvals[row_idx];
+                let rv = &rvals[col_idx];
+                let mut g = 0usize;
+                while g < K {
+                    let mut sum = 0.0f64;
+                    let mut any_nz = false;
+                    for i in g..(g + group) {
+                        let p = lv[i] * rv[i];
+                        if p != 0.0 {
+                            any_nz = true;
+                        }
+                        sum += p;
+                    }
+                    if any_nz {
+                        let c_ok = if c == 0.0 {
+                            true
+                        } else if c.is_finite() {
+                            let ce = exponent(f64::from(c));
+                            ce >= -126
+                                && ce >= tile_max_prod - 1
+                                && (!is_aligned || ce <= tile_min_prod + 7)
+                        } else {
+                            false
+                        };
+                        if c_ok {
+                            let acc_f64 = f64::from(c);
+                            c = (acc_f64 + sum) as f32;
+                            if c == 0.0 && sum == -acc_f64 {
+                                c = 0.0;
+                            }
+                        } else {
+                            c = f32::from_bits(dot(
+                                &left[row_idx][g..g + group],
+                                &right[col_idx][g..g + group],
+                                c,
+                                group,
+                                mode,
+                            ));
+                        }
+                    }
+                    g += group;
+                }
+                *slot = if c.is_nan() {
+                    super::CANONICAL_NAN
+                } else {
+                    c.to_bits()
+                };
+            }
+        }
+        for (reg_dst, reg_src) in self.vectors(file)[dst..dst + width]
+            .iter_mut()
+            .zip(out_bits.iter().take(width))
+        {
+            for (to, &bits) in reg_dst.iter_mut().zip(reg_src.iter()) {
+                to.write(Word::Ready(bits))?;
+            }
+        }
+        Ok(())
+    }
+
     fn accumulate<const N: usize, const K: usize>(
         &mut self,
         file: RegFile,
@@ -462,5 +733,160 @@ mod tests {
         assert_eq!(fnuz(127), 240.);
         assert_eq!(ocp(254), -448.);
         assert!(ocp(255).is_nan());
+    }
+
+    #[test]
+    fn pow2_mul_dot_matches_reference_division() {
+        fn ref_dot(a: &[Term], b: &[Term], mut c: f32, group: usize, mode: Reduction) -> u32 {
+            for (xs, ys) in a.chunks_exact(group).zip(b.chunks_exact(group)) {
+                let mut peak = i32::MIN;
+                let mut products = [0.0; 16];
+                for (p, (x, y)) in products.iter_mut().zip(xs.iter().zip(ys)) {
+                    *p = x.value * y.value;
+                    if !p.is_finite() {
+                        c += *p as f32;
+                    }
+                    if *p != 0.0 {
+                        peak = peak.max(x.exponent + y.exponent);
+                    }
+                }
+                if !c.is_finite() || peak == i32::MIN {
+                    continue;
+                }
+                let unit = power(
+                    peak - if matches!(mode, Reduction::Mx) {
+                        13
+                    } else {
+                        24
+                    },
+                );
+                let subtotal = products[..group]
+                    .iter()
+                    .map(|p| (p / unit).trunc())
+                    .sum::<f64>()
+                    * unit;
+                let acc = f64::from(c);
+                let align = |x: f64, q: f64| (x / q).floor() * q;
+                c = match mode {
+                    Reduction::Mx => c + subtotal as f32,
+                    Reduction::Grouped => (align(acc, unit) + subtotal) as f32,
+                    Reduction::Aligned => {
+                        let e = (peak + 1).max(exponent(acc).max(-126) - 1);
+                        (align(acc, power(e - 25)) + align(subtotal, power(e - 30))) as f32
+                    }
+                };
+                if c == 0.0 && subtotal == -acc {
+                    c = 0.0;
+                }
+            }
+            if c.is_nan() {
+                super::super::CANONICAL_NAN
+            } else {
+                c.to_bits()
+            }
+        }
+        let samples = [
+            0.0f32, -0.0, 1.0, -1.5, 0.000123, 1e-38, 1e20, -3.25e-10, 65504.0,
+        ];
+        let mut a = [Term::default(); 16];
+        let mut b = [Term::default(); 16];
+        for (i, &va) in samples.iter().enumerate() {
+            a[i] = Term::new_unscaled(va, -126);
+            b[i] = Term::new_unscaled(samples[(i * 3 + 1) % samples.len()], -126);
+        }
+        for mode in [Reduction::Aligned, Reduction::Grouped, Reduction::Mx] {
+            for &c in &[-0.0f32, 0.0, 1e-20, -42.5, 1e12, f32::NAN, f32::INFINITY] {
+                assert_eq!(dot(&a, &b, c, 8, mode), ref_dot(&a, &b, c, 8, mode));
+                assert_eq!(dot(&a, &b, c, 16, mode), ref_dot(&a, &b, c, 16, mode));
+            }
+        }
+    }
+
+    #[test]
+    fn fast_accumulate_matches_reference_bitwise() {
+        let vals = [
+            0.0f32, -0.0, 1.0, -1.0, 2.0, -3.5, 0.5, 0.25, 4.0, -0.125, 1.5, -2.25, 8.0, 0.0625,
+            -4.0, 3.0,
+        ];
+        let wide_vals = [
+            0.0f32,
+            -0.0,
+            1e-20,
+            1e20,
+            f32::from_bits(0x0001_0000),
+            65504.0,
+            -1.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1.5,
+            -2.0,
+            0.001,
+            100.0,
+            -0.0001,
+            3.0,
+        ];
+        for (target, mode) in [
+            (mica_isa::Target::Gfx942, Reduction::Aligned),
+            (mica_isa::Target::Gfx950, Reduction::Grouped),
+        ] {
+            for (use_wide, set) in [(false, vals), (true, wide_vals)] {
+                let mut w_fast = Wave::new(target, 0, None, None, 0, 64, 8);
+                let mut w_ref = Wave::new(target, 0, None, None, 0, 64, 8);
+                let mut left = [[Term::default(); 16]; 16];
+                let mut right = [[Term::default(); 16]; 16];
+                for r in 0..16 {
+                    for k in 0..16 {
+                        let av = set[(r * 7 + k * 3) % set.len()];
+                        let bv = set[(r * 5 + k * 11 + 1) % set.len()];
+                        left[r][k] = Term::new_unscaled(av, -126);
+                        right[r][k] = Term::new_unscaled(bv, -126);
+                    }
+                }
+                let acc_init = [-0.0f32, 0.0, 1.5, -32.0];
+                for r in 0..4 {
+                    for lane in 0..64 {
+                        let cv = if lane % 5 == 0 {
+                            -0.0f32
+                        } else {
+                            acc_init[(r + lane) % acc_init.len()]
+                        };
+                        w_fast.a[r][lane] = Word::Ready(cv.to_bits());
+                        w_ref.a[r][lane] = Word::Ready(cv.to_bits());
+                    }
+                }
+                w_fast
+                    .accumulate_fast(
+                        RegFile::A,
+                        4,
+                        Some((RegFile::A, 0)),
+                        &left,
+                        &right,
+                        8,
+                        mode,
+                        10,
+                    )
+                    .unwrap();
+                w_ref
+                    .accumulate(
+                        RegFile::A,
+                        4,
+                        Some((RegFile::A, 0)),
+                        &left,
+                        &right,
+                        (8, mode),
+                    )
+                    .unwrap();
+                for r in 4..8 {
+                    for lane in 0..64 {
+                        assert_eq!(
+                            w_fast.a[r][lane].read().unwrap(),
+                            w_ref.a[r][lane].read().unwrap(),
+                            "mismatch target={target:?} wide={use_wide} r={r} lane={lane}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
