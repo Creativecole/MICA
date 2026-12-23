@@ -660,6 +660,9 @@ fn parse_operand_with_mods(
             | "execz"
             | "lds_direct"
             | "shared_base"
+            | "src_shared_base"
+            | "private_base"
+            | "src_private_base"
     ) {
         return Ok((ParsedOperand::Named(lower), neg, abs, sext));
     }

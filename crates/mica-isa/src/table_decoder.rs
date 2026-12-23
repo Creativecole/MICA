@@ -1329,6 +1329,7 @@ fn decode_flat_global_scratch(
     let acc = ((w1 >> 23) & 1) != 0;
     let vdst = (w1 >> 24) & 0xFF;
 
+    let sve = ((w0 >> 13) & 1) != 0;
     let (fam, offset_signed): (Family, i32) = match seg {
         0 => (Family::Flat, (w0 & 0x0FFF) as i32),
         1 => (Family::Scratch, sign_extend_13(w0 & 0x1FFF)),
@@ -1347,12 +1348,22 @@ fn decode_flat_global_scratch(
 
     let data_file = if acc { 'a' } else { 'v' };
     let saddr_is_off = saddr == 0x7F;
+    let is_atomic = entry.mnem.contains("_atomic_");
     let mut parts = Vec::with_capacity(entry.ops.len());
     for o in &entry.ops {
         match o.field.as_str() {
-            "vdst" => parts.push(fmt_reg(data_file, vdst, o.dwords)),
+            "vdst" => {
+                if is_atomic && !sc0 {
+                    continue;
+                }
+                parts.push(fmt_reg(data_file, vdst, o.dwords));
+            }
             "data" => parts.push(fmt_reg(data_file, data, o.dwords)),
             "addr" => {
+                if fam == Family::Scratch && !sve {
+                    parts.push("off".to_owned());
+                    continue;
+                }
                 // Global with saddr=off uses 64-bit vaddr pair; with saddr!=off uses 32-bit vaddr.
                 let dw = match fam {
                     Family::Global => {
@@ -1563,6 +1574,7 @@ fn fmt_inline_ssrc(code: u8, dwords: u32) -> String {
         247 => "-4.0".to_owned(),
         248 => "0.15915494".to_owned(),
         235 => "shared_base".to_owned(),
+        237 => "private_base".to_owned(),
         251 => "vccz".to_owned(),
         252 => "execz".to_owned(),
         253 => "scc".to_owned(),

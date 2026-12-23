@@ -256,10 +256,17 @@ fn static_lds_name(op: &str) -> &'static str {
     match op {
         "ds_read_b32" => "ds_read_b32",
         "ds_read_b64" => "ds_read_b64",
+        "ds_read_b96" => "ds_read_b96",
         "ds_read_b128" => "ds_read_b128",
+        "ds_read_u8" | "ds_read_i8" | "ds_read_u8_d16" | "ds_read_u8_d16_hi" | "ds_read_i8_d16"
+        | "ds_read_i8_d16_hi" => "ds_read_b8",
+        "ds_read_u16" | "ds_read_i16" | "ds_read_u16_d16" | "ds_read_u16_d16_hi" => "ds_read_b16",
         "ds_write_b32" => "ds_write_b32",
         "ds_write_b64" => "ds_write_b64",
+        "ds_write_b96" => "ds_write_b96",
         "ds_write_b128" => "ds_write_b128",
+        "ds_write_b8" | "ds_write_b8_d16_hi" => "ds_write_b8",
+        "ds_write_b16" | "ds_write_b16_d16_hi" => "ds_write_b16",
         "ds_read2_b32" => "ds_read2_b32",
         "ds_read2_b64" => "ds_read2_b64",
         "ds_write2_b32" => "ds_write2_b32",
@@ -272,7 +279,12 @@ fn static_lds_name(op: &str) -> &'static str {
         "ds_add_f32" => "ds_add_f32",
         "ds_min_f32" => "ds_min_f32",
         "ds_max_f32" => "ds_max_f32",
+        "ds_add_u64" => "ds_add_u64",
+        "ds_add_f64" => "ds_add_f64",
+        "ds_min_i32" | "ds_min_u32" | "ds_max_i32" | "ds_max_u32" => "ds_minmax_i32",
+        "ds_cmpst_b32" | "ds_cmpst_rtn_b32" | "ds_cmpst_b64" | "ds_cmpst_rtn_b64" => "ds_cmpst",
         "buffer_load_dword_lds" => "buffer_load_dword_lds",
+        _ if op.starts_with("ds_") => "ds_atomic_or_other",
         _ => "ds_other",
     }
 }

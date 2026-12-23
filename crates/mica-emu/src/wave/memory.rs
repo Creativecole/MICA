@@ -17,9 +17,18 @@ impl Store {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ScratchStore {
+    lane: usize,
+    start: usize,
+    data: [u8; 4],
+    len: usize,
+}
+
 #[derive(Default)]
 pub(crate) struct PendingMemory {
     stores: VecDeque<Vec<Store>>,
+    scratch_stores: VecDeque<Vec<ScratchStore>>,
     scalar: Vec<(usize, usize)>,
     reads: VecDeque<Vec<usize>>,
     /// Per-LDS-word reference counts for O(1) async hazard checks during alternate replay.
@@ -32,11 +41,70 @@ impl PendingMemory {
     pub(crate) fn with_lds_words(lds_words: usize) -> Self {
         Self {
             stores: VecDeque::new(),
+            scratch_stores: VecDeque::new(),
             scalar: Vec::new(),
             reads: VecDeque::new(),
             dma_pending_cnt: vec![0u16; lds_words],
             ds_read_pending_cnt: vec![0u16; lds_words],
             ds_write_pending_cnt: vec![0u16; lds_words],
+        }
+    }
+
+    #[inline]
+    pub(super) fn push_scratch_store(
+        &mut self,
+        lane: usize,
+        start: usize,
+        data: [u8; 4],
+        len: usize,
+    ) {
+        if let Some(batch) = self.scratch_stores.back_mut() {
+            batch.push(ScratchStore {
+                lane,
+                start,
+                data,
+                len,
+            });
+        }
+    }
+
+    #[inline]
+    pub(super) fn read_u32_overlay(&self, buffer: usize, start: usize, fallback: u32) -> u32 {
+        let mut out = fallback.to_le_bytes();
+        let end = start + 4;
+        for batch in &self.stores {
+            for s in batch {
+                if s.buffer != buffer {
+                    continue;
+                }
+                let s_end = s.start + s.len;
+                let lo = start.max(s.start);
+                let hi = end.min(s_end);
+                if lo < hi {
+                    out[lo - start..hi - start]
+                        .copy_from_slice(&s.data[lo - s.start..hi - s.start]);
+                }
+            }
+        }
+        u32::from_le_bytes(out)
+    }
+
+    #[inline]
+    pub(super) fn overlay_scratch(&self, lane: usize, start: usize, out: &mut [u8]) {
+        let end = start + out.len();
+        for batch in &self.scratch_stores {
+            for s in batch {
+                if s.lane != lane {
+                    continue;
+                }
+                let s_end = s.start + s.len;
+                let lo = start.max(s.start);
+                let hi = end.min(s_end);
+                if lo < hi {
+                    out[lo - start..hi - start]
+                        .copy_from_slice(&s.data[lo - s.start..hi - s.start]);
+                }
+            }
         }
     }
 
@@ -116,13 +184,18 @@ impl PendingMemory {
         }
     }
 
-    pub(super) fn retire_store(&mut self, buffers: &mut MemSpace<'_>) {
+    pub(super) fn retire_store(&mut self, buffers: &mut MemSpace<'_>, scratch: &mut [Vec<u8>]) {
         for s in self
             .stores
             .pop_front()
             .expect("one batch per store instruction")
         {
             let _ = buffers.write_bytes(s.buffer, s.start, &s.data[..s.len]);
+        }
+        if let Some(sbatch) = self.scratch_stores.pop_front() {
+            for s in sbatch {
+                scratch[s.lane][s.start..s.start + s.len].copy_from_slice(&s.data[..s.len]);
+            }
         }
     }
 }
@@ -132,6 +205,7 @@ impl Wave {
     pub(super) fn begin_store(&mut self) {
         if let Some(mem) = &mut self.pending {
             mem.stores.push_back(Vec::new());
+            mem.scratch_stores.push_back(Vec::new());
         }
     }
 
@@ -198,6 +272,12 @@ impl Wave {
         while self.vm.len() > n {
             match self.vm.pop_front() {
                 Some(VmOp::Load(range, mask, file)) => self.retire(range, mask, file),
+                Some(VmOp::AtomicLoad(range, mask, file)) => {
+                    self.retire(range, mask, file);
+                    if let Some(mem) = &mut self.pending {
+                        mem.retire_store(buffers, &mut self.scratch);
+                    }
+                }
                 Some(VmOp::ToLds(words)) => {
                     if let Some(mem) = &mut self.pending {
                         mem.clear_dma_writes(&words);
@@ -208,7 +288,7 @@ impl Wave {
                 }
                 Some(VmOp::Store) => {
                     if let Some(mem) = &mut self.pending {
-                        mem.retire_store(buffers);
+                        mem.retire_store(buffers, &mut self.scratch);
                     }
                 }
                 None => break,

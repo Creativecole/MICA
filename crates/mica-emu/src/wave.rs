@@ -1,8 +1,11 @@
+mod alu_ext;
+mod ds;
+mod flat;
 mod global;
 mod matrix;
 mod memory;
 mod vector;
-use super::{Report, KERNARG};
+use super::{Report, KERNARG, PRIVATE_APERTURE, PRIVATE_APERTURE_HI, SHARED_APERTURE_HI};
 use crate::bytecode::{
     BranchKind, FastOp, FastScalarDst, FastScalarSrc, FastVecSrc, MfmaShape, SCmpOp, SaluBinOp,
     ValuBinOp,
@@ -229,6 +232,7 @@ impl FpMode {
 
 enum VmOp {
     Load(std::ops::Range<usize>, u64, RegFile),
+    AtomicLoad(std::ops::Range<usize>, u64, RegFile),
     Store,
     ToLds(Vec<(usize, LdsWord)>),
 }
@@ -252,6 +256,9 @@ pub(super) struct Wave {
     /// Flat per-word staging buffer replacing `BTreeMap` for O(1) LDS read/write.
     local_lds: Vec<Option<LdsWord>>,
     local_dirty: Vec<usize>,
+    /// Per-lane private scratch memory (allocated when descriptor `private_bytes > 0`).
+    scratch: Vec<Vec<u8>>,
+    flat_scratch_base: u64,
     pub(super) hazards: mica_passes::hazards::DynamicHazards,
     pub(super) index: usize,
     pub(super) budget: usize,
@@ -268,7 +275,7 @@ impl Wave {
         lanes: usize,
         agprs: usize,
     ) -> Self {
-        Self::with_sizes(target, group, y, z, base, lanes, agprs, 256, 0)
+        Self::with_sizes(target, group, y, z, base, lanes, agprs, 256, 0, 0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -282,6 +289,7 @@ impl Wave {
         agprs: usize,
         vgpr_slots: usize,
         lds_words: usize,
+        private_bytes: usize,
     ) -> Self {
         let mut s = [Word::Undefined; 102];
         s[0] = Word::Ready(KERNARG as u32);
@@ -315,6 +323,12 @@ impl Wave {
             ds_writes: Vec::new(),
             local_lds: vec![None; lds_words],
             local_dirty: Vec::new(),
+            scratch: if private_bytes > 0 {
+                vec![vec![0u8; private_bytes]; lanes]
+            } else {
+                Vec::new()
+            },
+            flat_scratch_base: PRIVATE_APERTURE,
             hazards: Default::default(),
             index: 0,
             budget: 1_000_000,
@@ -394,6 +408,14 @@ impl Wave {
             Op::Named(n) if n == "vcc_hi" => self.vcc[1].read(),
             Op::Named(n) if n == "exec_lo" => Ok(self.exec as u32),
             Op::Named(n) if n == "exec_hi" => Ok((self.exec >> 32) as u32),
+            Op::Named(n) if n == "flat_scratch_lo" => Ok(self.flat_scratch_base as u32),
+            Op::Named(n) if n == "flat_scratch_hi" => Ok((self.flat_scratch_base >> 32) as u32),
+            Op::Named(n) if matches!(n.as_str(), "shared_base" | "src_shared_base") => {
+                Ok(SHARED_APERTURE_HI)
+            }
+            Op::Named(n) if matches!(n.as_str(), "private_base" | "src_private_base") => {
+                Ok(PRIVATE_APERTURE_HI)
+            }
             Op::Named(n) if n == "m0" => self.m0.read(),
             Op::Named(n) if n == "scc" => Ok(u32::from(self.scc.ok_or("undefined SCC")?)),
             _ => self.s[reg(op, RegFile::S, 1)?].read(),
@@ -480,23 +502,36 @@ impl Wave {
         buffers: &mut MemSpace<'_>,
         report: &mut Report,
     ) -> Result<(), String> {
-        let (load, width, elem_bytes, signed): (bool, u16, usize, bool) = match op {
-            "buffer_load_dword" => (true, 1, 4, false),
-            "buffer_load_dwordx2" => (true, 2, 4, false),
-            "buffer_load_dwordx4" => (true, 4, 4, false),
-            "buffer_load_short_d16" => (true, 1, 2, false),
-            "buffer_load_ushort" => (true, 1, 2, false),
-            "buffer_load_sshort" => (true, 1, 2, true),
-            "buffer_load_ubyte" => (true, 1, 1, false),
-            "buffer_load_sbyte" => (true, 1, 1, true),
-            "buffer_store_dword" => (false, 1, 4, false),
-            "buffer_store_dwordx2" => (false, 2, 4, false),
-            "buffer_store_dwordx4" => (false, 4, 4, false),
-            "buffer_store_short" => (false, 1, 2, false),
-            "buffer_store_byte" => (false, 1, 1, false),
+        if let Some(kind) = op.strip_prefix("buffer_atomic_") {
+            return self.buffer_atomic(kind, i, buffers, report);
+        }
+        let (load, width, elem_bytes, signed, keep_d16, write_hi16) = match op {
+            "buffer_load_dword" => (true, 1, 4, false, false, false),
+            "buffer_load_dwordx2" => (true, 2, 4, false, false, false),
+            "buffer_load_dwordx3" => (true, 3, 4, false, false, false),
+            "buffer_load_dwordx4" => (true, 4, 4, false, false, false),
+            "buffer_load_short_d16" => (true, 1, 2, false, true, false),
+            "buffer_load_short_d16_hi" => (true, 1, 2, false, true, true),
+            "buffer_load_ubyte_d16" => (true, 1, 1, false, true, false),
+            "buffer_load_ubyte_d16_hi" => (true, 1, 1, false, true, true),
+            "buffer_load_sbyte_d16" => (true, 1, 1, true, true, false),
+            "buffer_load_sbyte_d16_hi" => (true, 1, 1, true, true, true),
+            "buffer_load_ushort" => (true, 1, 2, false, false, false),
+            "buffer_load_sshort" => (true, 1, 2, true, false, false),
+            "buffer_load_ubyte" => (true, 1, 1, false, false, false),
+            "buffer_load_sbyte" => (true, 1, 1, true, false, false),
+            "buffer_store_dword" => (false, 1, 4, false, false, false),
+            "buffer_store_dwordx2" => (false, 2, 4, false, false, false),
+            "buffer_store_dwordx3" => (false, 3, 4, false, false, false),
+            "buffer_store_dwordx4" => (false, 4, 4, false, false, false),
+            "buffer_store_short" => (false, 1, 2, false, false, false),
+            "buffer_store_short_d16_hi" => (false, 1, 2, false, false, true),
+            "buffer_store_byte" => (false, 1, 1, false, false, false),
+            "buffer_store_byte_d16_hi" => (false, 1, 1, false, false, true),
             _ => return Err("unsupported MUBUF instruction".into()),
         };
-        let keep_hi16 = op == "buffer_load_short_d16";
+        let keep_hi16 = keep_d16;
+        let _ = write_hi16;
         let dma = i.has_lds_mod();
         if dma && op != "buffer_load_dword" {
             return Err("unsupported VM-to-LDS instruction".into());
@@ -508,7 +543,10 @@ impl Wave {
         };
         if !i.mods.contains(&ParsedMod::Flag("offen".into()))
             || !i.mods.iter().all(|m| match m {
-                ParsedMod::Flag(f) => matches!(f.as_str(), "offen" | "nt" | "lds"),
+                ParsedMod::Flag(f) => matches!(
+                    f.as_str(),
+                    "offen" | "nt" | "lds" | "sc0" | "sc1" | "glc" | "slc"
+                ),
                 ParsedMod::KeyValue { key, .. } => key == "offset",
                 _ => false,
             })
@@ -519,10 +557,121 @@ impl Wave {
         let voff = reg(voff, RegFile::V, 1)?;
         let scalar = self.scalar(soff)?;
         let imm = u32::try_from(i.offset_mod().unwrap_or(0)).map_err(|_| "invalid offset")?;
-        self.buffer_raw_ext(
-            load, width, elem_bytes, signed, keep_hi16, dma, data, voff, r, scalar, imm, lds_words,
-            buffers, report,
+        self.buffer_raw_ext2(
+            load, width, elem_bytes, signed, keep_hi16, write_hi16, dma, data, voff, r, scalar,
+            imm, lds_words, buffers, report,
         )
+    }
+
+    fn buffer_atomic(
+        &mut self,
+        kind: &str,
+        i: &ParsedInstruction,
+        buffers: &mut MemSpace<'_>,
+        report: &mut Report,
+    ) -> Result<(), String> {
+        let (is_64, data_dw, vdst_dw) = global::atomic_shape(kind)?;
+        let [data_op, voff_op, rsrc_op, soff_op] = i.operands.as_slice() else {
+            return Err("invalid MUBUF atomic operands".into());
+        };
+        if !i.mods.contains(&ParsedMod::Flag("offen".into())) {
+            return Err("unsupported MUBUF atomic modifiers".into());
+        }
+        let use_rtn = global::has_atomic_return_flag(i);
+        let (df, d) = self.vector_range(data_op, data_dw)?;
+        let voff = reg(voff_op, RegFile::V, 1)?;
+        let r = reg(rsrc_op, RegFile::S, 4)?;
+        let scalar = self.scalar(soff_op)?;
+        let imm = u32::try_from(i.offset_mod().unwrap_or(0)).map_err(|_| "invalid offset")?;
+        let base_lo = self.s[r].read()?;
+        let base_hi = self.s[r + 1].read()?;
+        let size = self.s[r + 2].read()?;
+        if self.s[r + 3].read()? != 0x20000 || base_hi >> 30 != 0 {
+            return Err("unsupported MUBUF descriptor".into());
+        }
+        let index = u64::from(base_hi & 0xffff)
+            .checked_sub(2)
+            .ok_or("invalid buffer pointer")? as usize;
+        if buffers.buf_len(index).is_none() {
+            return Err("unmapped buffer".into());
+        }
+        self.begin_store();
+        let bytes = if is_64 { 8u32 } else { 4u32 };
+        for lane in self.active() {
+            let off = self.v[voff][lane]
+                .read()?
+                .checked_add(imm)
+                .and_then(|n| n.checked_add(scalar))
+                .ok_or("offset overflow")?;
+            if off >= size {
+                report.suppressed += 1;
+                if use_rtn {
+                    for j in 0..usize::from(vdst_dw) {
+                        self.vectors(df)[d + j][lane].write(Word::Pending(0))?;
+                    }
+                }
+                continue;
+            }
+            let addr = (base_lo as usize) + off as usize;
+            if size - off < bytes || addr % bytes as usize != 0 {
+                return Err(format!("lane {lane}: partial or unaligned atomic"));
+            }
+            if is_64 {
+                let lo = buffers.read_u32(index, addr).ok_or("buffer atomic OOB")?;
+                let hi = buffers
+                    .read_u32(index, addr + 4)
+                    .ok_or("buffer atomic OOB")?;
+                let lo = self
+                    .pending
+                    .as_ref()
+                    .map_or(lo, |pm| pm.read_u32_overlay(index, addr, lo));
+                let hi = self
+                    .pending
+                    .as_ref()
+                    .map_or(hi, |pm| pm.read_u32_overlay(index, addr + 4, hi));
+                let old = u64::from(lo) | (u64::from(hi) << 32);
+                let d0 = u64::from(self.vectors(df)[d][lane].read()?)
+                    | (u64::from(self.vectors(df)[d + 1][lane].read()?) << 32);
+                let d1 = if data_dw == 4 {
+                    u64::from(self.vectors(df)[d + 2][lane].read()?)
+                        | (u64::from(self.vectors(df)[d + 3][lane].read()?) << 32)
+                } else {
+                    0
+                };
+                let next = global::apply_atomic_u64(kind, old, d0, d1)?;
+                self.store_direct(index, addr, next as u32, 4, buffers)?;
+                self.store_direct(index, addr + 4, (next >> 32) as u32, 4, buffers)?;
+                if use_rtn {
+                    self.vectors(df)[d][lane].write(Word::Pending(old as u32))?;
+                    self.vectors(df)[d + 1][lane].write(Word::Pending((old >> 32) as u32))?;
+                }
+                report.stores += 2;
+            } else {
+                let old = buffers.read_u32(index, addr).ok_or("buffer atomic OOB")?;
+                let old = self
+                    .pending
+                    .as_ref()
+                    .map_or(old, |pm| pm.read_u32_overlay(index, addr, old));
+                let d0 = self.vectors(df)[d][lane].read()?;
+                let d1 = if data_dw == 2 {
+                    self.vectors(df)[d + 1][lane].read()?
+                } else {
+                    0
+                };
+                let next = global::apply_atomic_u32(kind, old, d0, d1, self.fp)?;
+                self.store_direct(index, addr, next, 4, buffers)?;
+                if use_rtn {
+                    self.vectors(df)[d][lane].write(Word::Pending(old))?;
+                }
+                report.stores += 1;
+            }
+        }
+        self.vm.push_back(if use_rtn {
+            VmOp::AtomicLoad(d..d + usize::from(vdst_dw), self.exec, df)
+        } else {
+            VmOp::Store
+        });
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -567,6 +716,31 @@ impl Wave {
         elem_bytes: usize,
         signed: bool,
         keep_hi16: bool,
+        dma: bool,
+        data: Option<(RegFile, usize)>,
+        voff: usize,
+        r: usize,
+        scalar: u32,
+        imm: u32,
+        lds_words: usize,
+        buffers: &mut MemSpace<'_>,
+        report: &mut Report,
+    ) -> Result<(), String> {
+        self.buffer_raw_ext2(
+            load, width, elem_bytes, signed, keep_hi16, false, dma, data, voff, r, scalar, imm,
+            lds_words, buffers, report,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn buffer_raw_ext2(
+        &mut self,
+        load: bool,
+        width: u16,
+        elem_bytes: usize,
+        signed: bool,
+        keep_hi16: bool,
+        write_hi16: bool,
         dma: bool,
         data: Option<(RegFile, usize)>,
         voff: usize,
@@ -623,9 +797,10 @@ impl Wave {
             }
             if elem_bytes == 1 || elem_bytes == 2 {
                 let (file, d) = data.expect("sub-dword MUBUF has data VGPR");
-                let hi16 = if load && keep_hi16 {
-                    match self.vectors(file)[d][lane] {
-                        Word::Ready(old) => old & 0xffff_0000,
+                let old_word = self.vectors(file)[d][lane];
+                let old_keep = if load && keep_hi16 {
+                    match old_word {
+                        Word::Ready(old) => old,
                         _ => 0,
                     }
                 } else {
@@ -634,7 +809,16 @@ impl Wave {
                 if off >= size {
                     report.suppressed += 1;
                     if load {
-                        self.vectors(file)[d][lane].write(Word::Pending(hi16))?;
+                        let fill = if keep_hi16 {
+                            if write_hi16 {
+                                old_keep & 0x0000_ffff
+                            } else {
+                                old_keep & 0xffff_0000
+                            }
+                        } else {
+                            0
+                        };
+                        self.vectors(file)[d][lane].write(Word::Pending(fill))?;
                     }
                     continue;
                 }
@@ -648,13 +832,10 @@ impl Wave {
                         .ok_or_else(|| {
                             format!("lane {lane}: buffer {index} out of bounds at {addr}")
                         })?;
-                    let val = match (elem_bytes, signed) {
-                        (1, false) => u32::from(raw[0]),
-                        (1, true) => raw[0] as i8 as i32 as u32,
-                        (2, false) => u32::from(u16::from_le_bytes([raw[0], raw[1]])),
-                        _ => i16::from_le_bytes([raw[0], raw[1]]) as i32 as u32,
-                    };
-                    self.vectors(file)[d][lane].write(Word::Pending(hi16 | val))?;
+                    let merged = global::decode_subdword_load(
+                        &raw, elem_bytes, signed, keep_hi16, write_hi16, old_word,
+                    );
+                    self.vectors(file)[d][lane].write(Word::Pending(merged))?;
                     report.loads += 1;
                 } else {
                     if !buffers.can_access(index as usize, addr, elem_bytes) {
@@ -662,7 +843,10 @@ impl Wave {
                             "lane {lane}: buffer {index} out of bounds at {addr}"
                         ));
                     }
-                    let bits = self.vectors(file)[d][lane].read()?;
+                    let mut bits = self.vectors(file)[d][lane].read()?;
+                    if write_hi16 {
+                        bits >>= 16;
+                    }
                     self.store_direct(index as usize, addr, bits, elem_bytes, buffers)?;
                     report.stores += 1;
                 }
@@ -747,167 +931,6 @@ impl Wave {
             }
         }
         out
-    }
-
-    fn ds(
-        &mut self,
-        op: &str,
-        i: &ParsedInstruction,
-        lds: &[Option<u32>],
-        report: &mut Report,
-    ) -> Result<(), String> {
-        use RegFile::V;
-        if matches!(
-            op,
-            "ds_read2_b32"
-                | "ds_read2_b64"
-                | "ds_write2_b32"
-                | "ds_write2_b64"
-                | "ds_read2st64_b32"
-                | "ds_read2st64_b64"
-                | "ds_write2st64_b32"
-                | "ds_write2st64_b64"
-        ) {
-            return self.ds2(op, i, lds, report);
-        }
-        if !i
-            .mods
-            .iter()
-            .all(|m| matches!(m, ParsedMod::KeyValue { key, .. } if key == "offset"))
-        {
-            return Err("unsupported DS modifiers".into());
-        }
-        let offset = u32::try_from(i.offset_mod().unwrap_or(0)).map_err(|_| "invalid DS offset")?;
-        let (dst, addr, src) = match (op, i.operands.as_slice()) {
-            ("ds_write_b32" | "ds_write_b64" | "ds_write_b128", [a, s]) => (None, a, Some(s)),
-            ("ds_add_u32" | "ds_add_f32" | "ds_min_f32" | "ds_max_f32", [a, s]) => {
-                (None, a, Some(s))
-            }
-            ("ds_read_b32" | "ds_read_b64" | "ds_read_b128", [d, a]) => (Some(d), a, None),
-            ("ds_bpermute_b32", [d, a, s]) => (Some(d), a, Some(s)),
-            _ => return Err("unsupported DS instruction".into()),
-        };
-        let is_atomic = matches!(
-            op,
-            "ds_add_u32" | "ds_add_f32" | "ds_min_f32" | "ds_max_f32"
-        );
-        let addr = reg(addr, V, 1)?;
-
-        // Snapshot all lane inputs before overwriting an aliased source VGPR.
-        let width = match op {
-            "ds_read_b64" | "ds_write_b64" => 2,
-            "ds_read_b128" | "ds_write_b128" => 4,
-            _ => 1,
-        };
-        let src = src
-            .map(|s| self.vector_range(s, width as u16))
-            .transpose()?;
-        let mut offsets = [0; 64];
-        let mut result = [[LdsWord::Value(0); 4]; 64];
-        if dst.is_some() {
-            if let Some(mem) = &mut self.pending {
-                mem.begin_read();
-            }
-        }
-        for lane in self.active() {
-            let value = &mut result[lane];
-            let byte = self.v[addr][lane].read()?.wrapping_add(offset);
-            if let (Some(_), Some((file, s))) = (dst, src) {
-                let peer = ((byte >> 2) & 63) as usize;
-                if peer < self.lanes && self.exec & (1 << peer) != 0 {
-                    value[0] = LdsWord::Value(self.vectors(file)[s][peer].read()?);
-                }
-                continue;
-            }
-            offsets[lane] = byte;
-            let index = (byte / 4) as usize;
-            if byte % 4 != 0 || index + width > lds.len() {
-                return Err(format!("lane {lane}: invalid LDS address {byte}"));
-            }
-            self.check_ds(index, width)?;
-            if is_atomic {
-                let (file, s) = src.expect("DS atomic has data0 operand");
-                let arg = self.vectors(file)[s][lane].read()?;
-                // Chain intra-wave lane updates through pending ds_writes so every active lane
-                // observes earlier lanes' atomic RMW results before barrier publication.
-                let prior = self
-                    .ds_writes
-                    .iter()
-                    .rev()
-                    .find_map(|&(idx, w)| (idx == index).then_some(w));
-                let cur = match prior.or_else(|| self.read_local(index)) {
-                    Some(LdsWord::Value(v)) => v,
-                    Some(LdsWord::Unpublished(orig)) => {
-                        return Err(format!("lane {lane}: atomic on unpublished LDS {orig}"));
-                    }
-                    None => match lds[index] {
-                        Some(v) => v,
-                        None => {
-                            return Err(format!("lane {lane}: atomic on unpublished LDS {byte}"))
-                        }
-                    },
-                };
-                let next = match op {
-                    "ds_add_u32" => cur.wrapping_add(arg),
-                    "ds_add_f32" => (f32::from_bits(cur) + f32::from_bits(arg)).to_bits(),
-                    "ds_min_f32" => {
-                        self.fp
-                            .f32_minmax(f32::from_bits(cur), f32::from_bits(arg), false)
-                    }
-                    _ => self
-                        .fp
-                        .f32_minmax(f32::from_bits(cur), f32::from_bits(arg), true),
-                };
-                if let Some(mem) = &mut self.pending {
-                    mem.record_ds_write(index);
-                }
-                self.ds_writes.push((index, LdsWord::Value(next)));
-                continue;
-            }
-            if let Some((file, s)) = src {
-                for j in 0..width {
-                    let val = match self.vectors(file)[s + j][lane].read_or_poison()? {
-                        Ok(v) => LdsWord::Value(v),
-                        Err(orig) => LdsWord::Unpublished(orig),
-                    };
-                    if let Some(mem) = &mut self.pending {
-                        mem.record_ds_write(index + j);
-                    }
-                    self.ds_writes.push((index + j, val));
-                }
-            } else {
-                for (j, word) in value.iter_mut().take(width).enumerate() {
-                    if let Some(mem) = &mut self.pending {
-                        mem.read(index + j);
-                    }
-                    *word = match self.read_local(index + j) {
-                        Some(w) => w,
-                        None => match lds[index + j] {
-                            Some(v) => LdsWord::Value(v),
-                            None => LdsWord::Unpublished(byte + (j as u32) * 4),
-                        },
-                    };
-                }
-            }
-        }
-        if op != "ds_bpermute_b32" {
-            report.record_lds(op, &offsets[..self.lanes], width, self.exec);
-        }
-        if let Some(d) = dst {
-            let (file, d) = self.vector_range(d, width as u16)?;
-            for lane in self.active() {
-                let words = &result[lane];
-                for (j, &word) in words.iter().take(width).enumerate() {
-                    let pending = match word {
-                        LdsWord::Value(bits) => Word::Pending(bits),
-                        LdsWord::Unpublished(b) => Word::PendingUnpublished(b),
-                    };
-                    self.vectors(file)[d + j][lane].write(pending)?;
-                }
-            }
-            self.ds_reads.push_back((d..d + width, self.exec, file));
-        }
-        Ok(())
     }
 
     fn ds2(
@@ -1861,13 +1884,19 @@ impl Wave {
         {
             return Err(format!("unsupported FP32 rounding mode for {op}"));
         }
-        if self.gpr_idx.is_none() && i.op_abs == 0 && i.op_neg == 0 {
+        if self.gpr_idx.is_none() {
             if let Some(base) = op.strip_suffix("_sdwa") {
                 return self.sdwa(base, i);
             }
-            if op.starts_with("v_mfma_") && op.ends_with("_f8f6f4") && i.op_sext == 0 {
-                return self.scaled(i);
-            }
+        }
+        if self.gpr_idx.is_none()
+            && i.op_abs == 0
+            && i.op_neg == 0
+            && op.starts_with("v_mfma_")
+            && op.ends_with("_f8f6f4")
+            && i.op_sext == 0
+        {
+            return self.scaled(i);
         }
         if i.op_sext != 0 {
             return Err("unsupported sext modifier".into());
@@ -1875,17 +1904,26 @@ impl Wave {
         if self.gpr_idx.is_some() && !matches!(op, "s_set_gpr_idx_off" | "v_writelane_b32") {
             return Err("unsupported GPR indexing on instruction".into());
         }
+        if op.starts_with("scratch_") {
+            if i.op_abs != 0 || i.op_neg != 0 {
+                return Err("unsupported source modifier".into());
+            }
+            return self.scratch(i, report);
+        }
+        if op.starts_with("flat_") {
+            if i.op_abs != 0 || i.op_neg != 0 {
+                return Err("unsupported source modifier".into());
+            }
+            return self.flat(i, lds, buffers, report);
+        }
         if op.starts_with("global_") {
             if i.op_abs != 0 || i.op_neg != 0 {
                 return Err("unsupported source modifier".into());
             }
             return self.global(i, buffers, report);
         }
-        if matches!(
-            op,
-            "v_add_f32_dpp" | "v_max_f32_dpp" | "v_mul_f32_dpp" | "v_mov_b32_dpp" | "v_or_b32_dpp"
-        ) {
-            return self.dpp(op, i);
+        if let Some(base) = op.strip_suffix("_dpp") {
+            return self.dpp(base, i);
         }
         if matches!(
             op,
@@ -1911,22 +1949,10 @@ impl Wave {
         ) {
             return self.packed(op, i);
         }
-        if matches!(
-            op,
-            "buffer_load_dword"
-                | "buffer_load_dwordx2"
-                | "buffer_load_dwordx4"
-                | "buffer_load_short_d16"
-                | "buffer_load_ushort"
-                | "buffer_load_sshort"
-                | "buffer_load_ubyte"
-                | "buffer_load_sbyte"
-                | "buffer_store_dword"
-                | "buffer_store_dwordx2"
-                | "buffer_store_dwordx4"
-                | "buffer_store_short"
-                | "buffer_store_byte"
-        ) {
+        if op.starts_with("buffer_load_")
+            || op.starts_with("buffer_store_")
+            || op.starts_with("buffer_atomic_")
+        {
             if i.op_abs != 0 || i.op_neg != 0 {
                 return Err("unsupported source modifier".into());
             }
@@ -1938,11 +1964,34 @@ impl Wave {
             }
             return self.ds(op, i, lds, report);
         }
+        let is_smem_op = op.starts_with("s_load_")
+            || op.starts_with("s_buffer_load_")
+            || op.starts_with("s_store_");
+        let is_alu_ext_mod_ok = op.starts_with("v_pk_")
+            || i.mods.iter().all(|m| match m {
+                ParsedMod::Flag(f) => f == "clamp",
+                ParsedMod::KeyValue { key, .. } => {
+                    matches!(
+                        key.as_str(),
+                        "op_sel" | "op_sel_hi" | "neg_lo" | "neg_hi" | "mul" | "div"
+                    )
+                }
+                _ => false,
+            });
         if op != "s_waitcnt" && !i.mods.is_empty() {
-            return Err("unsupported modifier".into());
+            let smem_ok = is_smem_op
+                && i.mods.iter().all(|m| {
+                    matches!(m, ParsedMod::Flag(f) if matches!(f.as_str(), "glc" | "sc0" | "sc1" | "slc" | "nt"))
+                });
+            if !smem_ok && !is_alu_ext_mod_ok {
+                return Err("unsupported modifier".into());
+            }
         }
         if op.starts_with("v_cmp_") || op.starts_with("v_cmpx_") {
             return self.compare(op, i);
+        }
+        if self.try_alu_ext(op, i)? {
+            return Ok(());
         }
         let allow_fp_mods = matches!(
             op,
@@ -2003,12 +2052,14 @@ impl Wave {
                 "s_buffer_load_dword"
                 | "s_buffer_load_dwordx2"
                 | "s_buffer_load_dwordx4"
+                | "s_buffer_load_dwordx8"
                 | "s_buffer_load_dwordx16",
                 [dst, rsrc, off],
             ) => {
                 let n: u16 = match op {
                     "s_buffer_load_dword" => 1,
                     "s_buffer_load_dwordx2" => 2,
+                    "s_buffer_load_dwordx8" => 8,
                     "s_buffer_load_dwordx16" => 16,
                     _ => 4,
                 };
@@ -2051,10 +2102,16 @@ impl Wave {
                     self.s[d + j].write(Word::Pending(value))?;
                 }
             }
-            ("s_load_dword" | "s_load_dwordx2" | "s_load_dwordx4", [dst, base, off]) => {
+            (
+                "s_load_dword" | "s_load_dwordx2" | "s_load_dwordx4" | "s_load_dwordx8"
+                | "s_load_dwordx16",
+                [dst, base, off],
+            ) => {
                 let n: u16 = match op {
                     "s_load_dword" => 1,
                     "s_load_dwordx2" => 2,
+                    "s_load_dwordx8" => 8,
+                    "s_load_dwordx16" => 16,
                     _ => 4,
                 };
                 let d = reg(dst, S, n)?;
@@ -2096,6 +2153,325 @@ impl Wave {
                 } else {
                     return Err("invalid SMEM pointer".into());
                 }
+            }
+            (
+                "s_dcache_inv" | "s_dcache_wb" | "s_dcache_inv_vol" | "s_dcache_wb_vol"
+                | "s_gl1_inv",
+                [],
+            ) => {}
+            ("s_store_dword" | "s_store_dwordx2" | "s_store_dwordx4", [src, base, off]) => {
+                let n: u16 = match op {
+                    "s_store_dword" => 1,
+                    "s_store_dwordx2" => 2,
+                    _ => 4,
+                };
+                let s = reg(src, S, n)?;
+                let ptr = self.pair(reg(base, S, 2)?)?;
+                let eff = ptr
+                    .checked_add(self.scalar(off)? as u64)
+                    .ok_or("SMEM store address overflow")?;
+                if eff < (2 << 32) {
+                    return Err("invalid SMEM store pointer".into());
+                }
+                let index = ((eff >> 32) - 2) as usize;
+                let start = eff as u32 as usize;
+                if start % 4 != 0 || !buffers.can_access(index, start, usize::from(n) * 4) {
+                    return Err("invalid or unaligned SMEM store".into());
+                }
+                for j in 0..usize::from(n) {
+                    let val = self.s[s + j].read()?;
+                    if !buffers.write_bytes(index, start + j * 4, &val.to_le_bytes()) {
+                        return Err("SMEM store out of bounds".into());
+                    }
+                    report.stores += 1;
+                }
+            }
+            ("s_movk_i32", [dst, Op::Int(imm)]) => {
+                let val = *imm as i16 as i32 as u32;
+                self.s[reg(dst, S, 1)?].write(Word::Ready(val))?;
+            }
+            ("s_cmovk_i32", [dst, Op::Int(imm)]) => {
+                if self.scc.ok_or("undefined SCC")? {
+                    let val = *imm as i16 as i32 as u32;
+                    self.s[reg(dst, S, 1)?].write(Word::Ready(val))?;
+                }
+            }
+            ("s_mulk_i32", [dst, Op::Int(imm)]) => {
+                let cur = self.scalar(dst)? as i32;
+                let val = cur.wrapping_mul(*imm as i16 as i32) as u32;
+                self.s[reg(dst, S, 1)?].write(Word::Ready(val))?;
+            }
+            (
+                "s_cmpk_eq_i32" | "s_cmpk_lg_i32" | "s_cmpk_gt_i32" | "s_cmpk_ge_i32"
+                | "s_cmpk_lt_i32" | "s_cmpk_le_i32" | "s_cmpk_eq_u32" | "s_cmpk_lg_u32"
+                | "s_cmpk_gt_u32" | "s_cmpk_ge_u32" | "s_cmpk_lt_u32" | "s_cmpk_le_u32",
+                [src, Op::Int(imm)],
+            ) => {
+                let a = self.scalar(src)?;
+                let res = if op.ends_with("_i32") {
+                    let ai = a as i32;
+                    let bi = *imm as i16 as i32;
+                    match op {
+                        "s_cmpk_eq_i32" => ai == bi,
+                        "s_cmpk_lg_i32" => ai != bi,
+                        "s_cmpk_gt_i32" => ai > bi,
+                        "s_cmpk_ge_i32" => ai >= bi,
+                        "s_cmpk_lt_i32" => ai < bi,
+                        _ => ai <= bi,
+                    }
+                } else {
+                    let bu = *imm as u16 as u32;
+                    match op {
+                        "s_cmpk_eq_u32" => a == bu,
+                        "s_cmpk_lg_u32" => a != bu,
+                        "s_cmpk_gt_u32" => a > bu,
+                        "s_cmpk_ge_u32" => a >= bu,
+                        "s_cmpk_lt_u32" => a < bu,
+                        _ => a <= bu,
+                    }
+                };
+                self.scc = Some(res);
+            }
+            ("s_not_b32", [dst, src]) => {
+                let r = !self.scalar(src)?;
+                self.scc = Some(r != 0);
+                self.s[reg(dst, S, 1)?].write(Word::Ready(r))?;
+            }
+            ("s_not_b64", [dst, src]) => {
+                let r = !self.read_sgpr64(src)?;
+                self.scc = Some(r != 0);
+                self.write_sgpr64(dst, r)?;
+            }
+            ("s_wqm_b64", [dst, src]) => {
+                let x = self.read_sgpr64(src)?;
+                let mut r = 0u64;
+                for q in 0..16 {
+                    let m = 0xfu64 << (q * 4);
+                    if (x & m) != 0 {
+                        r |= m;
+                    }
+                }
+                self.scc = Some(r != 0);
+                self.write_sgpr64(dst, r)?;
+            }
+            ("s_quadmask_b64", [dst, src]) => {
+                let x = self.read_sgpr64(src)?;
+                let mut r = 0u64;
+                for q in 0..16 {
+                    if (x & (0xfu64 << (q * 4))) != 0 {
+                        r |= 1u64 << q;
+                    }
+                }
+                self.scc = Some(r != 0);
+                self.write_sgpr64(dst, r)?;
+            }
+            ("s_brev_b32", [dst, src]) => {
+                let r = self.scalar(src)?.reverse_bits();
+                self.s[reg(dst, S, 1)?].write(Word::Ready(r))?;
+            }
+            ("s_brev_b64", [dst, src]) => {
+                let r = self.read_sgpr64(src)?.reverse_bits();
+                self.write_sgpr64(dst, r)?;
+            }
+            ("s_abs_i32", [dst, src]) => {
+                let r = (self.scalar(src)? as i32).wrapping_abs() as u32;
+                self.scc = Some(r != 0);
+                self.s[reg(dst, S, 1)?].write(Word::Ready(r))?;
+            }
+            ("s_sext_i32_i8", [dst, src]) => {
+                let r = self.scalar(src)? as i8 as i32 as u32;
+                self.s[reg(dst, S, 1)?].write(Word::Ready(r))?;
+            }
+            ("s_sext_i32_i16", [dst, src]) => {
+                let r = self.scalar(src)? as i16 as i32 as u32;
+                self.s[reg(dst, S, 1)?].write(Word::Ready(r))?;
+            }
+            ("s_flbit_i32_b32", [dst, src]) => {
+                let x = self.scalar(src)?;
+                let r = if x == 0 { u32::MAX } else { x.leading_zeros() };
+                self.s[reg(dst, S, 1)?].write(Word::Ready(r))?;
+            }
+            ("s_flbit_i32_b64", [dst, src]) => {
+                let x = self.read_sgpr64(src)?;
+                let r = if x == 0 { u32::MAX } else { x.leading_zeros() };
+                self.s[reg(dst, S, 1)?].write(Word::Ready(r))?;
+            }
+            ("s_flbit_i32", [dst, src]) => {
+                let x = self.scalar(src)? as i32;
+                let r = if x == 0 || x == -1 {
+                    u32::MAX
+                } else if x < 0 {
+                    (!x).leading_zeros()
+                } else {
+                    x.leading_zeros()
+                };
+                self.s[reg(dst, S, 1)?].write(Word::Ready(r))?;
+            }
+            ("s_bitset0_b32" | "s_bitset1_b32", [dst, src]) => {
+                let d = reg(dst, S, 1)?;
+                let bit = 1u32 << (self.scalar(src)? & 31);
+                let cur = self.s[d].read()?;
+                let r = if op == "s_bitset0_b32" {
+                    cur & !bit
+                } else {
+                    cur | bit
+                };
+                self.s[d].write(Word::Ready(r))?;
+            }
+            ("s_bitset0_b64" | "s_bitset1_b64", [dst, src]) => {
+                let bit = 1u64 << (self.scalar(src)? & 63);
+                let cur = self.read_sgpr64(dst)?;
+                let r = if op == "s_bitset0_b64" {
+                    cur & !bit
+                } else {
+                    cur | bit
+                };
+                self.write_sgpr64(dst, r)?;
+            }
+            (
+                "s_or_saveexec_b64"
+                | "s_xor_saveexec_b64"
+                | "s_nand_saveexec_b64"
+                | "s_nor_saveexec_b64"
+                | "s_xnor_saveexec_b64"
+                | "s_orn2_saveexec_b64",
+                [dst, src],
+            ) => {
+                let old = self.exec;
+                let x = self.read_sgpr64(src)?;
+                self.exec = match op {
+                    "s_or_saveexec_b64" => x | old,
+                    "s_xor_saveexec_b64" => x ^ old,
+                    "s_nand_saveexec_b64" => !(x & old),
+                    "s_nor_saveexec_b64" => !(x | old),
+                    "s_xnor_saveexec_b64" => !(x ^ old),
+                    _ => x | !old,
+                };
+                self.scc = Some(self.exec != 0);
+                self.write_sgpr64(dst, old)?;
+            }
+            ("s_subb_u32", [dst, a, b]) => {
+                let bin = u64::from(self.scc.ok_or("undefined SCC")?);
+                let diff = i64::from(self.scalar(a)?) - i64::from(self.scalar(b)?) - bin as i64;
+                self.scc = Some(diff < 0);
+                self.s[reg(dst, S, 1)?].write(Word::Ready(diff as u32))?;
+            }
+            (
+                "s_andn2_b32" | "s_orn2_b32" | "s_nand_b32" | "s_nor_b32" | "s_xnor_b32",
+                [dst, a, b],
+            ) => {
+                let (x, y) = (self.scalar(a)?, self.scalar(b)?);
+                let r = match op {
+                    "s_andn2_b32" => x & !y,
+                    "s_orn2_b32" => x | !y,
+                    "s_nand_b32" => !(x & y),
+                    "s_nor_b32" => !(x | y),
+                    _ => !(x ^ y),
+                };
+                self.scc = Some(r != 0);
+                self.s[reg(dst, S, 1)?].write(Word::Ready(r))?;
+            }
+            ("s_nand_b64" | "s_nor_b64" | "s_xnor_b64", [dst, a, b]) => {
+                let (x, y) = (self.read_sgpr64(a)?, self.read_sgpr64(b)?);
+                let r = match op {
+                    "s_nand_b64" => !(x & y),
+                    "s_nor_b64" => !(x | y),
+                    _ => !(x ^ y),
+                };
+                self.scc = Some(r != 0);
+                self.write_sgpr64(dst, r)?;
+            }
+            ("s_lshl_b64" | "s_lshr_b64" | "s_ashr_i64", [dst, a, b]) => {
+                let x = self.read_sgpr64(a)?;
+                let sh = self.scalar(b)? & 63;
+                let r = match op {
+                    "s_lshl_b64" => x.wrapping_shl(sh),
+                    "s_lshr_b64" => x.wrapping_shr(sh),
+                    _ => ((x as i64).wrapping_shr(sh)) as u64,
+                };
+                self.scc = Some(r != 0);
+                self.write_sgpr64(dst, r)?;
+            }
+            ("s_bfe_u32" | "s_bfe_i32", [dst, a, b]) => {
+                let x = self.scalar(a)?;
+                let spec = self.scalar(b)?;
+                let off = spec & 31;
+                let w = (spec >> 16) & 127;
+                let r = if w == 0 {
+                    0
+                } else if w >= 32 {
+                    if op == "s_bfe_i32" {
+                        ((x as i32) >> off) as u32
+                    } else {
+                        x >> off
+                    }
+                } else if op == "s_bfe_i32" {
+                    let sh = 32 - w;
+                    (((x >> off) << sh) as i32 >> sh) as u32
+                } else {
+                    (x >> off) & ((1u32 << w) - 1)
+                };
+                self.scc = Some(r != 0);
+                self.s[reg(dst, S, 1)?].write(Word::Ready(r))?;
+            }
+            ("s_bfe_u64" | "s_bfe_i64", [dst, a, b]) => {
+                let x = self.read_sgpr64(a)?;
+                let spec = self.scalar(b)?;
+                let off = spec & 63;
+                let w = (spec >> 16) & 127;
+                let r = if w == 0 {
+                    0
+                } else if w >= 64 {
+                    if op == "s_bfe_i64" {
+                        ((x as i64) >> off) as u64
+                    } else {
+                        x >> off
+                    }
+                } else if op == "s_bfe_i64" {
+                    let sh = 64 - w;
+                    (((x >> off) << sh) as i64 >> sh) as u64
+                } else {
+                    (x >> off) & ((1u64 << w) - 1)
+                };
+                self.scc = Some(r != 0);
+                self.write_sgpr64(dst, r)?;
+            }
+            ("s_bfm_b32", [dst, a, b]) => {
+                let w = self.scalar(a)? & 31;
+                let off = self.scalar(b)? & 31;
+                let r = ((1u32 << w) - 1).wrapping_shl(off);
+                self.s[reg(dst, S, 1)?].write(Word::Ready(r))?;
+            }
+            ("s_absdiff_i32", [dst, a, b]) => {
+                let d = (self.scalar(a)? as i32).wrapping_sub(self.scalar(b)? as i32);
+                let r = d.wrapping_abs() as u32;
+                self.scc = Some(r != 0);
+                self.s[reg(dst, S, 1)?].write(Word::Ready(r))?;
+            }
+            ("s_mul_hi_i32", [dst, a, b]) => {
+                let p = i64::from(self.scalar(a)? as i32) * i64::from(self.scalar(b)? as i32);
+                self.s[reg(dst, S, 1)?].write(Word::Ready((p >> 32) as u32))?;
+            }
+            ("s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16", [dst, a, b]) => {
+                let (x, y) = (self.scalar(a)?, self.scalar(b)?);
+                let r = match op {
+                    "s_pack_ll_b32_b16" => (x & 0xffff) | ((y & 0xffff) << 16),
+                    "s_pack_lh_b32_b16" => (x & 0xffff) | (y & 0xffff_0000),
+                    _ => (x >> 16) | (y & 0xffff_0000),
+                };
+                self.s[reg(dst, S, 1)?].write(Word::Ready(r))?;
+            }
+            ("s_cmp_eq_u64" | "s_cmp_lg_u64", [a, b]) => {
+                let (x, y) = (self.read_sgpr64(a)?, self.read_sgpr64(b)?);
+                self.scc = Some(if op == "s_cmp_eq_u64" { x == y } else { x != y });
+            }
+            ("s_bitcmp0_b32" | "s_bitcmp1_b32", [a, b]) => {
+                let bit = (self.scalar(a)? >> (self.scalar(b)? & 31)) & 1;
+                self.scc = Some(bit == u32::from(op == "s_bitcmp1_b32"));
+            }
+            ("s_bitcmp0_b64" | "s_bitcmp1_b64", [a, b]) => {
+                let bit = (self.read_sgpr64(a)? >> (self.scalar(b)? & 63)) & 1;
+                self.scc = Some(bit == u64::from(op == "s_bitcmp1_b64"));
             }
             ("s_mov_b64", [dst, a]) => self.mov64(dst, a)?,
             ("s_ff1_i32_b32", [dst, src]) => {

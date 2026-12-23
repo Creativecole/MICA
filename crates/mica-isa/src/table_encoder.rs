@@ -412,7 +412,8 @@ fn encode_ssrc_dw(
                 "execz" => Ok((252, None)),
                 "scc" => Ok((253, None)),
                 "lds_direct" => Ok((254, None)),
-                "shared_base" => Ok((235, None)),
+                "shared_base" | "src_shared_base" => Ok((235, None)),
+                "private_base" | "src_private_base" => Ok((237, None)),
                 _ => Err(CodecError::new(
                     None,
                     format!("invalid scalar source '{n}'"),
@@ -2052,7 +2053,14 @@ fn encode_flat_global_scratch(
     } else {
         (checked_offset_key(ins, "offset", -4096, 4095)? as i32 as u32) & 0x1FFF
     };
-    if ins.operands.len() != entry.ops.len() {
+    let is_atomic = entry.mnem.contains("_atomic_");
+    let skip_vdst = is_atomic && !sc0 && ins.operands.len() + 1 == entry.ops.len();
+    let active_ops: Vec<_> = entry
+        .ops
+        .iter()
+        .filter(|o| !(skip_vdst && o.field == "vdst"))
+        .collect();
+    if ins.operands.len() != active_ops.len() {
         return Err(CodecError::new(
             None,
             "invalid FLAT/GLOBAL/SCRATCH operand count",
@@ -2062,12 +2070,12 @@ fn encode_flat_global_scratch(
     let mut addr = 0u8;
     let mut data = 0u8;
     let mut vdst = 0u8;
+    let mut sve = false;
     let mut saddr = if seg == 0 { 0x00u8 } else { 0x7Fu8 };
     let mut acc: Option<bool> = None;
 
     // Pre-scan saddr to know whether global vaddr is 1 or 2 dwords.
-    let saddr_is_off = entry
-        .ops
+    let saddr_is_off = active_ops
         .iter()
         .zip(&ins.operands)
         .find(|(o, _)| o.field == "saddr")
@@ -2104,11 +2112,19 @@ fn encode_flat_global_scratch(
         }
     };
 
-    for (o, op) in entry.ops.iter().zip(&ins.operands) {
+    for (o, op) in active_ops.iter().zip(&ins.operands) {
         match o.field.as_str() {
             "vdst" => vdst = take_data(op, o.dwords)?,
             "data" => data = take_data(op, o.dwords)?,
             "addr" => {
+                if seg == 1 && matches!(op, ParsedOperand::Named(n) if n == "off") {
+                    sve = false;
+                    addr = 0;
+                    continue;
+                }
+                if seg == 1 {
+                    sve = true;
+                }
                 let dw = match seg {
                     2 if saddr_is_off => 2,
                     2 => 1,
@@ -2136,6 +2152,7 @@ fn encode_flat_global_scratch(
         | (u32::from(nt) << 17)
         | (u32::from(sc0) << 16)
         | (seg << 14)
+        | (u32::from(seg == 1 && sve) << 13)
         | off_bits;
     let w1: u32 = (u32::from(vdst) << 24)
         | (acc_bit << 23)

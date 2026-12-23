@@ -273,6 +273,14 @@ mod tests {
         use crate::{decode_stream_for_target, Target};
         let cases: &[(Target, &str)] = &[
             (Target::Gfx942, "s_mov_b64 s[26:27], shared_base"),
+            (Target::Gfx942, "s_mov_b32 s4, private_base"),
+            (Target::Gfx942, "scratch_load_dword v0, off, s0 offset:16"),
+            (Target::Gfx942, "scratch_load_dword v0, v1, off offset:-16"),
+            (Target::Gfx942, "scratch_store_dword off, v0, s0 offset:16"),
+            (Target::Gfx942, "flat_atomic_add v0, v[2:3], v4 sc0"),
+            (Target::Gfx942, "flat_atomic_add v[2:3], v4"),
+            (Target::Gfx942, "global_atomic_add v0, v[2:3], v4, off sc0"),
+            (Target::Gfx942, "global_atomic_add v[2:3], v4, off"),
             (Target::Gfx942, "s_set_gpr_idx_on s32, 8"),
             (Target::Gfx942, "s_set_gpr_idx_off"),
             (Target::Gfx942, "v_readlane_b32 s42, v8, 24"),

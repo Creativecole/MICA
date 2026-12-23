@@ -23,6 +23,10 @@ use std::sync::{
 };
 
 const KERNARG: u64 = 1 << 32;
+pub(crate) const SHARED_APERTURE_HI: u32 = 0x0001_0000;
+pub(crate) const SHARED_APERTURE: u64 = (SHARED_APERTURE_HI as u64) << 32;
+pub(crate) const PRIVATE_APERTURE_HI: u32 = 0x0002_0000;
+pub(crate) const PRIVATE_APERTURE: u64 = (PRIVATE_APERTURE_HI as u64) << 32;
 
 /// Dynamic counts across all waves. Memory counts are per lane.
 #[derive(Default, Serialize)]
@@ -111,17 +115,22 @@ fn launch(
     // Some V4 assembly objects leave KERNARG_SIZE zero. The metadata
     // still has to describe each argument and exactly fill the segment.
     let metadata_size = abi == 4 && kd[8..12] == [0; 4] && size != 0;
+    let priv_meta = meta
+        .get(".private_segment_fixed_size")
+        .and_then(MpValue::as_u64)
+        .unwrap_or(u64::from(desc.private_bytes));
     // MICA uses the metadata maximum as its fixed 1-D local size.
     if !(1..=1024).contains(&wg)
         || field(meta, ".wavefront_size")? != 64
         || addr.checked_add_signed(desc.entry_byte_offset) != Some(k.vaddr)
         || size > 65536
         || (!metadata_size && kd[8..12] != (size as u32).to_le_bytes())
-        || desc.private_bytes != 0
+        || desc.private_bytes > 1024 * 1024
+        || priv_meta != u64::from(desc.private_bytes)
         || desc.lds_bytes % 4 != 0
         || field(meta, ".group_segment_fixed_size")? != desc.lds_bytes as usize
         || !matches!(
-            u32::from_le_bytes(kd[52..56].try_into().unwrap()),
+            u32::from_le_bytes(kd[52..56].try_into().unwrap()) & !1,
             0x84 | 0x184 | 0x384
         )
         || kd[56..60] != 8u32.to_le_bytes()
@@ -289,6 +298,7 @@ struct LaunchCtx<'a> {
     wg: usize,
     data: &'a [u8],
     lds_words: usize,
+    private_bytes: usize,
     agprs: usize,
     has_y: bool,
     has_z: bool,
@@ -325,6 +335,7 @@ fn run_workgroup_parallel_waves(
                 ctx.agprs,
                 ctx.program.vgpr_slots,
                 ctx.lds_words,
+                ctx.private_bytes,
             );
             wave.pending = ctx
                 .alternate
@@ -530,6 +541,7 @@ fn run_workgroup(
                 ctx.agprs,
                 ctx.program.vgpr_slots,
                 ctx.lds_words,
+                ctx.private_bytes,
             );
             wave.pending = ctx
                 .alternate
@@ -685,6 +697,7 @@ fn execute(
         wg,
         data: &data,
         lds_words: desc.lds_bytes as usize / 4,
+        private_bytes: desc.private_bytes as usize,
         agprs: desc.agpr_count as usize,
         has_y,
         has_z,
@@ -916,6 +929,21 @@ impl Instruction {
                 .binary_search_by_key(&addr.wrapping_sub(base), |s| s.pc as u64)
                 .map_err(|_| format!("invalid setpc target {addr:#x}"))?;
             return Ok(());
+        } else if self.ins.mnemonic == "s_swappc_b64" {
+            // Read target before writing return PC so `s_swappc_b64 s[a:b], s[a:b]` works.
+            let addr = wave.read_sgpr64(&self.ins.operands[1])?;
+            wave.write_sgpr64(&self.ins.operands[0], base.wrapping_add(self.pc as u64 + 4))?;
+            wave.index = program
+                .binary_search_by_key(&addr.wrapping_sub(base), |s| s.pc as u64)
+                .map_err(|_| format!("invalid swappc target {addr:#x}"))?;
+            return Ok(());
+        } else if self.ins.mnemonic == "s_call_b64" {
+            let target = self
+                .target
+                .ok_or_else(|| format!("unresolved s_call_b64 target at +{:#x}", self.pc))?;
+            wave.write_sgpr64(&self.ins.operands[0], base.wrapping_add(self.pc as u64 + 4))?;
+            wave.index = target;
+            return Ok(());
         } else if let Some(target) = self.target {
             if wave.taken(&self.ins.mnemonic)? {
                 wave.index = target;
@@ -952,6 +980,7 @@ fn decode(k: &KernelEntry, target: mica_isa::Target) -> Result<Program, String> 
                 | "s_cbranch_execnz"
                 | "s_cbranch_vccz"
                 | "s_cbranch_vccnz"
+                | "s_call_b64"
         ) {
             // SOPP displacements count dwords starting after the branch. A literal
             // extension word must never become an instruction entry point.
@@ -987,7 +1016,7 @@ fn decode(k: &KernelEntry, target: mica_isa::Target) -> Result<Program, String> 
             target: target_index,
         });
     }
-    if instrs.last().map(|i| i.ins.mnemonic.as_str()) != Some("s_endpgm") {
+    if !instrs.iter().any(|i| i.ins.mnemonic == "s_endpgm") {
         return Err("expected final s_endpgm".into());
     }
     let vgpr_slots = compute_vgpr_slots(&raw_ins);
