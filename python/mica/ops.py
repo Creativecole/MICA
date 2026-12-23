@@ -594,6 +594,33 @@ class _Ops:
         )
 
     @staticmethod
+    def v_exp_f32(dst: Any, src: Any, *, comment: str | None = None) -> OpCall:
+        return _valu1("v_exp_f32", dst, src, comment=comment)
+
+    @staticmethod
+    def v_rcp_f32(dst: Any, src: Any, *, comment: str | None = None) -> OpCall:
+        return _valu1("v_rcp_f32", dst, src, comment=comment)
+
+    @staticmethod
+    def v_rsq_f32(dst: Any, src: Any, *, comment: str | None = None) -> OpCall:
+        return _valu1("v_rsq_f32", dst, src, comment=comment)
+
+    @staticmethod
+    def v_log_f32(dst: Any, src: Any, *, comment: str | None = None) -> OpCall:
+        return _valu1("v_log_f32", dst, src, comment=comment)
+
+    @staticmethod
+    def v_cvt_f32_u32(dst: Any, src: Any, *, comment: str | None = None) -> OpCall:
+        return _valu1("v_cvt_f32_u32", dst, src, comment=comment)
+
+    @staticmethod
+    def ds_bpermute_b32(dst: Any, addr: Any, src: Any, *, comment: str | None = None) -> OpCall:
+        _check_reg(dst, "V", dwords=1, name="ds_bpermute_b32 dst", allow_dst=True)
+        _check_reg(addr, "V", dwords=1, name="ds_bpermute_b32 addr")
+        _check_reg(src, "V", dwords=1, name="ds_bpermute_b32 src")
+        return OpCall("ds_bpermute_b32", (dst,), (addr, src), comment=comment)
+
+    @staticmethod
     def mfma(mnemonic: str, acc: Any, a: Any, b_op: Any, c: Any = None, *, comment: str | None = None) -> OpCall:
         _check_reg(acc, "AV", name=f"{mnemonic} acc", allow_dst=True)
         c_src = acc if c is None else c
@@ -628,6 +655,50 @@ class _Ops:
         _check_reg(a, "AV", dwords=2, name="mfma_fp8_16x16x32 a")
         _check_reg(b_op, "AV", dwords=2, name="mfma_fp8_16x16x32 b")
         return cls.mfma("v_mfma_f32_16x16x32_fp8_fp8", acc, a, b_op, c)
+
+    @classmethod
+    def mfma_fp8_32x32x16(cls, acc: Any, a: Any, b_op: Any, c: Any = None) -> OpCall:
+        _check_reg(acc, "AV", dwords=16, name="mfma_fp8_32x32x16 acc", allow_dst=True)
+        _check_reg(a, "AV", dwords=2, name="mfma_fp8_32x32x16 a")
+        _check_reg(b_op, "AV", dwords=2, name="mfma_fp8_32x32x16 b")
+        return cls.mfma("v_mfma_f32_32x32x16_fp8_fp8", acc, a, b_op, c)
+
+    @classmethod
+    def mfma_scale_mxfp4_16x16x128(
+        cls,
+        acc: Any,
+        a: Any,
+        b_op: Any,
+        scale_a: Any,
+        scale_b: Any,
+        c: Any = None,
+        *,
+        comment: str | None = None,
+    ) -> OpCall:
+        _check_reg(acc, "AV", dwords=4, name="mfma_scale_mxfp4_16x16x128 acc", allow_dst=True)
+        _check_reg(a, "AV", dwords=4, name="mfma_scale_mxfp4_16x16x128 a")
+        _check_reg(b_op, "AV", dwords=4, name="mfma_scale_mxfp4_16x16x128 b")
+        _check_reg(scale_a, "V", dwords=1, name="mfma_scale_mxfp4_16x16x128 scale_a")
+        _check_reg(scale_b, "V", dwords=1, name="mfma_scale_mxfp4_16x16x128 scale_b")
+        c_src = acc if c is None else c
+        if c_src != 0:
+            _check_reg(
+                c_src,
+                _reg_file(acc) or "AV",
+                dwords=4,
+                name="mfma_scale_mxfp4_16x16x128 c",
+            )
+        mods = (
+            {"KeyVal": {"key": "cbsz", "value": "4"}},
+            {"KeyVal": {"key": "blgp", "value": "4"}},
+        )
+        return OpCall(
+            "v_mfma_scale_f32_16x16x128_f8f6f4",
+            (acc,),
+            (a, b_op, c_src, scale_a, scale_b),
+            mods=mods,
+            comment=comment,
+        )
 
     @classmethod
     def mfma_bf16_16x16x32(cls, acc: Any, a: Any, b_op: Any, c: Any = None) -> OpCall:

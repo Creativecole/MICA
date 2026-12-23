@@ -11,7 +11,13 @@ from mica.compiler import CompileError, CompiledKernel, compile
 from mica.dsl import Args, Builder, KernelDef, LaneCond, LdsRegion, ScalarCond, Val, cdiv
 from mica.layout import BankConflictReport, Layout, Swizzle, SwizzledLayout, analyze_lds_banks
 from mica.ops import O, OpCall
-from mica.primitives import DoubleBufferPipeline, xcd_swizzle_2d, xcd_swizzle_coords
+from mica.primitives import (
+    DoubleBufferPipeline,
+    wave_reduce_max,
+    wave_reduce_sum,
+    xcd_swizzle_2d,
+    xcd_swizzle_coords,
+)
 from mica.roundtrip import (
     BinaryOptResult,
     RoundtripResult,
@@ -82,6 +88,8 @@ __all__ = [
     "WaitOptResult",
     "autotune_kernel",
     "gemm_config_space",
+    "wave_reduce_max",
+    "wave_reduce_sum",
     "xcd_swizzle_2d",
     "xcd_swizzle_coords",
     "instruction_coverage",

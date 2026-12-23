@@ -189,4 +189,38 @@ class DoubleBufferPipeline:
             compute(step, self.stage(step))
 
 
-__all__ = ["DoubleBufferPipeline", "xcd_swizzle_2d", "xcd_swizzle_coords"]
+def _wave_reduce_f32(b: Builder, val: Val, combine_op: str) -> Val:
+    """Wave64 butterfly reduction over `ds_bpermute_b32`, leaving result in every lane."""
+    acc = b.V.f32()
+    b.emit("v_mov_b32", dsts=[acc], srcs=[val])
+    lane = b.V.u32()
+    b.emit("v_and_b32", dsts=[lane], srcs=[63, b.tid_x])
+    slot = b.V.u32()
+    b.emit("v_lshlrev_b32", dsts=[slot], srcs=[2, lane])
+    for distance in (32, 16, 8, 4, 2, 1):
+        peer = b.V.u32()
+        peer_val = b.V.f32()
+        b.emit("v_xor_b32", dsts=[peer], srcs=[distance * 4, slot])
+        b.emit("ds_bpermute_b32", dsts=[peer_val], srcs=[peer, acc])
+        b.wait(peer_val)
+        b.emit(combine_op, dsts=[acc], srcs=[acc, peer_val])
+    return acc
+
+
+def wave_reduce_sum(b: Builder, val: Val) -> Val:
+    """Sum `val` across all 64 lanes of a wavefront using `ds_bpermute_b32`."""
+    return _wave_reduce_f32(b, val, "v_add_f32")
+
+
+def wave_reduce_max(b: Builder, val: Val) -> Val:
+    """Take the max of `val` across all 64 lanes of a wavefront using `ds_bpermute_b32`."""
+    return _wave_reduce_f32(b, val, "v_max_f32")
+
+
+__all__ = [
+    "DoubleBufferPipeline",
+    "wave_reduce_max",
+    "wave_reduce_sum",
+    "xcd_swizzle_2d",
+    "xcd_swizzle_coords",
+]
