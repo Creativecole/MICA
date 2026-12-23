@@ -145,3 +145,34 @@ def test_autotune_kernel_pareto_and_rejected_configs() -> None:
     assert all(report.candidates[i].status == "ok" for i in report.pareto_indices)
     opt_cand = report.candidates[-1]
     assert opt_cand.optimized is True and opt_cand.equivalence_verified is True
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+@pytest.mark.parametrize(
+    "opts",
+    [
+        {"xcd_swizzle": (2, 2)},
+        {"priority": True},
+        {"ds_read2": True},
+        {"xcd_swizzle": (2, 2), "priority": True, "ds_read2": True},
+    ],
+)
+def test_gemm_v3_ablations_match_reference(target: str, opts: dict) -> None:
+    from kernels.gemm_v3_swizzle_db import build_gemm_v3_swizzle_db, gemm_v3_grid
+    from mica.emu import bf16_bits, emulate_co
+
+    m, n, k = 256, 256, 128
+    rng = np.random.default_rng(11)
+    a, b = [rng.integers(-4, 5, (rows, k)).astype(np.float32) / 4 for rows in (m, n)]
+    out = np.zeros((m, n), dtype=np.float32)
+    compiled = compile(build_gemm_v3_swizzle_db(target=target, **opts))
+    image = compiled.emit_co()
+    assert roundtrip_co(image).rebuilt == image
+    emulate_co(
+        image,
+        symbol=compiled.name,
+        grid=gemm_v3_grid(m, n, k),
+        args=(bf16_bits(a), bf16_bits(b), out, m, n, k // 128, 2 * k),
+        check_async=True,
+    )
+    np.testing.assert_array_equal(out, a @ b.T)

@@ -24,8 +24,8 @@ def device():
     if not torch.version.hip or not torch.cuda.is_available():
         raise RuntimeError("ROCm PyTorch and an MI300X are required")
     props = torch.cuda.get_device_properties(0)
-    if props.gcnArchName.split(":")[0] != TARGET or "MI300X" not in props.name.upper():
-        raise RuntimeError(f"expected MI300X, found {props.name}")
+    if props.gcnArchName.split(":")[0] != TARGET:
+        raise RuntimeError(f"expected {TARGET} GPU, found {props.name} ({props.gcnArchName})")
     torch.cuda.set_device(0)
     return dict(name=props.name, arch=props.gcnArchName, torch=torch.__version__, hip=torch.version.hip)
 

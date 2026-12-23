@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from mica.dsl import Args, Builder, KernelDef
 from mica.layout import BankConflictReport, Swizzle, analyze_lds_banks
+from mica.primitives import xcd_swizzle_2d
 
 
 # A row holds 64 BF16s. XOR the 8-byte chunk index with the low four row bits.
@@ -43,6 +44,9 @@ def verify_gemm_lds_swizzle(
 def build_gemm_v3_swizzle_db(
     *, target: str = "gfx942", wgsize: int = 256, tile_m: int = 128,
     tile_n: int = 128, tile_k: int = 64, swizzle: bool = True,
+    xcd_swizzle: tuple[int, int] | None = None,
+    ds_read2: bool = False,
+    priority: bool = False,
 ) -> KernelDef:
     """Each wave computes 32x128. Call gemm_v3_grid before launching."""
     if (wgsize, tile_m, tile_n, tile_k) != (256, 128, 128, 64):
@@ -66,6 +70,10 @@ def build_gemm_v3_swizzle_db(
                                         ("a", "b", "c", "m", "n", "k_pairs", "stride_bytes"))
         b.wait(a, wt, c, m, n, pairs, stride)
         assert b.wgid_x is not None and b.wgid_y is not None
+        wg_x, wg_y = b.wgid_x, b.wgid_y
+        if xcd_swizzle is not None:
+            gx, gy = xcd_swizzle
+            wg_x, wg_y = xcd_swizzle_2d(b, wg_x, wg_y, gx=gx, gy=gy)
         ra = b.make_buffer_rsrc("ra", a, scalar("size_a", "s_mul_i32", m, stride))
         rb = b.make_buffer_rsrc("rb", wt, scalar("size_b", "s_mul_i32", n, stride))
         pitch = scalar("pitch", "s_lshl_b32", n, 2)
@@ -88,7 +96,7 @@ def build_gemm_v3_swizzle_db(
         slab = scalar("slab", "s_lshl_b32", stride, 3)
         block = scalar("block", "s_lshl_b32", stride, 7)
         origins = []
-        for name, axis in (("a", b.wgid_y), ("b", b.wgid_x)):
+        for name, axis in (("a", wg_y), ("b", wg_x)):
             base = scalar(name + "_block", "s_mul_i32", axis, block)
             origins.append(vector(name + "_origin", "v_add_u32", base, local))
 
@@ -130,18 +138,58 @@ def build_gemm_v3_swizzle_db(
                 a_pos = vector("apos" + key, "v_add_u32", wave_rows, pos)
                 xs = [b.v(f"x{key}_{r}", dwords=2, align=2) for r in range(2)]
                 ys = [b.v(f"y{key}_{i}", dwords=2, align=2) for i in range(8)]
-                for r, x in enumerate(xs):
-                    b.ds_read(x, a_pos, la, bytes_width=8, offset=la.offset + r*2048)
-                for i, y in enumerate(ys):
-                    b.ds_read(y, pos, lb, bytes_width=8, offset=lb.offset + i*2048)
-                for i, y in enumerate(ys):
-                    if i == 0:
-                        b.wait(*xs, y)
-                    else:
-                        b.wait(y)
+                if ds_read2:
+                    # Pair reads spaced 2048 bytes apart using `ds_read2st64_b64` (stride 512 B, delta 4).
+                    a_base = vector(f"abase{key}", "v_add_u32", la.offset, a_pos) if la.offset else a_pos
+                    x_pair = b.v(f"xp{key}", dwords=4, align=2)
+                    b.emit(
+                        "ds_read2st64_b64",
+                        dsts=[x_pair],
+                        srcs=[a_base],
+                        mods=[{"KeyVal": {"key": "offset1", "value": "4"}}],
+                        lds_access=la.read(),
+                    )
+                    xs = [x_pair.slice(0, 2), x_pair.slice(2, 2)]
+                    b_base = vector(f"bbase{key}", "v_add_u32", lb.offset, pos) if lb.offset else pos
+                    y_pairs = [b.v(f"yp{key}_{p}", dwords=4, align=2) for p in range(4)]
+                    for p, yp in enumerate(y_pairs):
+                        o0 = p * 8
+                        mods = [{"KeyVal": {"key": "offset1", "value": str(o0 + 4)}}]
+                        if o0:
+                            mods.insert(0, {"KeyVal": {"key": "offset0", "value": str(o0)}})
+                        b.emit("ds_read2st64_b64", dsts=[yp], srcs=[b_base], mods=mods, lds_access=lb.read())
+                    if priority:
+                        b.setprio(1)
+                    for p, yp in enumerate(y_pairs):
+                        if p == 0:
+                            b.wait(x_pair, yp)
+                        else:
+                            b.wait(yp)
+                        for slot in range(2):
+                            y = yp.slice(slot * 2, 2)
+                            i = p * 2 + slot
+                            for r, x in enumerate(xs):
+                                tile = acc[r][i]
+                                b.mfma("v_mfma_f32_16x16x16_bf16", tile, x, y, tile)
+                    if priority:
+                        b.setprio(0)
+                else:
                     for r, x in enumerate(xs):
-                        tile = acc[r][i]
-                        b.mfma("v_mfma_f32_16x16x16_bf16", tile, x, y, tile)
+                        b.ds_read(x, a_pos, la, bytes_width=8, offset=la.offset + r*2048)
+                    for i, y in enumerate(ys):
+                        b.ds_read(y, pos, lb, bytes_width=8, offset=lb.offset + i*2048)
+                    if priority:
+                        b.setprio(1)
+                    for i, y in enumerate(ys):
+                        if i == 0:
+                            b.wait(*xs, y)
+                        else:
+                            b.wait(y)
+                        for r, x in enumerate(xs):
+                            tile = acc[r][i]
+                            b.mfma("v_mfma_f32_16x16x16_bf16", tile, x, y, tile)
+                    if priority:
+                        b.setprio(0)
 
         def swap():
             b.wait_queue("vmcnt", 0)
@@ -163,9 +211,9 @@ def build_gemm_v3_swizzle_db(
         compute(1, "last")
 
         # C row = 128*wg_y + 32*wave + 16*r + 4*g + t.
-        row0 = scalar("row0", "s_lshl_b32", b.wgid_y, 7)
+        row0 = scalar("row0", "s_lshl_b32", wg_y, 7)
         start = scalar("start", "s_mul_i32", row0, pitch)
-        col0 = scalar("col0", "s_lshl_b32", b.wgid_x, 9)
+        col0 = scalar("col0", "s_lshl_b32", wg_x, 9)
         origin = scalar("origin", "s_add_u32", start, col0)
         wave_group = vector("wave_group", "v_lshlrev_b32", 3, wave_v)
         group0 = vector("group0", "v_add_u32", wave_group, g)

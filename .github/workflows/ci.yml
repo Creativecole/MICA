@@ -39,13 +39,17 @@ jobs:
           uv run maturin build --locked --release -o dist
           uv venv --python 3.12 "$RUNNER_TEMP/smoke"
           uv pip install --python "$RUNNER_TEMP/smoke/bin/python" dist/*.whl
-          "$RUNNER_TEMP/smoke/bin/python" -I -c 'import mica; assert mica.audit_asm("s_endpgm")["decoded_ok"]'
-          "$RUNNER_TEMP/smoke/bin/mica" --help
-          uv run python -c 'from pathlib import Path; from kernels.vadd import build_vadd; from mica import compile; Path("smoke_vadd.co").write_bytes(compile(build_vadd()).emit_co())'
-          "$RUNNER_TEMP/smoke/bin/mica" optimize smoke_vadd.co -o smoke_vadd_opt.co
-          "$RUNNER_TEMP/smoke/bin/mica" verify --equivalence smoke_vadd.co smoke_vadd_opt.co
-          "$RUNNER_TEMP/smoke/bin/mica" benchmark smoke_vadd.co smoke_vadd_opt.co --json
-          rm -f smoke_vadd.co smoke_vadd_opt.co
+          uv run python -c 'from pathlib import Path; from kernels.vadd import build_vadd; from mica import compile; Path("'"$RUNNER_TEMP"'/smoke_vadd.co").write_bytes(compile(build_vadd()).emit_co())'
+          (
+            cd "$RUNNER_TEMP"
+            "$RUNNER_TEMP/smoke/bin/python" -I -c 'import mica; assert mica.audit_asm("s_endpgm")["decoded_ok"]; from mica import O, xcd_swizzle_coords, autotune_kernel; assert xcd_swizzle_coords(0, 0, 4, 4) == (0, 0)'
+            "$RUNNER_TEMP/smoke/bin/python" -W error::RuntimeWarning -m mica.autotune --help >/dev/null
+            "$RUNNER_TEMP/smoke/bin/mica" --help
+            "$RUNNER_TEMP/smoke/bin/mica" optimize smoke_vadd.co -o smoke_vadd_opt.co
+            "$RUNNER_TEMP/smoke/bin/mica" verify --equivalence smoke_vadd.co smoke_vadd_opt.co
+            "$RUNNER_TEMP/smoke/bin/mica" benchmark smoke_vadd.co smoke_vadd_opt.co --json
+            rm -f smoke_vadd.co smoke_vadd_opt.co
+          )
       - uses: mamba-org/setup-micromamba@v2
         with:
           environment-name: mica-llvm
@@ -61,5 +65,6 @@ jobs:
         run: |
           llvm-mc --version
           uv run pytest -ra
+          uv run --with torch python -m pytest tests/test_linear.py -ra
           uv run python -m inference_bench.bench_mi300x --target gfx942 --dry-run
           uv run python -m inference_bench.bench_mi300x --target gfx950 --dry-run

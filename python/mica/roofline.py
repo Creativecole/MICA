@@ -41,7 +41,7 @@ MI300X_CEILING = HardwareCeiling(
     datasheet_bf16_tflops=1307.44,
     measured_hbm_gbs=3854.7,
     cus=304,
-    provenance="Reference values for MI300X VF with ROCm 10.1, not measured by MICA",
+    provenance="Reference values for MI300X VF with ROCm 6.x, not measured by MICA",
 )
 
 MI355X_CEILING = HardwareCeiling(

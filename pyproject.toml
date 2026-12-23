@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "mica"
 version = "0.1.0"
-description = "Instruction-level DSL, deterministic compiler, layout algebra, and ELF64 binary auditor for AMD CDNA 3/4 GPUs"
+description = "Machine Instruction Compiler & Analyzer for AMD CDNA 3/4 GPUs"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.12"

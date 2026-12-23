@@ -43,6 +43,7 @@ if __name__ == "__main__":
     parser.add_argument("-o", type=Path, required=True)
     args = parser.parse_args()
     results = [measure(k, t) for k in ("gemm_v2", "decode_gemv") for t in ("gfx942", "gfx950")]
+    args.o.parent.mkdir(parents=True, exist_ok=True)
     args.o.write_text(json.dumps(results, indent=2))
     raise SystemExit(int(not all(r["exact"] and all(v["validator"] == "CHECKED" and v["numpy"]["passed"]
                                                     for v in r["runs"]) for r in results)))
