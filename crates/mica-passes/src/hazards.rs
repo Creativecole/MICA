@@ -295,7 +295,10 @@ pub(crate) fn audit_flow_hazards_clean(flow: &crate::flow::Flow, target: Target)
     }
 
     let mut work: Vec<(usize, u32)> = Vec::with_capacity(32);
-    let mut best: Vec<(usize, u32)> = Vec::with_capacity(32);
+    let mut best_dist = vec![u32::MAX; n];
+    let mut best_gen = vec![0u32; n];
+    let mut gen = 0u32;
+    let mut touched: Vec<usize> = Vec::with_capacity(32);
 
     for i in 0..n {
         if !flow.reachable[i] || barriers[i] {
@@ -303,21 +306,28 @@ pub(crate) fn audit_flow_hazards_clean(flow: &crate::flow::Flow, target: Target)
         }
         let (reads, ab, c, spec) = &consumers[i];
         let mnemonic = flow.instrs[i].mnemonic.as_str();
+        gen = gen.wrapping_add(1);
+        if gen == 0 {
+            best_gen.fill(0);
+            gen = 1;
+        }
         work.clear();
-        best.clear();
+        touched.clear();
         work.push((i, 0u32));
         while let Some((at, elapsed)) = work.pop() {
             for &p in &flow.preds[at] {
                 if !flow.reachable[p] || barriers[p] {
                     continue;
                 }
-                if let Some(entry) = best.iter_mut().find(|(idx, _)| *idx == p) {
-                    if entry.1 <= elapsed {
+                if best_gen[p] == gen {
+                    if best_dist[p] <= elapsed {
                         continue;
                     }
-                    entry.1 = elapsed;
+                    best_dist[p] = elapsed;
                 } else {
-                    best.push((p, elapsed));
+                    best_gen[p] = gen;
+                    best_dist[p] = elapsed;
+                    touched.push(p);
                 }
                 let next = elapsed + steps[p];
                 if next <= 16 {
@@ -325,7 +335,8 @@ pub(crate) fn audit_flow_hazards_clean(flow: &crate::flow::Flow, target: Target)
                 }
             }
         }
-        for &(p, elapsed) in &best {
+        for &p in &touched {
+            let elapsed = best_dist[p];
             for &(kind, written) in &events_at[p] {
                 if producer_deficits(
                     kind, &written, elapsed, mnemonic, *spec, target, reads, ab, c,

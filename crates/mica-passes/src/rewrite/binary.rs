@@ -51,6 +51,7 @@ pub(super) fn relax_waits_in_blocks(
 ) -> Result<bool, String> {
     let f = items_to_flow(items)?;
     let in_q = analyze_asm_queues(&f, target)?;
+    let mut fast_meta = crate::waitcnt::precompute_fast_wait_meta(&f);
     let protected = clause_protected(items);
     let max_vm = target.spec().max_vmcnt.min(14);
     let max_lgkm = target.spec().max_lgkmcnt.min(14);
@@ -128,28 +129,23 @@ pub(super) fn relax_waits_in_blocks(
                 && has_later_vm_store(&items[pos + 1..]);
             if !st.vm_saturated && !side_fx && !war_risk && st.vm.len() > usize::from(v) + 1 {
                 let top = (st.vm.len() - 1).min(usize::from(max_vm)) as u8;
-                let saved = items[pos].clone();
                 let mut lo = v;
                 let mut hi = top;
                 while lo < hi {
                     let mid = lo + (hi - lo).div_ceil(2);
-                    let Some(text) = format_wait(Some(mid), best_lgkm) else {
-                        hi = mid - 1;
-                        continue;
-                    };
-                    items[pos] = Item::Instr(parse_wait_instr(&text)?);
-                    if is_verified_clean(items, target) {
+                    fast_meta[cur].wait_vm = Some(mid);
+                    fast_meta[cur].wait_lgkm = best_lgkm;
+                    if crate::waitcnt::verify_flow_waits_clean_with_meta(&f, &fast_meta, target) {
                         lo = mid;
                     } else {
                         hi = mid - 1;
                     }
                 }
+                fast_meta[cur].wait_vm = Some(lo);
+                fast_meta[cur].wait_lgkm = best_lgkm;
                 if lo > v {
-                    let text = format_wait(Some(lo), best_lgkm).unwrap();
-                    items[pos] = Item::Instr(parse_wait_instr(&text)?);
+                    items[pos] = Item::Instr(make_wait_instr(Some(lo), best_lgkm).unwrap());
                     best_vm = Some(lo);
-                } else {
-                    items[pos] = saved;
                 }
             }
         }
@@ -165,28 +161,23 @@ pub(super) fn relax_waits_in_blocks(
                 && has_later_lds_hazard(&items[pos + 1..]);
             if !st.lgkm_saturated && !side_fx && !war_risk && st.lgkm.len() > usize::from(l) + 1 {
                 let top = (st.lgkm.len() - 1).min(usize::from(max_lgkm)) as u8;
-                let saved = items[pos].clone();
                 let mut lo = l;
                 let mut hi = top;
                 while lo < hi {
                     let mid = lo + (hi - lo).div_ceil(2);
-                    let Some(text) = format_wait(best_vm, Some(mid)) else {
-                        hi = mid - 1;
-                        continue;
-                    };
-                    items[pos] = Item::Instr(parse_wait_instr(&text)?);
-                    if is_verified_clean(items, target) {
+                    fast_meta[cur].wait_vm = best_vm;
+                    fast_meta[cur].wait_lgkm = Some(mid);
+                    if crate::waitcnt::verify_flow_waits_clean_with_meta(&f, &fast_meta, target) {
                         lo = mid;
                     } else {
                         hi = mid - 1;
                     }
                 }
+                fast_meta[cur].wait_vm = best_vm;
+                fast_meta[cur].wait_lgkm = Some(lo);
                 if lo > l {
-                    let text = format_wait(best_vm, Some(lo)).unwrap();
-                    items[pos] = Item::Instr(parse_wait_instr(&text)?);
+                    items[pos] = Item::Instr(make_wait_instr(best_vm, Some(lo)).unwrap());
                     best_lgkm = Some(lo);
-                } else {
-                    items[pos] = saved;
                 }
             }
         }

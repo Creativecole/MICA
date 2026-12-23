@@ -4,8 +4,8 @@ use mica_isa::{asm::ParsedOperand, lookup_op, OpClass, Target, WaitQueue};
 
 use super::{
     alias::{self, AliasResult},
-    clause_protected, dep, is_block_boundary, is_verified_clean, items_to_flow, pressure, Item,
-    WaitOptStats,
+    clause_protected, dep, is_block_boundary, is_flow_verified_clean, is_verified_clean,
+    items_to_flow, make_nop_instr, pressure, Item, WaitOptStats,
 };
 
 fn is_load_class(class: Option<OpClass>) -> bool {
@@ -215,12 +215,13 @@ pub(super) fn schedule_blocks(
                             }
                         }
                     }
-                    let pressure_ok = items_to_flow(items).is_ok_and(|f| {
+                    let ok = items_to_flow(items).is_ok_and(|f| {
                         let p = pressure::analyze_register_pressure_flow(&f, target);
                         p.peak_live_vgprs <= before_pressure.peak_live_vgprs
                             && p.peak_live_sgprs <= before_pressure.peak_live_sgprs
+                            && is_flow_verified_clean(&f, target)
                     });
-                    if pressure_ok && is_verified_clean(items, target) {
+                    if ok {
                         stats.load_slots_hoisted += load_hoist;
                         stats.scheduled_ops_moved += moved;
                     } else {
@@ -386,56 +387,88 @@ pub(super) fn fill_nop_slots(
             };
 
             let gq = block.start + q_local;
-            let mut trial = items.clone();
-            let new_nop_pos = if gq > nop_pos {
-                let cand = trial.remove(gq);
-                trial.insert(nop_pos, cand);
-                nop_pos + 1
+            // Mutate in-place and restore on reject to avoid cloning the entire `items` vector.
+            let (cand_saved, new_nop_pos, restore_kind) = if gq > nop_pos {
+                let cand = items.remove(gq);
+                let c = cand.clone();
+                items.insert(nop_pos, cand);
+                (c, nop_pos + 1, true)
             } else {
-                let cand = trial.remove(gq);
-                trial.insert(nop_pos - 1, cand);
-                nop_pos
+                let cand = items.remove(gq);
+                let c = cand.clone();
+                items.insert(nop_pos - 1, cand);
+                (c, nop_pos, false)
+            };
+            let _ = cand_saved;
+
+            // Helper closure to undo the in-place move.
+            let undo_move = |vec: &mut Vec<Item>| {
+                if restore_kind {
+                    let cand = vec.remove(nop_pos);
+                    vec.insert(gq, cand);
+                } else {
+                    let cand = vec.remove(nop_pos - 1);
+                    vec.insert(gq, cand);
+                }
             };
 
             // Accept only if `s_nop` can now be deleted or strictly shrunk.
-            let saved_nop = trial.remove(new_nop_pos);
+            let saved_nop = items.remove(new_nop_pos);
             let mut improved = None;
-            if is_verified_clean(&trial, target) {
-                improved = Some(None);
-            } else if orig_imm > 0 {
-                trial.insert(new_nop_pos, saved_nop.clone());
+            let mut accepted_flow_ok = false;
+            if let Ok(f) = items_to_flow(items) {
+                if crate::hazards::audit_flow_hazards_clean(&f, target)
+                    && crate::waitcnt::verify_flow_waits_clean(&f, target)
+                {
+                    let p = pressure::analyze_register_pressure_flow(&f, target);
+                    if p.peak_live_vgprs <= before_pressure.peak_live_vgprs
+                        && p.peak_live_sgprs <= before_pressure.peak_live_sgprs
+                    {
+                        improved = Some(None);
+                        accepted_flow_ok = true;
+                    }
+                }
+            }
+            if improved.is_none() && orig_imm > 0 {
+                items.insert(new_nop_pos, saved_nop.clone());
                 let mut lo = 0u8;
                 let mut hi = orig_imm;
                 while lo < hi {
                     let mid = lo + (hi - lo) / 2;
-                    trial[new_nop_pos] =
-                        Item::Instr(super::parse_wait_instr(&format!("s_nop {mid}"))?);
-                    if is_verified_clean(&trial, target) {
+                    items[new_nop_pos] = Item::Instr(make_nop_instr(mid));
+                    if is_verified_clean(items, target) {
                         hi = mid;
                     } else {
                         lo = mid + 1;
                     }
                 }
                 if lo < orig_imm {
-                    trial[new_nop_pos] =
-                        Item::Instr(super::parse_wait_instr(&format!("s_nop {lo}"))?);
-                    improved = Some(Some(lo));
+                    items[new_nop_pos] = Item::Instr(make_nop_instr(lo));
+                    if let Ok(f) = items_to_flow(items) {
+                        let p = pressure::analyze_register_pressure_flow(&f, target);
+                        if p.peak_live_vgprs <= before_pressure.peak_live_vgprs
+                            && p.peak_live_sgprs <= before_pressure.peak_live_sgprs
+                        {
+                            improved = Some(Some(lo));
+                            accepted_flow_ok = true;
+                        }
+                    }
+                    if !accepted_flow_ok {
+                        items[new_nop_pos] = saved_nop.clone();
+                    }
+                } else {
+                    items[new_nop_pos] = saved_nop.clone();
                 }
+            } else if improved.is_none() {
+                items.insert(new_nop_pos, saved_nop.clone());
             }
 
             let Some(outcome) = improved else {
+                undo_move(items);
                 break;
             };
-            let pressure_ok = items_to_flow(&trial).is_ok_and(|f| {
-                let p = pressure::analyze_register_pressure_flow(&f, target);
-                p.peak_live_vgprs <= before_pressure.peak_live_vgprs
-                    && p.peak_live_sgprs <= before_pressure.peak_live_sgprs
-            });
-            if !pressure_ok {
-                break;
-            }
+            let _ = accepted_flow_ok;
 
-            *items = trial;
             protected = clause_protected(items);
             blocks = collect_blocks(items);
             cached_block = None;

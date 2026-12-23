@@ -321,10 +321,156 @@ pub(crate) struct AsmQueueState {
     pub(crate) lgkm_saturated: bool,
 }
 
+/// Fixed-size `Copy` physical register bitset for zero-allocation wait verification.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PhysRegMask {
+    v: [u64; 4],
+    a: [u64; 4],
+    s: [u64; 2],
+}
+
+impl PhysRegMask {
+    #[inline]
+    fn insert(&mut self, reg: PhysReg) {
+        let idx = reg.idx as usize;
+        let word = idx / 64;
+        let bit = 1u64 << (idx % 64);
+        match reg.file {
+            AsmRegFile::V if word < 4 => self.v[word] |= bit,
+            AsmRegFile::A if word < 4 => self.a[word] |= bit,
+            AsmRegFile::S if word < 2 => self.s[word] |= bit,
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn from_slice(regs: &[PhysReg]) -> Self {
+        let mut m = Self::default();
+        for &r in regs {
+            m.insert(r);
+        }
+        m
+    }
+
+    #[inline]
+    fn intersects(&self, other: &Self) -> bool {
+        (self.v[0] & other.v[0]
+            | self.v[1] & other.v[1]
+            | self.v[2] & other.v[2]
+            | self.v[3] & other.v[3]
+            | self.a[0] & other.a[0]
+            | self.a[1] & other.a[1]
+            | self.a[2] & other.a[2]
+            | self.a[3] & other.a[3]
+            | self.s[0] & other.s[0]
+            | self.s[1] & other.s[1])
+            != 0
+    }
+}
+
+pub(crate) struct FastWaitMeta {
+    pub(crate) is_wait: bool,
+    pub(crate) wait_vm: Option<u8>,
+    pub(crate) wait_lgkm: Option<u8>,
+    pub(crate) spec: Option<&'static mica_isa::OpSpec>,
+    pub(crate) writes: PhysRegMask,
+    pub(crate) reads: PhysRegMask,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FastInFlightOp {
+    younger: u16,
+    class: OpClass,
+    producer_idx: u32,
+    writes: PhysRegMask,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct FastQueueState {
+    vm: Vec<FastInFlightOp>,
+    lgkm: Vec<FastInFlightOp>,
+    vm_saturated: bool,
+    lgkm_saturated: bool,
+}
+
+pub(crate) fn precompute_fast_wait_meta(flow: &crate::flow::Flow) -> Vec<FastWaitMeta> {
+    flow.instrs
+        .iter()
+        .map(|ins| {
+            if ins.mnemonic == "s_waitcnt" {
+                let (vm, lgkm, _) = ins.wait_counts();
+                return FastWaitMeta {
+                    is_wait: true,
+                    wait_vm: vm,
+                    wait_lgkm: lgkm,
+                    spec: None,
+                    writes: PhysRegMask::default(),
+                    reads: PhysRegMask::default(),
+                };
+            }
+            let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
+            let (writes, reads) = physical_rw_sets(ins, spec.map(|s| s.class));
+            FastWaitMeta {
+                is_wait: false,
+                wait_vm: None,
+                wait_lgkm: None,
+                spec,
+                writes: PhysRegMask::from_slice(&writes),
+                reads: PhysRegMask::from_slice(&reads),
+            }
+        })
+        .collect()
+}
+
+struct WaitMeta {
+    is_wait: bool,
+    wait_vm: Option<u8>,
+    wait_lgkm: Option<u8>,
+    spec: Option<&'static mica_isa::OpSpec>,
+    writes: Vec<PhysReg>,
+}
+
+fn precompute_wait_meta(flow: &crate::flow::Flow) -> Vec<WaitMeta> {
+    flow.instrs
+        .iter()
+        .map(|ins| {
+            if ins.mnemonic == "s_waitcnt" {
+                let (vm, lgkm, _) = ins.wait_counts();
+                return WaitMeta {
+                    is_wait: true,
+                    wait_vm: vm,
+                    wait_lgkm: lgkm,
+                    spec: None,
+                    writes: Vec::new(),
+                };
+            }
+            let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
+            let (writes, _) = physical_rw_sets(ins, spec.map(|s| s.class));
+            WaitMeta {
+                is_wait: false,
+                wait_vm: None,
+                wait_lgkm: None,
+                spec,
+                writes,
+            }
+        })
+        .collect()
+}
+
 /// Computes conservative in-flight queue states at each instruction entry.
 pub(crate) fn analyze_asm_queues(
     flow: &crate::flow::Flow,
     target: Target,
+) -> Result<Vec<AsmQueueState>, String> {
+    let meta = precompute_wait_meta(flow);
+    analyze_asm_queues_with_meta(flow, &meta, target, true)
+}
+
+fn analyze_asm_queues_with_meta(
+    flow: &crate::flow::Flow,
+    meta: &[WaitMeta],
+    target: Target,
+    keep_text: bool,
 ) -> Result<Vec<AsmQueueState>, String> {
     let n = flow.instrs.len();
     let max_vm = usize::from(target.spec().max_vmcnt);
@@ -361,7 +507,15 @@ pub(crate) fn analyze_asm_queues(
         }
         in_q[i] = st.clone();
 
-        step_asm_queue(&flow.instrs[i], i, &mut st, max_vm, max_lgkm);
+        step_asm_queue_meta(
+            &flow.instrs[i],
+            &meta[i],
+            i,
+            &mut st,
+            max_vm,
+            max_lgkm,
+            keep_text,
+        );
         if st != out_q[i] {
             out_q[i] = st;
             for &s in &flow.succs[i] {
@@ -385,52 +539,179 @@ pub fn verify_asm_waits(asm_text: &str, target: Target) -> Vec<Diag> {
     verify_flow_waits(&flow, target)
 }
 
-pub(crate) fn verify_flow_waits_clean(flow: &crate::flow::Flow, target: Target) -> bool {
-    let Ok(in_q) = analyze_asm_queues(flow, target) else {
-        return false;
+#[inline]
+fn merge_fast_queue(dst: &mut Vec<FastInFlightOp>, src: &[FastInFlightOp]) {
+    for &item in src {
+        if let Some(old) = dst.iter_mut().find(|x| x.producer_idx == item.producer_idx) {
+            old.younger = old.younger.min(item.younger);
+        } else {
+            dst.push(item);
+        }
+    }
+}
+
+#[inline]
+fn step_fast_queue(
+    m: &FastWaitMeta,
+    producer_idx: u32,
+    st: &mut FastQueueState,
+    max_vm: u16,
+    max_lgkm: u16,
+) {
+    if m.is_wait {
+        if let Some(v) = m.wait_vm.filter(|&v| u16::from(v) < max_vm) {
+            if v == 0 {
+                st.vm.clear();
+                st.vm_saturated = false;
+            } else {
+                let sat = st.vm_saturated;
+                let vu = u16::from(v);
+                st.vm
+                    .retain(|x| x.younger < vu || (sat && x.younger >= max_vm));
+            }
+        }
+        if let Some(l) = m.wait_lgkm.filter(|&l| u16::from(l) < max_lgkm) {
+            if l == 0 {
+                st.lgkm.clear();
+                st.lgkm_saturated = false;
+            } else {
+                let sat = st.lgkm_saturated;
+                let lu = u16::from(l);
+                st.lgkm
+                    .retain(|x| x.younger < lu || (sat && x.younger >= max_lgkm));
+            }
+        }
+        return;
+    }
+    let Some(spec) = m.spec else {
+        return;
     };
-    let crate::flow::Flow {
-        instrs, reachable, ..
-    } = flow;
-    for i in 0..instrs.len() {
-        if !reachable[i] {
+    let (pending, saturated, cap) = match spec.queue {
+        WaitQueue::Vmcnt => (&mut st.vm, &mut st.vm_saturated, max_vm),
+        WaitQueue::Lgkmcnt => (&mut st.lgkm, &mut st.lgkm_saturated, max_lgkm),
+        _ => return,
+    };
+    let op_unordered = matches!(spec.class, OpClass::Smem | OpClass::Clock);
+    pending.retain_mut(|old| {
+        let old_unordered = matches!(old.class, OpClass::Smem | OpClass::Clock);
+        if !old_unordered && !op_unordered {
+            old.younger += 1;
+        }
+        if old.younger >= cap {
+            old.younger = cap;
+            *saturated = true;
+        }
+        if old.producer_idx == producer_idx {
+            *saturated = true;
+            return false;
+        }
+        true
+    });
+    pending.push(FastInFlightOp {
+        younger: 0,
+        class: spec.class,
+        producer_idx,
+        writes: m.writes,
+    });
+}
+
+pub(crate) fn verify_flow_waits_clean_with_meta(
+    flow: &crate::flow::Flow,
+    meta: &[FastWaitMeta],
+    target: Target,
+) -> bool {
+    let n = flow.instrs.len();
+    let max_vm = u16::from(target.spec().max_vmcnt);
+    let max_lgkm = u16::from(target.spec().max_lgkmcnt);
+
+    let mut in_q: Vec<FastQueueState> = vec![FastQueueState::default(); n];
+    let mut out_q: Vec<FastQueueState> = vec![FastQueueState::default(); n];
+    let mut in_work = vec![false; n];
+    let mut work = std::collections::VecDeque::new();
+    for i in 0..n {
+        if flow.reachable[i] {
+            in_work[i] = true;
+            work.push_back(i);
+        }
+    }
+
+    let mut steps = 0usize;
+    let max_steps = n.saturating_mul(n.saturating_add(64)).max(256);
+    let mut st = FastQueueState::default();
+    while let Some(i) = work.pop_front() {
+        in_work[i] = false;
+        steps += 1;
+        if steps > max_steps {
+            return false;
+        }
+        st.vm.clear();
+        st.lgkm.clear();
+        st.vm_saturated = false;
+        st.lgkm_saturated = false;
+        for &p in &flow.preds[i] {
+            if flow.reachable[p] {
+                merge_fast_queue(&mut st.vm, &out_q[p].vm);
+                merge_fast_queue(&mut st.lgkm, &out_q[p].lgkm);
+                st.vm_saturated |= out_q[p].vm_saturated;
+                st.lgkm_saturated |= out_q[p].lgkm_saturated;
+            }
+        }
+        in_q[i].vm.clone_from(&st.vm);
+        in_q[i].lgkm.clone_from(&st.lgkm);
+        in_q[i].vm_saturated = st.vm_saturated;
+        in_q[i].lgkm_saturated = st.lgkm_saturated;
+
+        step_fast_queue(&meta[i], i as u32, &mut st, max_vm, max_lgkm);
+        if st != out_q[i] {
+            out_q[i].vm.clone_from(&st.vm);
+            out_q[i].lgkm.clone_from(&st.lgkm);
+            out_q[i].vm_saturated = st.vm_saturated;
+            out_q[i].lgkm_saturated = st.lgkm_saturated;
+            for &s in &flow.succs[i] {
+                if flow.reachable[s] && !in_work[s] {
+                    in_work[s] = true;
+                    work.push_back(s);
+                }
+            }
+        }
+    }
+
+    for i in 0..n {
+        if !flow.reachable[i] {
             continue;
         }
-        let ins = &instrs[i];
-        let st = &in_q[i];
-        let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
-        let cls = spec.map(|s| s.class);
-
+        let m = &meta[i];
+        let q = &in_q[i];
+        let cls = m.spec.map(|s| s.class);
         if matches!(cls, Some(OpClass::Barrier)) {
-            if st.vm.iter().any(|p| p.class == OpClass::VmemLdsDma)
-                || st.lgkm.iter().any(|p| p.class == OpClass::DsWrite)
+            if q.vm.iter().any(|p| p.class == OpClass::VmemLdsDma)
+                || q.lgkm.iter().any(|p| p.class == OpClass::DsWrite)
             {
                 return false;
             }
             continue;
         }
-
-        let (writes, reads) = physical_rw_sets(ins, cls);
-        for queue in [&st.vm, &st.lgkm] {
-            for r in &reads {
-                if queue.iter().any(|p| p.writes.contains(r)) {
-                    return false;
-                }
-            }
+        if q.vm.iter().any(|p| m.reads.intersects(&p.writes))
+            || q.lgkm.iter().any(|p| m.reads.intersects(&p.writes))
+        {
+            return false;
         }
-        for (is_vm, queue) in [(true, &st.vm), (false, &st.lgkm)] {
-            for w in &writes {
-                for pending in queue.iter().rev() {
-                    if pending.writes.contains(w)
-                        && !same_ordered_load_queue(cls, pending.class, is_vm)
-                    {
-                        return false;
-                    }
+        for (is_vm, queue) in [(true, &q.vm), (false, &q.lgkm)] {
+            for pending in queue.iter().rev() {
+                if m.writes.intersects(&pending.writes)
+                    && !same_ordered_load_queue(cls, pending.class, is_vm)
+                {
+                    return false;
                 }
             }
         }
     }
     true
+}
+
+pub(crate) fn verify_flow_waits_clean(flow: &crate::flow::Flow, target: Target) -> bool {
+    let meta = precompute_fast_wait_meta(flow);
+    verify_flow_waits_clean_with_meta(flow, &meta, target)
 }
 
 fn same_ordered_load_queue(cur: Option<OpClass>, pending: OpClass, is_vm: bool) -> bool {
@@ -614,16 +895,17 @@ fn merge_asm_queue(dst: &mut Vec<InFlightOp>, src: &[InFlightOp]) {
     }
 }
 
-fn step_asm_queue(
+fn step_asm_queue_meta(
     ins: &ParsedInstruction,
+    m: &WaitMeta,
     producer_idx: usize,
     st: &mut AsmQueueState,
     max_vm: usize,
     max_lgkm: usize,
+    keep_text: bool,
 ) {
-    if ins.mnemonic == "s_waitcnt" {
-        let (vm, lgkm, _) = ins.wait_counts();
-        if let Some(v) = vm.filter(|&v| usize::from(v) < max_vm) {
+    if m.is_wait {
+        if let Some(v) = m.wait_vm.filter(|&v| usize::from(v) < max_vm) {
             if v == 0 {
                 st.vm.clear();
                 st.vm_saturated = false;
@@ -633,7 +915,7 @@ fn step_asm_queue(
                     .retain(|x| x.younger < usize::from(v) || (sat && x.younger >= max_vm));
             }
         }
-        if let Some(l) = lgkm.filter(|&l| usize::from(l) < max_lgkm) {
+        if let Some(l) = m.wait_lgkm.filter(|&l| usize::from(l) < max_lgkm) {
             if l == 0 {
                 st.lgkm.clear();
                 st.lgkm_saturated = false;
@@ -646,24 +928,26 @@ fn step_asm_queue(
         return;
     }
 
-    let Some(spec) = lookup_op(&ins.mnemonic, ins.has_lds_mod()) else {
+    let Some(spec) = m.spec else {
         return;
     };
-    let (writes, _) = physical_rw_sets(ins, Some(spec.class));
-    let op = InFlightOp {
-        younger: 0,
-        class: spec.class,
-        writes,
-        producer_idx,
-        producer_line: ins.line,
-        producer_offset: ins.byte_offset,
-        producer_text: ins.text.clone(),
-    };
-
     let (pending, saturated, cap) = match spec.queue {
         WaitQueue::Vmcnt => (&mut st.vm, &mut st.vm_saturated, max_vm),
         WaitQueue::Lgkmcnt => (&mut st.lgkm, &mut st.lgkm_saturated, max_lgkm),
         _ => return,
+    };
+    let op = InFlightOp {
+        younger: 0,
+        class: spec.class,
+        writes: m.writes.clone(),
+        producer_idx,
+        producer_line: ins.line,
+        producer_offset: ins.byte_offset,
+        producer_text: if keep_text {
+            ins.text.clone()
+        } else {
+            String::new()
+        },
     };
     // SMEM and Clock completions cannot establish ordering for other LGKM events.
     let op_unordered = matches!(op.class, OpClass::Smem | OpClass::Clock);

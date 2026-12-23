@@ -130,7 +130,87 @@ fn explicit_vm_lgkm_wait(ins: &ParsedInstruction) -> Option<(Option<u8>, Option<
     Some((vm, lgkm))
 }
 
+fn make_wait_instr(vm: Option<u8>, lgkm: Option<u8>) -> Option<ParsedInstruction> {
+    let mut mods = Vec::with_capacity(2);
+    let mut parts = Vec::with_capacity(2);
+    if let Some(v) = vm {
+        mods.push(ParsedMod::WaitCount {
+            counter: "vmcnt".to_owned(),
+            value: v,
+        });
+        parts.push(format!("vmcnt({v})"));
+    }
+    if let Some(l) = lgkm {
+        mods.push(ParsedMod::WaitCount {
+            counter: "lgkmcnt".to_owned(),
+            value: l,
+        });
+        parts.push(format!("lgkmcnt({l})"));
+    }
+    if mods.is_empty() {
+        return None;
+    }
+    Some(ParsedInstruction {
+        line: 0,
+        byte_offset: None,
+        mnemonic: "s_waitcnt".to_owned(),
+        operands: Vec::new(),
+        mods,
+        op_abs: 0,
+        op_neg: 0,
+        op_sext: 0,
+        text: format!("s_waitcnt {}", parts.join(" ")),
+    })
+}
+
+fn make_nop_instr(imm: u8) -> ParsedInstruction {
+    ParsedInstruction {
+        line: 0,
+        byte_offset: None,
+        mnemonic: "s_nop".to_owned(),
+        operands: vec![mica_isa::ParsedOperand::Int(i64::from(imm))],
+        mods: Vec::new(),
+        op_abs: 0,
+        op_neg: 0,
+        op_sext: 0,
+        text: format!("s_nop {imm}"),
+    }
+}
+
 fn parse_wait_instr(text: &str) -> Result<ParsedInstruction, String> {
+    if let Some(rest) = text.trim().strip_prefix("s_nop ") {
+        if let Ok(imm) = rest.trim().parse::<u8>() {
+            return Ok(make_nop_instr(imm));
+        }
+    }
+    if let Some(rest) = text.trim().strip_prefix("s_waitcnt ") {
+        let mut vm = None;
+        let mut lgkm = None;
+        let mut ok = true;
+        for tok in rest.split_whitespace() {
+            if let Some(v) = tok
+                .strip_prefix("vmcnt(")
+                .and_then(|s| s.strip_suffix(')'))
+                .and_then(|s| s.parse::<u8>().ok())
+            {
+                vm = Some(v);
+            } else if let Some(l) = tok
+                .strip_prefix("lgkmcnt(")
+                .and_then(|s| s.strip_suffix(')'))
+                .and_then(|s| s.parse::<u8>().ok())
+            {
+                lgkm = Some(l);
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            if let Some(ins) = make_wait_instr(vm, lgkm) {
+                return Ok(ins);
+            }
+        }
+    }
     let parsed = parse_asm(text).map_err(|e| e.to_string())?;
     for item in parsed {
         if let AsmItem::Instruction(ins) = item {
@@ -213,11 +293,15 @@ fn clause_protected(items: &[Item]) -> HashSet<usize> {
     protected
 }
 
+fn is_flow_verified_clean(f: &flow::Flow, target: Target) -> bool {
+    audit_flow_hazards_clean(f, target) && verify_flow_waits_clean(f, target)
+}
+
 fn is_verified_clean(items: &[Item], target: Target) -> bool {
     let Ok(f) = items_to_flow(items) else {
         return false;
     };
-    verify_flow_waits_clean(&f, target) && audit_flow_hazards_clean(&f, target)
+    is_flow_verified_clean(&f, target)
 }
 
 /// Optimize explicit `vmcnt`/`lgkmcnt` waits in a single-entry AMDGCN assembly body.
