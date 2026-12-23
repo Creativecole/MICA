@@ -6,7 +6,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from mica.autotune import TuneCandidate, TuneReport, autotune_kernel, gemm_config_space
 from mica.binary import benchmark_binary, verify_equivalence
 from mica.compiler import CompileError, CompiledKernel, compile
 from mica.dsl import Args, Builder, KernelDef, LaneCond, LdsRegion, ScalarCond, Val, cdiv
@@ -38,14 +37,27 @@ _AUDIT_EXPORTS = frozenset(
     }
 )
 
+_AUTOTUNE_EXPORTS = frozenset(
+    {
+        "TuneCandidate",
+        "TuneReport",
+        "autotune_kernel",
+        "gemm_config_space",
+    }
+)
+
 
 def __getattr__(name: str) -> Any:
-    # Lazily resolve `mica.audit` exports so `python -m mica.audit` runs without
-    # triggering Python's `runpy` duplicate-import RuntimeWarning.
+    # Lazily resolve `mica.audit` and `mica.autotune` exports so `python -m mica.audit`
+    # and `python -m mica.autotune` run without `runpy` duplicate-import RuntimeWarnings.
     if name in _AUDIT_EXPORTS:
         from mica import audit as _audit
 
         return getattr(_audit, name)
+    if name in _AUTOTUNE_EXPORTS:
+        from mica import autotune as _autotune
+
+        return getattr(_autotune, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

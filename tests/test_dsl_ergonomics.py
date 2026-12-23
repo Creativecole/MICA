@@ -200,3 +200,101 @@ def test_new_ops_match_llvm_mc_bytes() -> None:
         hex_list = enc_line.split("encoding:")[1].strip().strip("[]").split(",")
         theirs = bytes(int(tok.strip(), 16) for tok in hex_list)
         assert ours == theirs, f"{target} {text}: ours={ours.hex()} llvm={theirs.hex()}"
+
+
+def test_load_arg_dtype_non_aliasing_copy_coercion_and_select_const_bus() -> None:
+    def body(b):
+        out, scale, bias = b.load_args()
+        assert scale.dtype == "f32"
+        assert bias.dtype == "i32"
+
+        r_out = b.make_buffer_rsrc("r_out", out, 64 * 4)
+        x = b.V.f32(1.5)
+        y = b.V.f32(x)
+        assert y is not x and y.name != x.name
+        y_bits = x.bitcast("u32")
+        assert y_bits.name == x.name and y_bits.dtype == "u32"
+
+        # `f32 + int` coerces cleanly to float add.
+        val = x + 2
+        val = val + scale
+        # `b.select` with SGPR + literal (legalized without violating constant-bus limit).
+        picked = b.select(b.tid_x < 32, scale, 4.0)
+        # Two distinct SGPRs passed to a VOP3 op directly must be rejected.
+        with pytest.raises(ValueError, match="register file 'V'|constant bus|scalar"):
+            b.emit(O.v_cndmask_b32(b.V.f32(), scale, bias, "vcc"))
+        with pytest.raises(ValueError, match="constant.bus|constant bus|scalar"):
+            mask2 = b.s("m2", dwords=2, align=2)
+            b.emit(O.v_cndmask_b32(b.V.f32(), scale, b.V.f32(), mask2))
+        # Legalize `b.select` when both arms are distinct SGPRs.
+        picked2 = b.select(b.tid_x < 16, scale, bias.bitcast("f32"))
+        b.emit(O.buffer_store(val + picked + picked2, b.tid_x << 2, r_out))
+        b.wait_queue("vmcnt", 0)
+        b.endpgm()
+
+    out = np.zeros(64, dtype=np.float32)
+    scale = np.float32(0.5)
+    bias_f32 = np.float32(1.25)
+    bias_i32 = int(np.frombuffer(bias_f32.tobytes(), dtype=np.int32)[0])
+    kdef = KernelDef(
+        "dsl_batch1",
+        Args(out="ptr", scale="f32", bias="i32"),
+        body,
+        wgsize=64,
+        target="gfx942",
+    )
+    kernel = compile(kdef, verify_waits=True)
+    _check_all(kernel, grid=(1, 1, 1), args=(out, float(scale), bias_i32), target="gfx942")
+    tids = np.arange(64)
+    expected = (1.5 + 2.0 + 0.5) + np.where(tids < 32, 0.5, 4.0) + np.where(tids < 16, 0.5, 1.25)
+    np.testing.assert_array_equal(out, expected.astype(np.float32))
+
+
+def test_emu_global_x2_x4_and_bit_or_ops() -> None:
+    def body(b):
+        src, dst2, dst4 = b.load_args()
+        voff2 = b.tid_x << 3
+        voff4 = b.tid_x << 4
+        pair = b.v("pair", dwords=2)
+        b.emit("global_load_dwordx2", dsts=[pair], srcs=[voff2, src])
+        b.wait_queue("vmcnt", 0)
+        lo = pair.slice(0, 1)
+        hi = pair.slice(1, 1)
+        mixed0 = b.v("mixed0")
+        mixed1 = b.v("mixed1")
+        b.emit("v_lshl_or_b32", dsts=[mixed0], srcs=[lo, 4, hi])
+        b.emit("v_and_or_b32", dsts=[mixed1], srcs=[lo, 0xF, hi])
+        out2 = b.v("out2", dwords=2)
+        b.emit("v_mov_b32", dsts=[out2.slice(0, 1)], srcs=[mixed0])
+        b.emit("v_mov_b32", dsts=[out2.slice(1, 1)], srcs=[mixed1])
+        b.emit("global_store_dwordx2", dsts=[], srcs=[voff2, out2, dst2])
+        out4 = b.v("out4", dwords=4)
+        b.emit("v_mov_b32", dsts=[out4.slice(0, 1)], srcs=[lo])
+        b.emit("v_mov_b32", dsts=[out4.slice(1, 1)], srcs=[hi])
+        b.emit("v_mov_b32", dsts=[out4.slice(2, 1)], srcs=[mixed0])
+        b.emit("v_mov_b32", dsts=[out4.slice(3, 1)], srcs=[mixed1])
+        b.emit("global_store_dwordx4", dsts=[], srcs=[voff4, out4, dst4])
+        b.wait_queue("vmcnt", 0)
+        b.endpgm()
+
+    src = np.stack(
+        [np.arange(64, dtype=np.uint32) + 3, np.arange(64, dtype=np.uint32) ^ 0xA5],
+        axis=1,
+    )
+    dst2 = np.zeros((64, 2), dtype=np.uint32)
+    dst4 = np.zeros((64, 4), dtype=np.uint32)
+    kdef = KernelDef(
+        "global_emu_smoke",
+        Args(src="ptr", dst2="ptr", dst4="ptr"),
+        body,
+        wgsize=64,
+        target="gfx942",
+    )
+    kernel = compile(kdef, verify_waits=True)
+    _check_all(kernel, grid=(1, 1, 1), args=(src, dst2, dst4), target="gfx942")
+    lo = src[:, 0]
+    hi = src[:, 1]
+    m0 = ((lo << np.uint32(4)) | hi).astype(np.uint32)
+    m1 = ((lo & np.uint32(0xF)) | hi).astype(np.uint32)
+    np.testing.assert_array_equal(dst2, np.stack([m0, m1], axis=1))
+    np.testing.assert_array_equal(dst4, np.stack([lo, hi, m0, m1], axis=1))

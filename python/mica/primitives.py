@@ -22,15 +22,21 @@ def _s_min_const(b: Builder, x: Val, c: int) -> Val:
     return out
 
 
+def _s_lshr(b: Builder, x: Val, shift: int) -> Val:
+    out = b.S.u32()
+    b.emit("s_lshr_b32", dsts=[out], srcs=[x, shift])
+    return out
+
+
 def _s_divmod_const(b: Builder, x: Val, d: int) -> tuple[Val, Val]:
     """Exact unsigned 32-bit `(x // d, x % d)` without hardware division."""
-    if d <= 0:
-        raise ValueError(f"divisor must be positive, got {d}")
+    if not (0 < d < (1 << 32)):
+        raise ValueError(f"divisor must be in 1..(2^32 - 1), got {d}")
     if d == 1:
         return x, b.S.u32(0)
     if d & (d - 1) == 0:
         shift = d.bit_length() - 1
-        q = x >> shift
+        q = _s_lshr(b, x, shift)
         r = x & _s_const(b, d - 1)
         return q, r
     shift = (d - 1).bit_length()
@@ -39,12 +45,12 @@ def _s_divmod_const(b: Builder, x: Val, d: int) -> tuple[Val, Val]:
     t = b.S.u32()
     b.emit("s_mul_hi_u32", dsts=[t], srcs=[x, m_reg])
     if m < (1 << 32):
-        q = (t >> shift) if shift > 0 else t
+        q = _s_lshr(b, t, shift) if shift > 0 else t
     else:
         diff = x - t
-        half = diff >> 1
+        half = _s_lshr(b, diff, 1)
         sumv = half + t
-        q = (sumv >> (shift - 1)) if shift > 1 else sumv
+        q = _s_lshr(b, sumv, shift - 1) if shift > 1 else sumv
     r = x - (q * _s_const(b, d))
     return q, r
 
@@ -169,14 +175,18 @@ class DoubleBufferPipeline:
         prefetch: Callable[[int, LdsRegion], None],
         compute: Callable[[int, LdsRegion], None],
     ) -> None:
-        """Emit prologue prefetch, overlapped steady-state stages, and final compute."""
+        """Emit prologue prefetch, overlapped steady-state stages, and epilogue compute."""
         if stages <= 0:
             raise ValueError(f"stages must be positive, got {stages}")
-        prefetch(0, self.stage(0))
-        for step in range(stages - 1):
-            prefetch(step + 1, self.stage(step + 1))
+        depth = len(self._regions)
+        warmup = min(depth - 1, stages)
+        for p in range(warmup):
+            prefetch(p, self.stage(p))
+        for step in range(stages):
+            next_p = step + warmup
+            if next_p < stages:
+                prefetch(next_p, self.stage(next_p))
             compute(step, self.stage(step))
-        compute(stages - 1, self.stage(stages - 1))
 
 
 __all__ = ["DoubleBufferPipeline", "xcd_swizzle_2d", "xcd_swizzle_coords"]

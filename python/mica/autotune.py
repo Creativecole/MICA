@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable
 
@@ -162,7 +163,24 @@ def autotune_kernel(
 
         gpu_ms: float | None = None
         if gpu and gpu_bench_fn is not None:
-            gpu_ms = float(gpu_bench_fn(compiled, image, cfg))
+            try:
+                measured = float(gpu_bench_fn(compiled, image, cfg))
+                if not math.isfinite(measured) or measured <= 0.0:
+                    raise ValueError(f"invalid gpu_ms={measured!r}")
+                gpu_ms = measured
+            except Exception as exc:
+                results.append(
+                    TuneCandidate(
+                        config=dict(cfg),
+                        target=target,
+                        status="failed",
+                        error=f"gpu_bench_fn: {exc}",
+                        optimized=did_opt,
+                        equivalence_verified=eq_ok,
+                        cpu_verified=cpu_ok,
+                    )
+                )
+                continue
 
         results.append(
             TuneCandidate(
@@ -170,10 +188,10 @@ def autotune_kernel(
                 target=target,
                 status="ok",
                 instructions=int(metrics["instructions"]),
-                vgprs=int(pressure["allocated_unified_vgprs"]),
-                agprs=int(pressure["agpr_count"]),
-                sgprs=int(pressure["allocated_sgprs"]),
-                lds_bytes=int(pressure["lds_bytes"]),
+                vgprs=int(pressure.get("allocated_unified_vgprs") or pressure.get("max_vgpr_index") or 0),
+                agprs=int(pressure.get("agpr_count") or pressure.get("max_agpr_index") or 0),
+                sgprs=int(pressure.get("allocated_sgprs") or pressure.get("max_sgpr_index") or 0),
+                lds_bytes=int(pressure.get("lds_bytes") or 0),
                 waves_per_simd=int(pressure["estimated_waves_per_simd"]),
                 occupancy_limiter=str(pressure["occupancy_limiter"]),
                 estimated_stall_cycles=int(metrics["estimated_stall_cycles"]),
@@ -184,9 +202,10 @@ def autotune_kernel(
                 gpu_ms=gpu_ms,
             )
         )
+    did_gpu = gpu and any(c.gpu_ms is not None for c in results)
     return TuneReport(
         target=target,
-        hardware="RAN" if gpu else "NOT_RUN",
+        hardware="RAN" if did_gpu else "NOT_RUN",
         candidates=tuple(results),
         pareto_indices=_pareto_front(results),
     )
@@ -205,8 +224,13 @@ def gemm_config_space(target: str = "gfx942") -> list[dict[str, Any]]:
 
 
 def _build_builtin_gemm(cfg: dict[str, Any], target: str) -> Any:
-    from kernels.gemm_v2_lds_mfma import build_gemm_v2_lds_mfma
-    from kernels.gemm_v3_swizzle_db import build_gemm_v3_swizzle_db
+    try:
+        from kernels.gemm_v2_lds_mfma import build_gemm_v2_lds_mfma
+        from kernels.gemm_v3_swizzle_db import build_gemm_v3_swizzle_db
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "built-in GEMM sweeps require a MICA repository checkout containing `kernels/`"
+        ) from exc
 
     if cfg["kernel"] == "gemm_v2":
         return build_gemm_v2_lds_mfma(target=target)
@@ -217,8 +241,13 @@ def _build_builtin_gemm(cfg: dict[str, Any], target: str) -> Any:
 
 def _validate_builtin_gemm(compiled: CompiledKernel, image: bytes, cfg: dict[str, Any]) -> bool:
     import numpy as np
-    from kernels.gemm_v2_lds_mfma import gemm_v2_grid
-    from kernels.gemm_v3_swizzle_db import gemm_v3_grid
+    try:
+        from kernels.gemm_v2_lds_mfma import gemm_v2_grid
+        from kernels.gemm_v3_swizzle_db import gemm_v3_grid
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "built-in GEMM validation requires a MICA repository checkout containing `kernels/`"
+        ) from exc
     from mica.emu import bf16_bits, emulate_co
 
     m, n, k = 128, 128, 128

@@ -35,13 +35,41 @@ def _width(x: Any) -> int | None:
     return None
 
 
-def _check_reg(x: Any, files: str, *, dwords: int | None = None, name: str = "operand") -> None:
+def _reg_file(x: Any) -> str | None:
+    if isinstance(x, Val):
+        return x.file
+    if isinstance(x, ValSlice):
+        return x.base.file
+    if isinstance(x, str) and x.lower() in _NAMED_REGS and x.lower() != "off":
+        return "S"
+    return None
+
+
+def _is_sgpr_operand(x: Any) -> bool:
+    return _reg_file(x) == "S"
+
+
+def _check_reg(
+    x: Any,
+    files: str,
+    *,
+    dwords: int | None = None,
+    name: str = "operand",
+    allow_off: bool = False,
+    allow_dst: bool = False,
+) -> None:
     if isinstance(x, Val):
         file_ok = x.file in files
     elif isinstance(x, ValSlice):
         file_ok = x.base.file in files
     elif isinstance(x, str) and x.lower() in _NAMED_REGS:
-        file_ok = "S" in files or x.lower() == "off"
+        low = x.lower()
+        if low == "off":
+            file_ok = allow_off
+        elif allow_dst and low == "scc":
+            raise ValueError(f"{name} cannot write read-only/implicit register 'scc'")
+        else:
+            file_ok = "S" in files
     else:
         raise TypeError(f"{name} must be a register in {files!r}, got {type(x).__name__} ({x!r})")
     if not file_ok:
@@ -53,42 +81,45 @@ def _check_reg(x: Any, files: str, *, dwords: int | None = None, name: str = "op
 
 
 def _check_src(x: Any, *, allow_vec: bool = True, name: str = "src") -> None:
-    if isinstance(x, (int, float)):
+    if isinstance(x, (int, float)) and not isinstance(x, bool):
         return
     if isinstance(x, str) and x.lower() in _NAMED_REGS:
+        low = x.lower()
+        if low == "off":
+            raise ValueError(f"{name} cannot use 'off' as a source operand")
         return
-    files = "VSA" if allow_vec else "S"
+    files = "VS" if allow_vec else "S"
     _check_reg(x, files, name=name)
 
 
 def _salu1(mnem: str, dst: Any, src0: Any, *, dwords: int = 1, comment: str | None = None) -> OpCall:
-    _check_reg(dst, "S", dwords=dwords, name=f"{mnem} dst")
+    _check_reg(dst, "S", dwords=dwords, name=f"{mnem} dst", allow_dst=True)
     _check_src(src0, allow_vec=False, name=f"{mnem} src0")
     return OpCall(mnem, (dst,), (src0,), comment=comment)
 
 
 def _salu2(mnem: str, dst: Any, src0: Any, src1: Any, *, dwords: int = 1, comment: str | None = None) -> OpCall:
-    _check_reg(dst, "S", dwords=dwords, name=f"{mnem} dst")
+    _check_reg(dst, "S", dwords=dwords, name=f"{mnem} dst", allow_dst=True)
     _check_src(src0, allow_vec=False, name=f"{mnem} src0")
     _check_src(src1, allow_vec=False, name=f"{mnem} src1")
     return OpCall(mnem, (dst,), (src0, src1), comment=comment)
 
 
 def _valu1(mnem: str, dst: Any, src0: Any, *, comment: str | None = None) -> OpCall:
-    _check_reg(dst, "V", dwords=1, name=f"{mnem} dst")
+    _check_reg(dst, "V", dwords=1, name=f"{mnem} dst", allow_dst=True)
     _check_src(src0, allow_vec=True, name=f"{mnem} src0")
     return OpCall(mnem, (dst,), (src0,), comment=comment)
 
 
 def _valu2(mnem: str, dst: Any, src0: Any, src1: Any, *, comment: str | None = None) -> OpCall:
-    _check_reg(dst, "V", dwords=1, name=f"{mnem} dst")
+    _check_reg(dst, "V", dwords=1, name=f"{mnem} dst", allow_dst=True)
     _check_src(src0, allow_vec=True, name=f"{mnem} src0")
     _check_src(src1, allow_vec=True, name=f"{mnem} src1")
     return OpCall(mnem, (dst,), (src0, src1), comment=comment)
 
 
 def _valu3(mnem: str, dst: Any, src0: Any, src1: Any, src2: Any, *, comment: str | None = None) -> OpCall:
-    _check_reg(dst, "V", dwords=1, name=f"{mnem} dst")
+    _check_reg(dst, "V", dwords=1, name=f"{mnem} dst", allow_dst=True)
     _check_src(src0, allow_vec=True, name=f"{mnem} src0")
     _check_src(src1, allow_vec=True, name=f"{mnem} src1")
     _check_src(src2, allow_vec=True, name=f"{mnem} src2")
@@ -317,10 +348,21 @@ class _Ops:
 
     @staticmethod
     def v_cndmask_b32(dst: Any, false_val: Any, true_val: Any, mask: Any = "vcc", *, comment: str | None = None) -> OpCall:
-        _check_reg(dst, "V", dwords=1, name="v_cndmask_b32 dst")
+        _check_reg(dst, "V", dwords=1, name="v_cndmask_b32 dst", allow_dst=True)
         _check_src(false_val, allow_vec=True, name="v_cndmask_b32 false_val")
         _check_reg(true_val, "V", dwords=1, name="v_cndmask_b32 true_val")
         _check_reg(mask, "S", dwords=2, name="v_cndmask_b32 mask")
+        if _is_sgpr_operand(false_val):
+            raise ValueError(
+                "v_cndmask_b32_e64 violates constant bus restrictions when both false_val and mask are SGPRs"
+            )
+        if isinstance(false_val, (int, float)) and not isinstance(false_val, bool):
+            from mica.dsl import _is_inline_const
+
+            if not _is_inline_const(false_val):
+                raise ValueError(
+                    "v_cndmask_b32_e64 does not accept non-inline literal constants on false_val"
+                )
         return OpCall("v_cndmask_b32_e64", (dst,), (false_val, true_val, mask), comment=comment)
 
     @staticmethod
@@ -423,8 +465,12 @@ class _Ops:
         offset: int = 0,
         comment: str | None = None,
     ) -> OpCall:
-        _check_reg(dst, "VA", dwords=dwords, name="global_load dst")
-        _check_reg(vaddr, "V", name="global_load vaddr")
+        _check_reg(dst, "VA", dwords=dwords, name="global_load dst", allow_dst=True)
+        if isinstance(saddr, str) and saddr.lower() == "off":
+            _check_reg(vaddr, "V", dwords=2, name="global_load vaddr (saddr=off requires 64-bit VGPR pair)")
+        else:
+            _check_reg(vaddr, "V", dwords=1, name="global_load vaddr")
+            _check_reg(saddr, "S", dwords=2, name="global_load saddr")
         op = {1: "global_load_dword", 2: "global_load_dwordx2", 4: "global_load_dwordx4"}[dwords]
         mods = ({"KeyVal": {"key": "offset", "value": str(offset)}},) if offset else ()
         return OpCall(op, (dst,), (vaddr, saddr), mods, comment=comment)
@@ -439,7 +485,11 @@ class _Ops:
         offset: int = 0,
         comment: str | None = None,
     ) -> OpCall:
-        _check_reg(vaddr, "V", name="global_store vaddr")
+        if isinstance(saddr, str) and saddr.lower() == "off":
+            _check_reg(vaddr, "V", dwords=2, name="global_store vaddr (saddr=off requires 64-bit VGPR pair)")
+        else:
+            _check_reg(vaddr, "V", dwords=1, name="global_store vaddr")
+            _check_reg(saddr, "S", dwords=2, name="global_store saddr")
         _check_reg(src, "VA", dwords=dwords, name="global_store src")
         op = {1: "global_store_dword", 2: "global_store_dwordx2", 4: "global_store_dwordx4"}[dwords]
         mods = ({"KeyVal": {"key": "offset", "value": str(offset)}},) if offset else ()
@@ -524,6 +574,8 @@ class _Ops:
         _check_reg(vaddr, "V", dwords=1, name="ds_write2 vaddr")
         _check_reg(data0, "VA", dwords=dwords, name="ds_write2 data0")
         _check_reg(data1, "VA", dwords=dwords, name="ds_write2 data1")
+        if _reg_file(data0) != _reg_file(data1):
+            raise ValueError("ds_write2 data0 and data1 must use the same register file (V or A)")
         if not (0 <= offset0 <= 255 and 0 <= offset1 <= 255):
             raise ValueError(f"ds_write2 offsets must be in 0..=255, got ({offset0}, {offset1})")
         mods: list[dict[str, Any]] = []
@@ -543,32 +595,52 @@ class _Ops:
 
     @staticmethod
     def mfma(mnemonic: str, acc: Any, a: Any, b_op: Any, c: Any = None, *, comment: str | None = None) -> OpCall:
-        _check_reg(acc, "A", name=f"{mnemonic} acc")
+        _check_reg(acc, "AV", name=f"{mnemonic} acc", allow_dst=True)
         c_src = acc if c is None else c
+        if c_src != 0:
+            _check_reg(c_src, _reg_file(acc) or "AV", dwords=_width(acc), name=f"{mnemonic} c")
         return OpCall(mnemonic, (acc,), (a, b_op, c_src), comment=comment)
 
     @classmethod
     def mfma_bf16_16x16x16(cls, acc: Any, a: Any, b_op: Any, c: Any = None) -> OpCall:
+        _check_reg(acc, "AV", dwords=4, name="mfma_bf16_16x16x16 acc", allow_dst=True)
+        _check_reg(a, "AV", dwords=2, name="mfma_bf16_16x16x16 a")
+        _check_reg(b_op, "AV", dwords=2, name="mfma_bf16_16x16x16 b")
         return cls.mfma("v_mfma_f32_16x16x16_bf16", acc, a, b_op, c)
 
     @classmethod
     def mfma_bf16_32x32x8(cls, acc: Any, a: Any, b_op: Any, c: Any = None) -> OpCall:
+        _check_reg(acc, "AV", dwords=16, name="mfma_bf16_32x32x8 acc", allow_dst=True)
+        _check_reg(a, "AV", dwords=2, name="mfma_bf16_32x32x8 a")
+        _check_reg(b_op, "AV", dwords=2, name="mfma_bf16_32x32x8 b")
         return cls.mfma("v_mfma_f32_32x32x8_bf16", acc, a, b_op, c)
 
     @classmethod
     def mfma_f16_16x16x16(cls, acc: Any, a: Any, b_op: Any, c: Any = None) -> OpCall:
+        _check_reg(acc, "AV", dwords=4, name="mfma_f16_16x16x16 acc", allow_dst=True)
+        _check_reg(a, "AV", dwords=2, name="mfma_f16_16x16x16 a")
+        _check_reg(b_op, "AV", dwords=2, name="mfma_f16_16x16x16 b")
         return cls.mfma("v_mfma_f32_16x16x16_f16", acc, a, b_op, c)
 
     @classmethod
     def mfma_fp8_16x16x32(cls, acc: Any, a: Any, b_op: Any, c: Any = None) -> OpCall:
+        _check_reg(acc, "AV", dwords=4, name="mfma_fp8_16x16x32 acc", allow_dst=True)
+        _check_reg(a, "AV", dwords=2, name="mfma_fp8_16x16x32 a")
+        _check_reg(b_op, "AV", dwords=2, name="mfma_fp8_16x16x32 b")
         return cls.mfma("v_mfma_f32_16x16x32_fp8_fp8", acc, a, b_op, c)
 
     @classmethod
     def mfma_bf16_16x16x32(cls, acc: Any, a: Any, b_op: Any, c: Any = None) -> OpCall:
+        _check_reg(acc, "AV", dwords=4, name="mfma_bf16_16x16x32 acc", allow_dst=True)
+        _check_reg(a, "AV", dwords=4, name="mfma_bf16_16x16x32 a")
+        _check_reg(b_op, "AV", dwords=4, name="mfma_bf16_16x16x32 b")
         return cls.mfma("v_mfma_f32_16x16x32_bf16", acc, a, b_op, c)
 
     @classmethod
     def mfma_bf16_32x32x16(cls, acc: Any, a: Any, b_op: Any, c: Any = None) -> OpCall:
+        _check_reg(acc, "AV", dwords=16, name="mfma_bf16_32x32x16 acc", allow_dst=True)
+        _check_reg(a, "AV", dwords=4, name="mfma_bf16_32x32x16 a")
+        _check_reg(b_op, "AV", dwords=4, name="mfma_bf16_32x32x16 b")
         return cls.mfma("v_mfma_f32_32x32x16_bf16", acc, a, b_op, c)
 
 

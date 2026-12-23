@@ -137,13 +137,72 @@ def _make_cond(op: str, lhs: Any, rhs: Any) -> LaneCond | ScalarCond:
     return LaneCond(op=op, dtype=dtype, lhs=lhs, rhs=rhs)
 
 
+def _is_inline_const(x: Any, *, is_fp: bool = False) -> bool:
+    if isinstance(x, bool):
+        return False
+    if isinstance(x, int):
+        return -16 <= x <= 64
+    if isinstance(x, float):
+        return x in {0.0, 0.5, -0.5, 1.0, -1.0, 2.0, -2.0, 4.0, -4.0}
+    return False
+
+
+def _is_sgpr_like(x: Any) -> bool:
+    if isinstance(x, Val):
+        return x.file == "S"
+    if isinstance(x, ValSlice):
+        return x.base.file == "S"
+    return isinstance(x, str) and x.lower() in {
+        "m0",
+        "vcc",
+        "vcc_lo",
+        "vcc_hi",
+        "exec",
+        "exec_lo",
+        "exec_hi",
+        "scc",
+    }
+
+
+def _materialize_v(b: Builder, x: Any, dtype: str = "u32") -> Val:
+    tmp = b._tmp("V", dtype=dtype)
+    b.emit("v_mov_b32", dsts=[tmp], srcs=[x])
+    return tmp
+
+
+def _is_vgpr_like(x: Any) -> bool:
+    return (isinstance(x, Val) and x.file == "V") or (isinstance(x, ValSlice) and x.base.file == "V")
+
+
 def _vop2_order(lhs: Any, rhs: Any, *, sub: bool = False) -> tuple[bool, Any, Any]:
     """Return `(swapped, src0, src1)` so `src1` is always a VGPR for VOP2."""
-    lhs_v = isinstance(lhs, Val) and lhs.file == "V" or isinstance(lhs, ValSlice) and lhs.base.file == "V"
-    rhs_v = isinstance(rhs, Val) and rhs.file == "V" or isinstance(rhs, ValSlice) and rhs.base.file == "V"
+    lhs_v = _is_vgpr_like(lhs)
+    rhs_v = _is_vgpr_like(rhs)
     if not rhs_v and lhs_v:
         return (sub, rhs, lhs)
     return (False, lhs, rhs)
+
+
+def _legalize_vop3_srcs(b: Builder, srcs: list[Any], *, dtype: str, is_fp: bool) -> list[Any]:
+    """Materialize non-inline literals and extra SGPRs so VOP3 obeys CDNA constant-bus rules."""
+    out: list[Any] = []
+    seen_sgpr: Any = None
+    for s in srcs:
+        if isinstance(s, (int, float)) and not _is_inline_const(s, is_fp=is_fp):
+            out.append(_materialize_v(b, s, dtype=dtype))
+        elif _is_sgpr_like(s):
+            if seen_sgpr is None:
+                seen_sgpr = s
+                out.append(s)
+            elif isinstance(s, Val) and isinstance(seen_sgpr, Val) and s.id == seen_sgpr.id:
+                out.append(s)
+            elif isinstance(s, str) and isinstance(seen_sgpr, str) and s.lower() == seen_sgpr.lower():
+                out.append(s)
+            else:
+                out.append(_materialize_v(b, s, dtype=dtype))
+        else:
+            out.append(s)
+    return out
 
 
 def _emit_binop(
@@ -158,6 +217,11 @@ def _emit_binop(
     is_fp = _is_float_like(lhs) or _is_float_like(rhs)
     is_signed = _is_signed_like(lhs) or _is_signed_like(rhs)
     dtype = "f32" if is_fp else ("i32" if is_signed else "u32")
+    if is_fp:
+        if isinstance(lhs, int) and not isinstance(lhs, bool):
+            lhs = float(lhs)
+        if isinstance(rhs, int) and not isinstance(rhs, bool):
+            rhs = float(rhs)
     if dst is None:
         if scalar:
             if is_fp:
@@ -165,6 +229,8 @@ def _emit_binop(
             dst = b._tmp("S", dtype=dtype)
         else:
             dst = b._tmp("V", dtype=dtype)
+    elif not scalar and dst.file != "V":
+        raise TypeError(f"cannot write vector result of `{op}` into non-VGPR register '{dst.name}' ({dst.file})")
     if scalar:
         if is_fp:
             raise TypeError("scalar FP32 arithmetic is not supported; use a vector register")
@@ -182,17 +248,23 @@ def _emit_binop(
         return dst
     if op in {"<<", ">>"}:
         vop = "v_lshlrev_b32" if op == "<<" else ("v_ashrrev_i32" if is_signed else "v_lshrrev_b32")
-        b.emit(vop, dsts=[dst], srcs=[rhs, lhs])
+        src1 = lhs if _is_vgpr_like(lhs) else _materialize_v(b, lhs, dtype=dtype)
+        b.emit(vop, dsts=[dst], srcs=[rhs, src1])
         return dst
     if op == "*":
         if is_fp:
             _, s0, s1 = _vop2_order(lhs, rhs)
+            if not _is_vgpr_like(s1):
+                s1 = _materialize_v(b, s1, dtype="f32")
             b.emit("v_mul_f32", dsts=[dst], srcs=[s0, s1])
         else:
             _, s0, s1 = _vop2_order(lhs, rhs)
+            s0, s1 = _legalize_vop3_srcs(b, [s0, s1], dtype=dtype, is_fp=False)
             b.emit("v_mul_lo_u32", dsts=[dst], srcs=[s0, s1])
         return dst
     swapped, s0, s1 = _vop2_order(lhs, rhs, sub=(op == "-"))
+    if not _is_vgpr_like(s1):
+        s1 = _materialize_v(b, s1, dtype=dtype)
     if op == "+":
         mnem = "v_add_f32" if is_fp else "v_add_u32"
     elif op == "-":
@@ -233,6 +305,18 @@ class Val:
 
     def to_operand(self) -> dict[str, Any]:
         return {"Virt": self.id}
+
+    def bitcast(self, dtype: str) -> Val:
+        """Returns a handle to the same register retyped as `dtype` without emitting instructions."""
+        return Val(
+            id=self.id,
+            name=self.name,
+            file=self.file,
+            dwords=self.dwords,
+            align=self.align,
+            dtype=dtype,
+            _builder=self._builder,
+        )
 
     def eq(self, other: Any) -> LaneCond | ScalarCond:
         return _make_cond("eq", self, other)
@@ -397,26 +481,30 @@ class _RegFactory:
         self._file = file
 
     def _make(self, init: Any, dtype: str, dwords: int = 1, name: str | None = None) -> Val:
-        if isinstance(init, Val) and init.file == self._file and init.dwords == dwords and name is None:
-            if init.dtype == dtype:
-                return init
-            return Val(
-                id=init.id,
-                name=init.name,
-                file=init.file,
-                dwords=init.dwords,
-                align=init.align,
-                dtype=dtype,
-                _builder=self._b,
-            )
+        if self._file == "S" and init is not None and _is_vgpr_like(init):
+            raise TypeError("cannot move vector register to SGPR; use v_readfirstlane_b32")
+        if self._file == "S" and isinstance(init, (Val, ValSlice)):
+            init_file = init.file if isinstance(init, Val) else init.base.file
+            if init_file != "S":
+                raise TypeError("cannot move vector/AGPR register to SGPR; use v_readfirstlane_b32")
         reg = (
             self._b._tmp(self._file, dtype=dtype, dwords=dwords)
             if name is None
             else self._b._alloc(name, self._file, dwords=dwords, dtype=dtype)
         )
         if init is not None:
-            mov = "v_mov_b32" if self._file == "V" else ("s_mov_b64" if dwords == 2 else "s_mov_b32")
-            self._b.emit(mov, dsts=[reg], srcs=[init])
+            if dwords == 2 and self._file == "V":
+                if isinstance(init, int) and not isinstance(init, bool):
+                    self._b.emit("v_mov_b32", dsts=[reg.slice(0, 1)], srcs=[init & 0xFFFF_FFFF])
+                    self._b.emit("v_mov_b32", dsts=[reg.slice(1, 1)], srcs=[(init >> 32) & 0xFFFF_FFFF])
+                elif isinstance(init, Val) and init.dwords == 2:
+                    self._b.emit("v_mov_b32", dsts=[reg.slice(0, 1)], srcs=[init.slice(0, 1)])
+                    self._b.emit("v_mov_b32", dsts=[reg.slice(1, 1)], srcs=[init.slice(1, 1)])
+                else:
+                    raise TypeError(f"unsupported 64-bit VGPR initializer: {init!r}")
+            else:
+                mov = "v_mov_b32" if self._file == "V" else ("s_mov_b64" if dwords == 2 else "s_mov_b32")
+                self._b.emit(mov, dsts=[reg], srcs=[init])
         return reg
 
     def u32(self, init: Any = None, *, name: str | None = None) -> Val:
@@ -541,6 +629,10 @@ class Builder:
         """Reserves a static named LDS buffer region."""
         if name in self._lds_regions:
             raise ValueError(f"duplicate LDS region '{name}'")
+        if size_bytes <= 0:
+            raise ValueError(f"LDS region '{name}' size_bytes must be positive, got {size_bytes}")
+        if align <= 0 or (align & (align - 1)) != 0:
+            raise ValueError(f"LDS region '{name}' align must be a positive power of two, got {align}")
         off = ((self._lds_cursor + align - 1) // align) * align
         reg = LdsRegion(name=name, offset=off, size=size_bytes)
         self._lds_regions[name] = reg
@@ -551,7 +643,8 @@ class Builder:
         """Emits an `s_load_dword` / `s_load_dwordx2` from the kernarg pointer for `arg_name`."""
         spec = self.args[arg_name]
         dwords = spec.size // 4
-        out = dst or self.s(arg_name, dwords=dwords, align=dwords)
+        reg_dtype = "b64" if spec.dtype in ("ptr", "u64", "i64") else spec.dtype
+        out = dst or self.s(arg_name, dwords=dwords, align=dwords, dtype=reg_dtype)
         op = "s_load_dwordx2" if dwords == 2 else "s_load_dword"
         self.emit(
             op,
@@ -821,8 +914,15 @@ class Builder:
         )
 
     def _emit_vcmp(self, cond: LaneCond) -> None:
+        lhs, rhs = cond.lhs, cond.rhs
+        if cond.dtype == "f32":
+            if isinstance(lhs, int) and not isinstance(lhs, bool):
+                lhs = float(lhs)
+            if isinstance(rhs, int) and not isinstance(rhs, bool):
+                rhs = float(rhs)
+        lhs, rhs = _legalize_vop3_srcs(self, [lhs, rhs], dtype=cond.dtype, is_fp=(cond.dtype == "f32"))
         mnem = f"v_cmp_{'neq' if (cond.op == 'ne' and cond.dtype == 'f32') else cond.op}_{cond.dtype}_e64"
-        self.emit(mnem, dsts=["vcc"], srcs=[cond.lhs, cond.rhs])
+        self.emit(mnem, dsts=["vcc"], srcs=[lhs, rhs])
 
     def _emit_scmp(self, cond: ScalarCond) -> None:
         sop_map = {"eq": "eq", "ne": "lg", "lt": "lt", "le": "le", "gt": "gt", "ge": "ge"}
@@ -884,11 +984,26 @@ class Builder:
         """Per-lane ternary select using `v_cmp_*_e64` and `v_cndmask_b32_e64`."""
         if not isinstance(cond, LaneCond):
             raise TypeError(f"b.select() requires a LaneCond, got {type(cond).__name__}")
+        is_fp = _is_float_like(true_val) or _is_float_like(false_val)
+        is_signed = _is_signed_like(true_val) or _is_signed_like(false_val)
+        dtype = "f32" if is_fp else ("i32" if is_signed else "u32")
+        if is_fp:
+            if isinstance(true_val, int) and not isinstance(true_val, bool):
+                true_val = float(true_val)
+            if isinstance(false_val, int) and not isinstance(false_val, bool):
+                false_val = float(false_val)
         if dst is None:
-            dtype = "f32" if (_is_float_like(true_val) or _is_float_like(false_val)) else "u32"
             dst = self._tmp("V", dtype=dtype)
         self._emit_vcmp(cond)
-        self.emit("v_cndmask_b32_e64", dsts=[dst], srcs=[false_val, true_val, "vcc"])
+        # `vcc` already consumes the constant bus on `v_cndmask_b32_e64`, so any SGPR or
+        # non-inline literal data operand must be materialized in a VGPR first.
+        f_op = false_val
+        t_op = true_val
+        if (isinstance(f_op, (int, float)) and not _is_inline_const(f_op, is_fp=is_fp)) or _is_sgpr_like(f_op):
+            f_op = _materialize_v(self, f_op, dtype=dtype)
+        if (isinstance(t_op, (int, float)) and not _is_inline_const(t_op, is_fp=is_fp)) or _is_sgpr_like(t_op):
+            t_op = _materialize_v(self, t_op, dtype=dtype)
+        self.emit("v_cndmask_b32_e64", dsts=[dst], srcs=[f_op, t_op, "vcc"])
         return dst
 
     def setprio(self, level: int) -> None:
@@ -917,13 +1032,20 @@ class Builder:
         comment: str | None = None,
     ) -> None:
         """Emits `ds_read2_b32` or `ds_read2_b64` with LDS region tracking."""
-        op = {32: "ds_read2_b32", 64: "ds_read2_b64"}[width]
-        mods: list[dict[str, Any]] = []
-        if offset0:
-            mods.append({"KeyVal": {"key": "offset0", "value": str(offset0)}})
-        if offset1:
-            mods.append({"KeyVal": {"key": "offset1", "value": str(offset1)}})
-        self.emit(op, dsts=[dst], srcs=[vaddr], mods=mods, lds_access=region.read(byte_range), comment=comment)
+        from mica.ops import O
+
+        self.emit(
+            O.ds_read2(
+                dst,
+                vaddr,
+                region,
+                width=width,
+                offset0=offset0,
+                offset1=offset1,
+                byte_range=byte_range,
+                comment=comment,
+            )
+        )
 
     def ds_write2(
         self,
@@ -939,19 +1061,20 @@ class Builder:
         comment: str | None = None,
     ) -> None:
         """Emits `ds_write2_b32` or `ds_write2_b64` with LDS region tracking."""
-        op = {32: "ds_write2_b32", 64: "ds_write2_b64"}[width]
-        mods: list[dict[str, Any]] = []
-        if offset0:
-            mods.append({"KeyVal": {"key": "offset0", "value": str(offset0)}})
-        if offset1:
-            mods.append({"KeyVal": {"key": "offset1", "value": str(offset1)}})
+        from mica.ops import O
+
         self.emit(
-            op,
-            srcs=[vaddr, data0, data1],
-            mods=mods,
-            lds_access=region.write(byte_range),
-            comment=comment,
-            store_order=True,
+            O.ds_write2(
+                vaddr,
+                data0,
+                data1,
+                region,
+                width=width,
+                offset0=offset0,
+                offset1=offset1,
+                byte_range=byte_range,
+                comment=comment,
+            )
         )
 
     def mfma(
