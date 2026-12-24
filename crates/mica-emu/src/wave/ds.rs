@@ -99,11 +99,13 @@ impl Wave {
                 let m0 = self.m0.read()?;
                 let (df, dst) = self.vector_range(d, 1)?;
                 let mut result = [LdsWord::Value(0); 64];
+                let mut offsets = [0u32; 64];
                 if let Some(mem) = &mut self.pending {
                     mem.begin_read();
                 }
                 for lane in self.active() {
                     let byte = m0.wrapping_add((lane as u32) * 4).wrapping_add(offset);
+                    offsets[lane] = byte;
                     let index = (byte / 4) as usize;
                     if byte % 4 != 0 || index >= lds.len() {
                         return Err(format!("lane {lane}: invalid LDS addtid address {byte}"));
@@ -120,6 +122,7 @@ impl Wave {
                         },
                     };
                 }
+                report.record_lds(op, &offsets[..self.lanes], 1, self.exec);
                 for lane in self.active() {
                     let p = match result[lane] {
                         LdsWord::Value(v) => Word::Pending(v),
@@ -133,8 +136,10 @@ impl Wave {
             ("ds_write_addtid_b32", [s]) => {
                 let m0 = self.m0.read()?;
                 let (sf, src) = self.vector_range(s, 1)?;
+                let mut offsets = [0u32; 64];
                 for lane in self.active() {
                     let byte = m0.wrapping_add((lane as u32) * 4).wrapping_add(offset);
+                    offsets[lane] = byte;
                     let index = (byte / 4) as usize;
                     if byte % 4 != 0 || index >= lds.len() {
                         return Err(format!("lane {lane}: invalid LDS addtid address {byte}"));
@@ -149,11 +154,31 @@ impl Wave {
                     }
                     self.ds_writes.push((index, val));
                 }
+                report.record_lds(op, &offsets[..self.lanes], 1, self.exec);
                 return Ok(());
             }
             ("ds_append" | "ds_consume", [d]) => {
                 let (df, dst) = self.vector_range(d, 1)?;
-                let mut cur = self.m0.read()?;
+                let index = (offset / 4) as usize;
+                if offset % 4 != 0 || index >= lds.len() {
+                    return Err(format!("invalid LDS {op} address {offset}"));
+                }
+                self.check_ds(index, 1)?;
+                if let Some(mem) = &mut self.pending {
+                    mem.begin_read();
+                    mem.read(index);
+                }
+                let mut cur = match self
+                    .ds_writes
+                    .iter()
+                    .rev()
+                    .find_map(|&(k, w)| (k == index).then_some(w))
+                    .or_else(|| self.read_local(index))
+                    .or_else(|| lds[index].map(LdsWord::Value))
+                {
+                    Some(LdsWord::Value(v)) => v,
+                    _ => return Err(format!("{op} on unpublished LDS at {offset}")),
+                };
                 for lane in self.active() {
                     let val = if op == "ds_append" {
                         let old = cur;
@@ -165,7 +190,12 @@ impl Wave {
                     };
                     self.vectors(df)[dst][lane].write(Word::Pending(val))?;
                 }
-                self.m0 = Word::Ready(cur);
+                if let Some(mem) = &mut self.pending {
+                    mem.record_ds_write(index);
+                }
+                self.ds_writes.push((index, LdsWord::Value(cur)));
+                let offsets = [offset; 64];
+                report.record_lds(op, &offsets[..self.lanes], 1, self.exec);
                 self.ds_reads.push_back((dst..dst + 1, self.exec, df));
                 return Ok(());
             }
@@ -175,11 +205,13 @@ impl Wave {
                 let (f0, r0) = self.vector_range(s0, 1)?;
                 let (f1, r1) = self.vector_range(s1, 1)?;
                 let mut old_vals = [0u32; 64];
+                let mut offsets = [0u32; 64];
                 if let Some(mem) = &mut self.pending {
                     mem.begin_read();
                 }
                 for lane in self.active() {
                     let byte = self.v[addr][lane].read()?.wrapping_add(offset);
+                    offsets[lane] = byte;
                     let index = (byte / 4) as usize;
                     if byte % 4 != 0 || index >= lds.len() {
                         return Err(format!("lane {lane}: invalid LDS wrap address {byte}"));
@@ -210,6 +242,7 @@ impl Wave {
                     self.ds_writes.push((index, LdsWord::Value(next)));
                     old_vals[lane] = old;
                 }
+                report.record_lds(op, &offsets[..self.lanes], 1, self.exec);
                 for lane in self.active() {
                     self.vectors(df)[dst][lane].write(Word::Pending(old_vals[lane]))?;
                 }
@@ -221,11 +254,13 @@ impl Wave {
                 let addr = reg(a, V, 1)?;
                 let (f0, r0) = self.vector_range(s0, 2)?;
                 let mut old_vals = [[0u32; 2]; 64];
+                let mut offsets = [0u32; 64];
                 if let Some(mem) = &mut self.pending {
                     mem.begin_read();
                 }
                 for lane in self.active() {
                     let byte = self.v[addr][lane].read()?.wrapping_add(offset);
+                    offsets[lane] = byte;
                     let index = (byte / 4) as usize;
                     if byte % 8 != 0 || index + 2 > lds.len() {
                         return Err(format!("lane {lane}: invalid LDS condxchg address {byte}"));
@@ -262,6 +297,7 @@ impl Wave {
                     }
                     old_vals[lane] = [old_lo, old_hi];
                 }
+                report.record_lds(op, &offsets[..self.lanes], 2, self.exec);
                 for lane in self.active() {
                     self.vectors(df)[dst][lane].write(Word::Pending(old_vals[lane][0]))?;
                     self.vectors(df)[dst + 1][lane].write(Word::Pending(old_vals[lane][1]))?;
@@ -804,6 +840,7 @@ impl Wave {
         let addr = reg(a_op, RegFile::V, 1)?;
         let (df, dst) = self.vector_range(d_op, width as u16)?;
         let mut raw = vec![[0u32; 3]; 64];
+        let mut poison = vec![None::<u32>; 64];
         let mut offsets = [0u32; 64];
         if let Some(mem) = &mut self.pending {
             mem.begin_read();
@@ -820,39 +857,49 @@ impl Wave {
                 if let Some(mem) = &mut self.pending {
                     mem.read(idx + j);
                 }
-                let w = match self.read_local(idx + j) {
-                    Some(LdsWord::Value(v)) => v,
-                    None => lds[idx + j].unwrap_or(0),
-                    _ => 0,
+                let word = match self.read_local(idx + j) {
+                    Some(w) => w,
+                    None => match lds[idx + j] {
+                        Some(v) => LdsWord::Value(v),
+                        None => LdsWord::Unpublished(byte + (j as u32) * 4),
+                    },
                 };
-                raw[lane][j] = w;
+                match word {
+                    LdsWord::Value(v) => raw[lane][j] = v,
+                    LdsWord::Unpublished(orig) => {
+                        if poison[lane].is_none() {
+                            poison[lane] = Some(orig);
+                        }
+                    }
+                }
             }
         }
         report.record_lds(op, &offsets[..self.lanes], width, self.exec);
-        let group = 16usize;
         let elems_per_lane = (width * 32) / elem_bits;
+        let tile = elems_per_lane;
         let mut out = [[0u32; 3]; 64];
+        let mut out_poison = [None::<u32>; 64];
+        let elem_mask = (1u64 << elem_bits) - 1;
         for (lane, out_lane) in out.iter_mut().enumerate() {
             if (self.exec & (1 << lane)) == 0 || lane >= self.lanes {
                 continue;
             }
-            let base = (lane / group) * group;
-            let l_in = lane % group;
-            let src_idx = l_in / (group / elems_per_lane).max(1);
-            let dst_lane_mask = (1u64 << elem_bits) - 1;
-            for e in 0..elems_per_lane {
-                let peer = base
-                    + ((e * (group / elems_per_lane).max(1)
-                        + l_in % (group / elems_per_lane).max(1))
-                        % group);
-                let src_bit = (src_idx * elem_bits) % (width * 32);
+            let base = (lane / tile) * tile;
+            let q = lane % tile;
+            for e in 0..tile {
+                let peer = base + e;
+                if let Some(p) = poison[peer] {
+                    out_poison[lane] = Some(p);
+                    break;
+                }
+                let src_bit = q * elem_bits;
                 let sw = src_bit / 32;
                 let sshift = src_bit % 32;
                 let mut val = raw[peer][sw] >> sshift;
                 if sshift + elem_bits > 32 && sw + 1 < width {
                     val |= raw[peer][sw + 1] << (32 - sshift);
                 }
-                val &= dst_lane_mask as u32;
+                val &= elem_mask as u32;
                 let dst_bit = e * elem_bits;
                 let dw = dst_bit / 32;
                 let dshift = dst_bit % 32;
@@ -863,8 +910,14 @@ impl Wave {
             }
         }
         for lane in self.active() {
-            for (j, &w) in out[lane].iter().enumerate().take(width) {
-                self.vectors(df)[dst + j][lane].write(Word::Pending(w))?;
+            if let Some(orig) = out_poison[lane] {
+                for j in 0..width {
+                    self.vectors(df)[dst + j][lane].write(Word::PendingUnpublished(orig))?;
+                }
+            } else {
+                for (j, &w) in out[lane].iter().enumerate().take(width) {
+                    self.vectors(df)[dst + j][lane].write(Word::Pending(w))?;
+                }
             }
         }
         self.ds_reads.push_back((dst..dst + width, self.exec, df));

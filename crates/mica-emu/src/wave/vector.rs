@@ -301,7 +301,12 @@ impl Wave {
         Ok(())
     }
 
-    fn f64_src(&self, i: &ParsedInstruction, idx: usize, lane: usize) -> Result<f64, String> {
+    pub(super) fn f64_src(
+        &self,
+        i: &ParsedInstruction,
+        idx: usize,
+        lane: usize,
+    ) -> Result<f64, String> {
         let mut v = f64::from_bits(self.read_v64(&i.operands[idx], lane)?);
         if i.op_abs & (1 << idx) != 0 {
             v = v.abs();
@@ -312,8 +317,37 @@ impl Wave {
         Ok(v)
     }
 
-    fn f16_src(&self, i: &ParsedInstruction, idx: usize, lane: usize) -> Result<f32, String> {
-        let mut v = matrix::fp16(self.value(&i.operands[idx], lane)? & 0xffff);
+    fn read_f16_bits(&self, op: &Op, lane: usize) -> Result<u32, String> {
+        if let Op::Float(s) = op {
+            let v: f32 = s
+                .parse()
+                .map_err(|e: std::num::ParseFloatError| e.to_string())?;
+            return Ok(pack_f16_rne(v) & 0xffff);
+        }
+        Ok(self.value(op, lane)? & 0xffff)
+    }
+
+    pub(super) fn read_pk_f32(&self, op: &Op, lane: usize) -> Result<(f32, f32), String> {
+        if let Op::Float(s) = op {
+            let v: f32 = s
+                .parse()
+                .map_err(|e: std::num::ParseFloatError| e.to_string())?;
+            return Ok((v, v));
+        }
+        let bits = self.read_v64(op, lane)?;
+        Ok((
+            f32::from_bits(bits as u32),
+            f32::from_bits((bits >> 32) as u32),
+        ))
+    }
+
+    pub(super) fn f16_src(
+        &self,
+        i: &ParsedInstruction,
+        idx: usize,
+        lane: usize,
+    ) -> Result<f32, String> {
+        let mut v = matrix::fp16(self.read_f16_bits(&i.operands[idx], lane)?);
         if i.op_abs & (1 << idx) != 0 {
             v = v.abs();
         }
@@ -321,6 +355,41 @@ impl Wave {
             v = -v;
         }
         Ok(v)
+    }
+
+    fn fp_class_mask_f16(raw: u16) -> u32 {
+        let sign = (raw >> 15) != 0;
+        let exp = (raw >> 10) & 0x1f;
+        let mant = raw & 0x3ff;
+        if exp == 0x1f {
+            if mant == 0 {
+                if sign {
+                    1 << 2 // -inf
+                } else {
+                    1 << 9 // +inf
+                }
+            } else if (mant & 0x200) == 0 {
+                1 << 0 // signaling NaN
+            } else {
+                1 << 1 // quiet NaN
+            }
+        } else if exp == 0 {
+            if mant == 0 {
+                if sign {
+                    1 << 5 // -0
+                } else {
+                    1 << 6 // +0
+                }
+            } else if sign {
+                1 << 4 // -subnormal
+            } else {
+                1 << 7 // +subnormal
+            }
+        } else if sign {
+            1 << 3 // -normal
+        } else {
+            1 << 8 // +normal
+        }
     }
 
     fn fp_class_mask_f64(v: f64) -> u32 {
@@ -398,7 +467,7 @@ impl Wave {
     fn cmp_f64_pred(cond: &str, x: f64, y: f64) -> Result<bool, String> {
         Ok(match cond {
             "f" => false,
-            "t" => true,
+            "t" | "tru" => true,
             "eq" => x == y,
             "lt" => x < y,
             "le" => x <= y,
@@ -445,9 +514,15 @@ impl Wave {
                 let m = self.value(&i.operands[2], lane)?;
                 (Self::fp_class_mask_f32(x) & m) != 0
             } else if cond == "class_f16" {
-                let x = self.f16_src(i, 1, lane)?;
+                let mut raw = self.read_f16_bits(&i.operands[1], lane)? as u16;
+                if i.op_abs & (1 << 1) != 0 {
+                    raw &= 0x7fff;
+                }
+                if i.op_neg & (1 << 1) != 0 {
+                    raw ^= 0x8000;
+                }
                 let m = self.value(&i.operands[2], lane)?;
-                (Self::fp_class_mask_f32(x) & m) != 0
+                (Self::fp_class_mask_f16(raw) & m) != 0
             } else if cond == "class_f64" {
                 let x = self.f64_src(i, 1, lane)?;
                 let m = self.value(&i.operands[2], lane)?;
@@ -502,6 +577,8 @@ impl Wave {
                     "le" => x <= y,
                     "gt" => x > y,
                     "ge" => x >= y,
+                    "f" => false,
+                    "t" => true,
                     _ => return Err("unsupported compare".into()),
                 }
             } else if let Some(pred) = cond.strip_suffix("_i16") {
@@ -514,6 +591,8 @@ impl Wave {
                     "le" => x <= y,
                     "gt" => x > y,
                     "ge" => x >= y,
+                    "f" => false,
+                    "t" => true,
                     _ => return Err("unsupported compare".into()),
                 }
             } else {

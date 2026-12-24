@@ -504,6 +504,19 @@ fn decode_smem(
         .get(Family::Smem, op)
         .ok_or_else(|| CodecError::new(Some(off), format!("unknown SMEM opcode {op:#x}")))?;
 
+    let is_buf_smem = entry.mnem.starts_with("s_buffer_") || entry.mnem.contains("_buffer");
+    let fmt_smem_off = |raw: u32| -> String {
+        if is_buf_smem {
+            format!("{raw:#x}")
+        } else {
+            let signed = ((raw as i32) << 11) >> 11;
+            if signed < 0 {
+                format!("-{:#x}", signed.unsigned_abs())
+            } else {
+                format!("{signed:#x}")
+            }
+        }
+    };
     let mut parts = Vec::with_capacity(entry.ops.len());
     for o in &entry.ops {
         match o.field.as_str() {
@@ -517,7 +530,7 @@ fn decode_smem(
             "sbase" => parts.push(fmt_reg('s', sbase, o.dwords)),
             "soffset" => {
                 if imm && !soffset_en {
-                    parts.push(format!("{offset21:#x}"));
+                    parts.push(fmt_smem_off(offset21));
                 } else if !imm {
                     parts.push(fmt_sdst((offset21 & 0x7F) as u8, 1));
                 } else {
@@ -529,7 +542,7 @@ fn decode_smem(
     }
     let mut text = join_mnem(&entry.mnem, &parts);
     if imm && soffset_en && offset21 != 0 {
-        text.push_str(&format!(" offset:{offset21:#x}"));
+        text.push_str(&format!(" offset:{}", fmt_smem_off(offset21)));
     }
     if glc {
         text.push_str(" glc");
@@ -709,7 +722,7 @@ fn decode_vop2(
     let mut size = 4usize;
     let mut suffix_mods = String::new();
     let mut parts = Vec::with_capacity(entry.ops.len());
-    let mut lit_already_read = false;
+    let mut saved_lit: Option<u32> = None;
 
     let mut dpp_word = None;
     let mut sdwa_word = None;
@@ -778,7 +791,7 @@ fn decode_vop2(
                     suffix_mods = fmt_sdwa_mods(sdwa, false);
                 } else {
                     if src0 == 255 {
-                        lit_already_read = true;
+                        saved_lit = Some(read_u32(bytes, off + size)?);
                     }
                     let (ns, txt) = decode_vsrc9(bytes, off, src0, o.dwords, false, size)?;
                     size = ns;
@@ -786,17 +799,27 @@ fn decode_vop2(
                 }
             }
             "simm32" => {
-                let lit = read_u32(bytes, off + size)?;
-                size += 4;
-                lit_already_read = true;
+                let lit = if let Some(prev) = saved_lit {
+                    prev
+                } else {
+                    let v = read_u32(bytes, off + size)?;
+                    size += 4;
+                    saved_lit = Some(v);
+                    v
+                };
                 parts.push(format!("{lit:#x}"));
             }
             _ => {}
         }
     }
-    if entry.lit && !lit_already_read {
-        let lit = read_u32(bytes, off + size)?;
-        size += 4;
+    if entry.lit && !entry.ops.iter().any(|o| o.field == "simm32") {
+        let lit = if let Some(prev) = saved_lit {
+            prev
+        } else {
+            let v = read_u32(bytes, off + size)?;
+            size += 4;
+            v
+        };
         parts.push(format!("{lit:#x}"));
     }
     if entry.mnem == "v_cndmask_b32" {
@@ -1169,7 +1192,9 @@ fn decode_ds(
         }
     }
     let mut text = join_mnem(&entry.mnem, &parts);
-    let is_two_offset = entry.mnem.contains("read2") || entry.mnem.contains("write2");
+    let is_two_offset = entry.mnem.contains("read2")
+        || entry.mnem.contains("write2")
+        || entry.mnem.contains("wrxchg2");
     if is_two_offset {
         if offset0 != 0 {
             text.push_str(&format!(" offset0:{offset0}"));
@@ -1278,6 +1303,7 @@ fn decode_mtbuf(
     let vaddr = w1 & 0xFF;
     let vdata = (w1 >> 8) & 0xFF;
     let srsrc = ((w1 >> 16) & 0x1F) * 4;
+    let sc1 = ((w1 >> 21) & 1) != 0;
     let nt = ((w1 >> 22) & 1) != 0;
     let acc = ((w1 >> 23) & 1) != 0;
     let soffset = ((w1 >> 24) & 0xFF) as u8;
@@ -1318,6 +1344,9 @@ fn decode_mtbuf(
     }
     if sc0 {
         text.push_str(" sc0");
+    }
+    if sc1 {
+        text.push_str(" sc1");
     }
     if nt {
         text.push_str(" nt");

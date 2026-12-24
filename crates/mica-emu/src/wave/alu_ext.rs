@@ -839,20 +839,8 @@ impl Wave {
                     let r = match op {
                         "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_min_f16"
                         | "v_max_f16" => {
-                            let mut xf = matrix::fp16(x & 0xffff);
-                            let mut yf = matrix::fp16(y & 0xffff);
-                            if i.op_abs & 2 != 0 {
-                                xf = xf.abs();
-                            }
-                            if i.op_neg & 2 != 0 {
-                                xf = -xf;
-                            }
-                            if i.op_abs & 4 != 0 {
-                                yf = yf.abs();
-                            }
-                            if i.op_neg & 4 != 0 {
-                                yf = -yf;
-                            }
+                            let xf = self.f16_src(i, 1, lane)?;
+                            let yf = self.f16_src(i, 2, lane)?;
                             let z = match op {
                                 "v_add_f16" => xf + yf,
                                 "v_sub_f16" => xf - yf,
@@ -874,30 +862,12 @@ impl Wave {
                     self.v[d][lane].write(Word::Ready(r))?;
                 }
             }
-            ("v_fma_f16", [dst, a, b, c]) => {
+            ("v_fma_f16", [dst, _, _, _]) => {
                 let d = reg(dst, RegFile::V, 1)?;
                 for lane in self.active() {
-                    let mut x = matrix::fp16(self.value(a, lane)? & 0xffff);
-                    let mut y = matrix::fp16(self.value(b, lane)? & 0xffff);
-                    let mut z = matrix::fp16(self.value(c, lane)? & 0xffff);
-                    if i.op_abs & 2 != 0 {
-                        x = x.abs();
-                    }
-                    if i.op_neg & 2 != 0 {
-                        x = -x;
-                    }
-                    if i.op_abs & 4 != 0 {
-                        y = y.abs();
-                    }
-                    if i.op_neg & 4 != 0 {
-                        y = -y;
-                    }
-                    if i.op_abs & 8 != 0 {
-                        z = z.abs();
-                    }
-                    if i.op_neg & 8 != 0 {
-                        z = -z;
-                    }
+                    let x = self.f16_src(i, 1, lane)?;
+                    let y = self.f16_src(i, 2, lane)?;
+                    let z = self.f16_src(i, 3, lane)?;
                     let r = vector::pack_f16_rne(clamp_f32(x.mul_add(y, z), do_clamp));
                     self.v[d][lane].write(Word::Ready(r))?;
                 }

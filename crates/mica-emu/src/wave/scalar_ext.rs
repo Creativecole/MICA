@@ -5,6 +5,29 @@ use super::{reg, ParsedInstruction, ParsedMod, RegFile, Report, Wave, Word};
 use crate::mem::MemSpace;
 use crate::{PRIVATE_APERTURE_HI, SHARED_APERTURE_HI};
 
+pub(super) fn parse_smem_offset_mod(i: &ParsedInstruction) -> Result<i64, String> {
+    for m in &i.mods {
+        if let ParsedMod::KeyValue { key, value } = m {
+            if key == "offset" {
+                let (neg, rest) = if let Some(r) = value.strip_prefix('-') {
+                    (true, r)
+                } else {
+                    (false, value.as_str())
+                };
+                let mag =
+                    if let Some(h) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+                        i64::from_str_radix(h, 16)
+                    } else {
+                        rest.parse::<i64>()
+                    }
+                    .map_err(|_| format!("invalid SMEM offset modifier {value}"))?;
+                return Ok(if neg { -mag } else { mag });
+            }
+        }
+    }
+    Ok(0)
+}
+
 fn parse_hwreg(op: &super::Op) -> Result<(u32, u32, u32), String> {
     // Returns (id, offset, size_bits).
     let raw = match op {
@@ -51,7 +74,7 @@ impl Wave {
             2 => self.status_reg,  // HW_REG_STATUS
             3 => self.trapsts_reg, // HW_REG_TRAPSTS
             4 => self.hw_id_reg,   // HW_REG_HW_ID
-            16 => (PRIVATE_APERTURE_HI & 0xffff) | ((SHARED_APERTURE_HI & 0xffff) << 16), // SH_MEM_BASES
+            15 => (PRIVATE_APERTURE_HI >> 16) | (SHARED_APERTURE_HI & 0xffff_0000), // HW_REG_SH_MEM_BASES (id=15)
             _ => 0,
         }
     }
@@ -85,29 +108,26 @@ impl Wave {
 
         // 2. Remaining SOPP / cache / wave-control no-ops & halts.
         match (op, i.operands.as_slice()) {
-            ("s_icache_inv" | "s_wakeup" | "s_set_valu_coexec_mode" | "s_cbranch_join", _)
+            ("s_icache_inv" | "s_wakeup" | "s_set_valu_coexec_mode", _)
             | (
-                "s_incperflevel"
-                | "s_decperflevel"
-                | "s_ttracedata"
-                | "s_setvskip"
-                | "s_sendmsg"
-                | "s_cbranch_cdbgsys"
-                | "s_cbranch_cdbgsys_and_user"
-                | "s_cbranch_cdbgsys_or_user"
-                | "s_cbranch_cdbguser",
+                "s_incperflevel" | "s_decperflevel" | "s_ttracedata" | "s_setvskip" | "s_sendmsg",
                 _,
             ) => return Ok(true),
-            (
-                "s_endpgm_saved"
-                | "s_endpgm_ordered_ps_done"
-                | "s_sendmsghalt"
-                | "s_sethalt"
-                | "s_setkill",
-                _,
-            ) => {
+            ("s_endpgm_saved" | "s_endpgm_ordered_ps_done" | "s_sendmsghalt", _) => {
                 self.halted = true;
                 self.retire_vm(0, buffers);
+                return Ok(true);
+            }
+            ("s_sethalt" | "s_setkill", ops) => {
+                let imm = ops
+                    .first()
+                    .map(|o| self.scalar(o))
+                    .transpose()?
+                    .unwrap_or(1);
+                if (imm & 1) != 0 {
+                    self.halted = true;
+                    self.retire_vm(0, buffers);
+                }
                 return Ok(true);
             }
             (
@@ -153,12 +173,22 @@ impl Wave {
             let index = u64::from(base_hi & 0xffff)
                 .checked_sub(2)
                 .ok_or("invalid scalar buffer pointer")? as usize;
-            let offset = self.scalar(off)? as usize;
+            let base_off = match off {
+                super::Op::Int(v) => *v,
+                _ => i64::from(self.scalar(off)?),
+            };
+            let eff_off = base_off.wrapping_add(parse_smem_offset_mod(i)?);
+            if eff_off < 0 {
+                return Err("negative scalar buffer store offset".into());
+            }
+            let offset = eff_off as usize;
             for j in 0..usize::from(n) {
                 let pos = offset + j * 4;
                 if pos + 4 <= size {
                     let val = self.s[s + j].read()?;
-                    let _ = buffers.write_bytes(index, base_lo as usize + pos, &val.to_le_bytes());
+                    if !buffers.write_bytes(index, base_lo as usize + pos, &val.to_le_bytes()) {
+                        return Err("scalar buffer store out of bounds".into());
+                    }
                     report.stores += 1;
                 }
             }
@@ -178,8 +208,16 @@ impl Wave {
             };
             let d = reg(data_op, S, n)?;
             let ptr = self.pair(reg(base_op, S, 2)?)?;
-            let off = self.scalar(off_op)? as usize;
-            let start = (ptr as u32 as usize).wrapping_add(off);
+            let base_off = match off_op {
+                super::Op::Int(v) => *v,
+                _ => i64::from(self.scalar(off_op)?),
+            };
+            let eff_off = base_off.wrapping_add(parse_smem_offset_mod(i)?);
+            let start_i = i64::from(ptr as u32).wrapping_add(eff_off);
+            if start_i < 0 {
+                return Err(format!("scalar scratch OOB at {start_i}"));
+            }
+            let start = start_i as usize;
             let mem = self
                 .scratch
                 .get_mut(0)
@@ -337,13 +375,20 @@ impl Wave {
             ) => {
                 let old = self.exec;
                 let x = self.read_sgpr64(src)?;
-                self.exec = match op {
+                let next = match op {
                     "s_andn1_saveexec_b64" | "s_andn1_wrexec_b64" => !x & old,
                     "s_orn1_saveexec_b64" => !x | old,
                     _ => x & !old,
                 };
-                self.scc = Some(self.exec != 0);
-                self.write_sgpr64(dst, old)?;
+                self.exec = next;
+                self.scc = Some(next != 0);
+                // *_wrexec_b64 writes the NEW exec to dst; *_saveexec_b64 saves the OLD exec.
+                let dst_val = if op.ends_with("_wrexec_b64") {
+                    next
+                } else {
+                    old
+                };
+                self.write_sgpr64(dst, dst_val)?;
             }
             ("s_movrels_b32", [dst, src]) => {
                 let base = reg(src, S, 1)?;
@@ -374,20 +419,30 @@ impl Wave {
             ("s_movreld_b64", [dst, src]) => {
                 let base = reg(dst, S, 2)?;
                 let idx = base + (self.m0.read()? as usize);
+                if idx + 1 >= self.s.len() {
+                    return Err("s_movreld_b64 index OOB".into());
+                }
                 let v = self.read_sgpr64(src)?;
-                self.s
-                    .get_mut(idx)
-                    .ok_or("s_movreld_b64 index OOB")?
-                    .write(Word::Ready(v as u32))?;
-                self.s
-                    .get_mut(idx + 1)
-                    .ok_or("s_movreld_b64 index OOB")?
-                    .write(Word::Ready((v >> 32) as u32))?;
+                self.s[idx].write(Word::Ready(v as u32))?;
+                self.s[idx + 1].write(Word::Ready((v >> 32) as u32))?;
             }
             ("s_set_gpr_idx_idx", [src]) => {
                 let idx = (self.scalar(src)? & 0xff) as u8;
-                let mode = self.gpr_idx.map_or(0, |(_, m)| m);
-                self.gpr_idx = Some((idx, mode));
+                let cur_m0 = match self.m0 {
+                    Word::Ready(v) => v,
+                    _ => 0,
+                };
+                self.m0 = Word::Ready((cur_m0 & !0xff) | u32::from(idx));
+                if let Some((slot, _)) = &mut self.gpr_idx {
+                    *slot = idx;
+                }
+            }
+            ("s_set_gpr_idx_mode", [src]) => {
+                let mode = (self.scalar(src)? & 0xf) as u8;
+                self.gpr_idx_mode = mode;
+                if let Some((_, m)) = &mut self.gpr_idx {
+                    *m = mode;
+                }
             }
             _ => return Ok(false),
         }
@@ -415,42 +470,44 @@ impl Wave {
             return Err("invalid SMEM atomic operands".into());
         };
         let d = reg(data_op, RegFile::S, data_dw)?;
-        let imm_mod = i
-            .mods
-            .iter()
-            .find_map(|m| {
-                if let ParsedMod::KeyValue { key, value } = m {
-                    if key == "offset" {
-                        return value
-                            .strip_prefix("0x")
-                            .or_else(|| value.strip_prefix("0X"))
-                            .map_or_else(
-                                || value.parse::<usize>().ok(),
-                                |h| usize::from_str_radix(h, 16).ok(),
-                            );
-                    }
-                }
-                None
-            })
-            .unwrap_or(0);
-        let off = (self.scalar(off_op)? as usize).wrapping_add(imm_mod);
-        let (index, start) = if is_buf {
+        let base_off = match off_op {
+            super::Op::Int(v) => *v,
+            _ => i64::from(self.scalar(off_op)?),
+        };
+        let eff_off = base_off.wrapping_add(parse_smem_offset_mod(i)?);
+        let bytes = if is_64 { 8 } else { 4 };
+        let (index, start, oob) = if is_buf {
             let r = reg(base_op, RegFile::S, 4)?;
             let lo = self.s[r].read()?;
             let hi = self.s[r + 1].read()?;
+            let size = self.s[r + 2].read()? as u64;
             let idx = u64::from(hi & 0xffff)
                 .checked_sub(2)
                 .ok_or("invalid scalar buffer pointer")? as usize;
-            (idx, (lo as usize).wrapping_add(off))
+            let is_oob = eff_off < 0 || (eff_off as u64).saturating_add(bytes as u64) > size;
+            (
+                idx,
+                (lo as usize).wrapping_add(eff_off.max(0) as usize),
+                is_oob,
+            )
         } else {
             let ptr = self.pair(reg(base_op, RegFile::S, 2)?)?;
-            let eff = ptr.wrapping_add(off as u64);
+            let eff = ptr
+                .checked_add_signed(eff_off)
+                .ok_or("SMEM atomic address overflow")?;
             let idx = (eff >> 32)
                 .checked_sub(2)
                 .ok_or("invalid SMEM atomic pointer")? as usize;
-            (idx, eff as u32 as usize)
+            (idx, eff as u32 as usize, false)
         };
-        let bytes = if is_64 { 8 } else { 4 };
+        if oob {
+            if use_rtn {
+                for j in 0..usize::from(out_dw) {
+                    self.s[d + j].write(Word::Pending(0))?;
+                }
+            }
+            return Ok(());
+        }
         if start % bytes != 0 || !buffers.can_access(index, start, bytes) {
             return Err(format!("invalid SMEM atomic address {start}"));
         }

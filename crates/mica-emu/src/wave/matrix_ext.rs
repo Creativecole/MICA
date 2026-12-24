@@ -68,7 +68,7 @@ pub(super) fn bf6_decode(v: u32) -> f32 {
 pub(super) fn fp4_encode_rne(x: f32) -> u32 {
     let sign = u32::from(x.is_sign_negative()) << 3;
     let a = x.abs();
-    if a.is_nan() || a >= 5.0 {
+    if a.is_nan() || a > 5.0 {
         return sign | 7;
     }
     const LUT: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
@@ -89,6 +89,9 @@ pub(super) fn fp4_encode_rne(x: f32) -> u32 {
 pub(super) fn fp6_encode_rne(x: f32, is_bf6: bool) -> u32 {
     let sign = u32::from(x.is_sign_negative()) << 5;
     let a = x.abs();
+    if a.is_nan() || a.is_infinite() {
+        return sign | 31;
+    }
     let mut best = 0u32;
     let mut best_d = f32::INFINITY;
     for code in 0..32u32 {
@@ -103,10 +106,16 @@ pub(super) fn fp6_encode_rne(x: f32, is_bf6: bool) -> u32 {
             best = code;
         }
     }
-    if a.is_nan() {
-        sign | 31
-    } else {
-        sign | best
+    sign | best
+}
+
+fn bcast_b_lane(lane: usize, blgp: usize) -> usize {
+    match blgp {
+        1 => lane & 31,
+        2 => (lane & 31) | 32,
+        3 => (lane + 16) & 63,
+        4..=7 => (lane & 15) | ((blgp - 4) * 16),
+        _ => lane,
     }
 }
 
@@ -142,6 +151,26 @@ impl Wave {
             _ => {
                 let (f, r) = self.vector_range(op, width)?;
                 self.read_reg_lane(f, r + idx, lane)
+            }
+        }
+    }
+
+    #[inline]
+    fn read_acc_f64(
+        &self,
+        op: &Op,
+        dw_idx: usize,
+        lane: usize,
+        width_dwords: u16,
+    ) -> Result<f64, String> {
+        match op {
+            Op::Int(0) => Ok(0.0),
+            Op::Float(s) => s.parse::<f64>().map_err(|e| e.to_string()),
+            _ => {
+                let (f, r) = self.vector_range(op, width_dwords)?;
+                let lo = self.read_reg_lane(f, r + dw_idx, lane)?;
+                let hi = self.read_reg_lane(f, r + dw_idx + 1, lane)?;
+                Ok(f64::from_bits(u64::from(lo) | (u64::from(hi) << 32)))
             }
         }
     }
@@ -250,7 +279,7 @@ impl Wave {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
     fn mfma_f32_blocks(
         &mut self,
         n: usize,
@@ -294,13 +323,12 @@ impl Wave {
         let mut out = vec![[0u32; 64]; width];
         for blk in 0..blocks {
             let ba = bcast_a(blk).min(blocks - 1);
-            let bb = bcast_b(blk).min(blocks - 1);
             let mut a_mat = vec![vec![0.0f32; k]; n];
             let mut b_mat = vec![vec![0.0f32; k]; n];
             for row in 0..n {
                 for g in 0..k_groups {
                     let la = ba * lanes_per_blk + g * n + row;
-                    let lb = bb * lanes_per_blk + g * n + row;
+                    let lb = bcast_b_lane(blk * lanes_per_blk + g * n + row, blgp);
                     for e in 0..elems_per_lane {
                         let kk = g * elems_per_lane + e;
                         let mut av = f32::from_bits(self.read_reg_lane(af, ar + e, la)?);
@@ -314,27 +342,44 @@ impl Wave {
                     }
                 }
             }
-            for lane in 0..lanes_per_blk {
-                let col = lane % n;
-                let row_group = lane / n;
-                let per_blk_dw = width / blocks;
-                for j in 0..per_blk_dw {
-                    let row = (j / 4) * 4 * k_groups + row_group * 4 + (j % 4);
-                    let reg_idx = blk * per_blk_dw + j;
+            if n == 4 {
+                for lane in 0..lanes_per_blk {
                     let g_lane = blk * lanes_per_blk + lane;
-                    let mut acc =
-                        f32::from_bits(self.read_acc_word(c, reg_idx, g_lane, width as u16)?);
-                    for kk in 0..k {
-                        acc = a_mat[row % n][kk].mul_add(b_mat[col][kk], acc);
+                    let col = lane % n;
+                    for j in 0..width {
+                        let row = j % n;
+                        let mut acc =
+                            f32::from_bits(self.read_acc_word(c, j, g_lane, width as u16)?);
+                        for kk in 0..k {
+                            acc = a_mat[row][kk].mul_add(b_mat[col][kk], acc);
+                        }
+                        out[j][g_lane] = acc.to_bits();
                     }
-                    out[reg_idx][g_lane] = acc.to_bits();
+                }
+            } else {
+                let per_blk_dw = (n * n) / 64;
+                let out_groups = 64 / n;
+                for g_lane in 0..64usize {
+                    let col = g_lane % n;
+                    let row_group = g_lane / n;
+                    for j in 0..per_blk_dw {
+                        let row = (j / 4) * 4 * out_groups + row_group * 4 + (j % 4);
+                        let reg_idx = blk * per_blk_dw + j;
+                        let mut acc =
+                            f32::from_bits(self.read_acc_word(c, reg_idx, g_lane, width as u16)?);
+                        for kk in 0..k {
+                            acc = a_mat[row % n][kk].mul_add(b_mat[col][kk], acc);
+                        }
+                        out[reg_idx][g_lane] = acc.to_bits();
+                    }
                 }
             }
         }
+        let _ = bcast_b;
         self.write_mfma_out(df, dst, width, &out)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
     fn mfma_f16_blocks(
         &mut self,
         n: usize,
@@ -374,15 +419,13 @@ impl Wave {
             }
         };
         let mut out = vec![[0u32; 64]; width];
-        let per_blk_dw = width / blocks;
         for blk in 0..blocks {
             let ba = bcast_a(blk).min(blocks - 1);
-            let bb = bcast_b(blk).min(blocks - 1);
             let mut a_mat = vec![vec![0.0f32; k]; n];
             let mut b_mat = vec![vec![0.0f32; k]; n];
             for row in 0..n {
                 let la = ba * lanes_per_blk + row;
-                let lb = bb * lanes_per_blk + row;
+                let lb = bcast_b_lane(blk * lanes_per_blk + row, blgp);
                 for kk in 0..k {
                     let aw = self.read_reg_lane(af, ar + kk / 2, la)?;
                     let bw = self.read_reg_lane(bf, br + kk / 2, lb)?;
@@ -391,21 +434,40 @@ impl Wave {
                     b_mat[row][kk] = dec((bw >> sh) & 0xffff);
                 }
             }
-            for lane in 0..lanes_per_blk {
-                let col = lane % n;
-                for j in 0..per_blk_dw {
-                    let row = ((j / 4) * 4 * (lanes_per_blk / n) + (lane / n) * 4 + (j % 4)) % n;
-                    let reg_idx = blk * per_blk_dw + j;
+            if n == 4 {
+                for lane in 0..lanes_per_blk {
                     let g_lane = blk * lanes_per_blk + lane;
-                    let mut acc =
-                        f32::from_bits(self.read_acc_word(c, reg_idx, g_lane, width as u16)?);
-                    for kk in 0..k {
-                        acc = a_mat[row][kk].mul_add(b_mat[col][kk], acc);
+                    let col = lane % n;
+                    for j in 0..width {
+                        let row = j % n;
+                        let mut acc =
+                            f32::from_bits(self.read_acc_word(c, j, g_lane, width as u16)?);
+                        for kk in 0..k {
+                            acc = a_mat[row][kk].mul_add(b_mat[col][kk], acc);
+                        }
+                        out[j][g_lane] = acc.to_bits();
                     }
-                    out[reg_idx][g_lane] = acc.to_bits();
+                }
+            } else {
+                let per_blk_dw = (n * n) / 64;
+                let out_groups = 64 / n;
+                for g_lane in 0..64usize {
+                    let col = g_lane % n;
+                    let row_group = g_lane / n;
+                    for j in 0..per_blk_dw {
+                        let row = ((j / 4) * 4 * out_groups + row_group * 4 + (j % 4)) % n;
+                        let reg_idx = blk * per_blk_dw + j;
+                        let mut acc =
+                            f32::from_bits(self.read_acc_word(c, reg_idx, g_lane, width as u16)?);
+                        for kk in 0..k {
+                            acc = a_mat[row][kk].mul_add(b_mat[col][kk], acc);
+                        }
+                        out[reg_idx][g_lane] = acc.to_bits();
+                    }
                 }
             }
         }
+        let _ = bcast_b;
         self.write_mfma_out(df, dst, width, &out)
     }
 
@@ -428,7 +490,6 @@ impl Wave {
         let k = 4usize;
         let k_groups = lanes_per_blk / n;
         let mut out = vec![[0u32; 64]; width_dwords];
-        let per_blk_e = elems_per_lane / blocks.max(1);
         for blk in 0..blocks {
             let mut a_mat = vec![vec![0.0f64; k]; n];
             let mut b_mat = vec![vec![0.0f64; k]; n];
@@ -444,28 +505,42 @@ impl Wave {
                     b_mat[row][g] = f64::from_bits(u64::from(blo) | (u64::from(bhi) << 32));
                 }
             }
-            for lane in 0..lanes_per_blk {
-                let col = lane % n;
-                let g_lane = blk * lanes_per_blk + lane;
-                for j in 0..per_blk_e {
-                    let row = (j * k_groups + (lane / n)) % n;
-                    let dw_idx = (blk * per_blk_e + j) * 2;
-                    let lo = self.read_acc_word(c, dw_idx, g_lane, width_dwords as u16)?;
-                    let hi = self.read_acc_word(c, dw_idx + 1, g_lane, width_dwords as u16)?;
-                    let mut acc = f64::from_bits(u64::from(lo) | (u64::from(hi) << 32));
+            if n == 4 {
+                for lane in 0..lanes_per_blk {
+                    let g_lane = blk * lanes_per_blk + lane;
+                    let col = lane % n;
+                    let row = lane / n;
+                    let mut acc = self.read_acc_f64(c, 0, g_lane, width_dwords as u16)?;
                     for kk in 0..k {
                         acc = a_mat[row][kk].mul_add(b_mat[col][kk], acc);
                     }
                     let bits = acc.to_bits();
-                    out[dw_idx][g_lane] = bits as u32;
-                    out[dw_idx + 1][g_lane] = (bits >> 32) as u32;
+                    out[0][g_lane] = bits as u32;
+                    out[1][g_lane] = (bits >> 32) as u32;
+                }
+            } else {
+                let per_blk_e = elems_per_lane / blocks.max(1);
+                for lane in 0..lanes_per_blk {
+                    let col = lane % n;
+                    let g_lane = blk * lanes_per_blk + lane;
+                    for j in 0..per_blk_e {
+                        let row = (j * k_groups + (lane / n)) % n;
+                        let dw_idx = (blk * per_blk_e + j) * 2;
+                        let mut acc = self.read_acc_f64(c, dw_idx, g_lane, width_dwords as u16)?;
+                        for kk in 0..k {
+                            acc = a_mat[row][kk].mul_add(b_mat[col][kk], acc);
+                        }
+                        let bits = acc.to_bits();
+                        out[dw_idx][g_lane] = bits as u32;
+                        out[dw_idx + 1][g_lane] = (bits >> 32) as u32;
+                    }
                 }
             }
         }
         self.write_mfma_out(df, dst, width_dwords, &out)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
     fn mfma_i8(
         &mut self,
         n: usize,
@@ -506,16 +581,14 @@ impl Wave {
             }
         };
         let mut out = vec![[0u32; 64]; width];
-        let per_blk_dw = width / blocks;
         for blk in 0..blocks {
             let ba = bcast_a(blk).min(blocks - 1);
-            let bb = bcast_b(blk).min(blocks - 1);
             let mut a_mat = vec![vec![0i32; k]; n];
             let mut b_mat = vec![vec![0i32; k]; n];
             for row in 0..n {
                 for g in 0..k_groups {
                     let la = ba * lanes_per_blk + g * n + row;
-                    let lb = bb * lanes_per_blk + g * n + row;
+                    let lb = bcast_b_lane(blk * lanes_per_blk + g * n + row, blgp);
                     for e in 0..elems_per_lane {
                         let kk = g * elems_per_lane + e;
                         if kk >= k {
@@ -528,20 +601,38 @@ impl Wave {
                     }
                 }
             }
-            for lane in 0..lanes_per_blk {
-                let col = lane % n;
-                let g_lane = blk * lanes_per_blk + lane;
-                for j in 0..per_blk_dw {
-                    let row = ((j / 4) * 4 * k_groups + (lane / n) * 4 + (j % 4)) % n;
-                    let reg_idx = blk * per_blk_dw + j;
-                    let mut acc = self.read_acc_word(c, reg_idx, g_lane, width as u16)? as i32;
-                    for kk in 0..k {
-                        acc = acc.wrapping_add(a_mat[row][kk].wrapping_mul(b_mat[col][kk]));
+            if n == 4 {
+                for lane in 0..lanes_per_blk {
+                    let g_lane = blk * lanes_per_blk + lane;
+                    let col = lane % n;
+                    for j in 0..width {
+                        let row = j % n;
+                        let mut acc = self.read_acc_word(c, j, g_lane, width as u16)? as i32;
+                        for kk in 0..k {
+                            acc = acc.wrapping_add(a_mat[row][kk].wrapping_mul(b_mat[col][kk]));
+                        }
+                        out[j][g_lane] = acc as u32;
                     }
-                    out[reg_idx][g_lane] = acc as u32;
+                }
+            } else {
+                let per_blk_dw = (n * n) / 64;
+                let out_groups = 64 / n;
+                for g_lane in 0..64usize {
+                    let col = g_lane % n;
+                    let row_group = g_lane / n;
+                    for j in 0..per_blk_dw {
+                        let row = ((j / 4) * 4 * out_groups + row_group * 4 + (j % 4)) % n;
+                        let reg_idx = blk * per_blk_dw + j;
+                        let mut acc = self.read_acc_word(c, reg_idx, g_lane, width as u16)? as i32;
+                        for kk in 0..k {
+                            acc = acc.wrapping_add(a_mat[row][kk].wrapping_mul(b_mat[col][kk]));
+                        }
+                        out[reg_idx][g_lane] = acc as u32;
+                    }
                 }
             }
         }
+        let _ = bcast_b;
         self.write_mfma_out(df, dst, width, &out)
     }
 
@@ -582,10 +673,17 @@ impl Wave {
         let (idxf, idxr) = self.vector_range(idx_op, 1)?;
         let cbsz = parse_mfma_mod(i, "cbsz");
         let abid = parse_mfma_mod(i, "abid");
-        let idx_shift_base = (cbsz & 1) * 16 + (abid & 3) * 4;
         let k_groups = 64 / n;
         let a_per_lane = k / (2 * k_groups);
         let b_per_lane = k / k_groups;
+        let pairs_per_lane = (a_per_lane / 2).max(1);
+        let bits_per_lane = pairs_per_lane * 4;
+        // CDNA 3/4: cbsz != 0 selects index set 0; cbsz == 0 selects set via abid.
+        let idx_shift_base = if cbsz != 0 || bits_per_lane >= 32 {
+            0
+        } else {
+            (abid * bits_per_lane) & 31
+        };
         let aligned = self.target == mica_isa::Target::Gfx942;
 
         let dec_elem = |word: u32, pos: usize, fmt: &str| -> f32 {
@@ -631,9 +729,10 @@ impl Wave {
                 if is_i32 {
                     let mut acc = cur as i32;
                     for grp in 0..(k / 4) {
-                        let g_idx_lane = (grp / (a_per_lane / 2)) * n + row;
+                        let g_idx_lane = (grp / pairs_per_lane) * n + row;
+                        let local_grp = grp % pairs_per_lane;
                         let meta = idxs[g_idx_lane % 64];
-                        let pair = (meta >> ((idx_shift_base + (grp * 4)) & 28)) & 0xf;
+                        let pair = (meta >> ((idx_shift_base + local_grp * 4) & 28)) & 0xf;
                         let i0 = (pair & 3) as usize;
                         let i1 = ((pair >> 2) & 3) as usize;
                         let a0 = a_comp[row][grp * 2] as i32;
@@ -647,9 +746,10 @@ impl Wave {
                 } else {
                     let mut acc = f32::from_bits(cur);
                     for grp in 0..(k / 4) {
-                        let g_idx_lane = (grp / (a_per_lane / 2).max(1)) * n + row;
+                        let g_idx_lane = (grp / pairs_per_lane) * n + row;
+                        let local_grp = grp % pairs_per_lane;
                         let meta = idxs[g_idx_lane % 64];
-                        let pair = (meta >> ((idx_shift_base + (grp * 4)) & 28)) & 0xf;
+                        let pair = (meta >> ((idx_shift_base + local_grp * 4) & 28)) & 0xf;
                         let i0 = (pair & 3) as usize;
                         let i1 = ((pair >> 2) & 3) as usize;
                         acc = a_comp[row][grp * 2].mul_add(b_dense[col][grp * 4 + i0], acc);

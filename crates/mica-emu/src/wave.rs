@@ -270,6 +270,8 @@ pub(super) struct Wave {
     pub(super) ticks: u64,
     pub(super) halted: bool,
     pub(super) fork_stack: Vec<(u64, Option<usize>)>,
+    gpr_idx_mode: u8,
+    dispatch_packet: [u8; 64],
     pub(super) hazards: mica_passes::hazards::DynamicHazards,
     pub(super) index: usize,
     pub(super) budget: usize,
@@ -347,6 +349,8 @@ impl Wave {
             ticks: 0,
             halted: false,
             fork_stack: Vec::new(),
+            gpr_idx_mode: 0,
+            dispatch_packet: [0u8; 64],
             hazards: Default::default(),
             index: 0,
             budget: 1_000_000,
@@ -361,9 +365,24 @@ impl Wave {
         props: u16,
         wg_dims: (usize, usize, usize),
         group: (u32, u32, u32),
+        groups: (u32, u32, u32),
         private_bytes: u32,
         rsrc1: u32,
     ) {
+        // Clear any pre-populated legacy SGPRs so disabled AMDHSA slots remain Undefined.
+        self.s.fill(Word::Undefined);
+        // Build a minimal 64-byte HSA AQL dispatch packet for ENABLE_SGPR_DISPATCH_PTR.
+        let mut pkt = [0u8; 64];
+        pkt[4..6].copy_from_slice(&(wg_dims.0 as u16).to_le_bytes());
+        pkt[6..8].copy_from_slice(&(wg_dims.1 as u16).to_le_bytes());
+        pkt[8..10].copy_from_slice(&(wg_dims.2 as u16).to_le_bytes());
+        pkt[12..16].copy_from_slice(&(groups.0.saturating_mul(wg_dims.0 as u32)).to_le_bytes());
+        pkt[16..20].copy_from_slice(&(groups.1.saturating_mul(wg_dims.1 as u32)).to_le_bytes());
+        pkt[20..24].copy_from_slice(&(groups.2.saturating_mul(wg_dims.2 as u32)).to_le_bytes());
+        pkt[24..28].copy_from_slice(&private_bytes.to_le_bytes());
+        pkt[28..32]
+            .copy_from_slice(&((self.local_lds.len() as u32).saturating_mul(4)).to_le_bytes());
+        self.dispatch_packet = pkt;
         // 1. User SGPRs in exact AMDHSA spec order (s0..):
         let mut s_idx = 0usize;
         if (props & (1 << 0)) != 0 {
@@ -465,10 +484,18 @@ impl Wave {
         }
 
         // 3. Sync descriptor FP mode / IEEE / DX10_CLAMP / FP16_OVFL into HW_REG_MODE.
+        // CDNA HW_REG_MODE: FP_ROUND_32=[1:0], FP_ROUND_16_64=[3:2], FP_DENORM_32=[5:4],
+        // FP_DENORM_16_64=[7:6], DX10_CLAMP=8, IEEE=9, FP16_OVFL=23.
         let ieee = (rsrc1 >> 23) & 1;
         let dx10_clamp = (rsrc1 >> 21) & 1;
         let fp16_ovfl = (rsrc1 >> 26) & 1;
-        self.mode_reg = (ieee << 9) | (dx10_clamp << 11) | (fp16_ovfl << 23);
+        let round_16_64 = (rsrc1 >> 16) & 3;
+        let denorm_16_64 = (rsrc1 >> 18) & 3;
+        self.mode_reg = (round_16_64 << 2)
+            | (denorm_16_64 << 6)
+            | (dx10_clamp << 8)
+            | (ieee << 9)
+            | (fp16_ovfl << 23);
         self.sync_mode_from_fp();
     }
 
@@ -534,7 +561,7 @@ impl Wave {
         }
     }
 
-    fn scalar(&self, op: &Op) -> Result<u32, String> {
+    pub(super) fn scalar(&self, op: &Op) -> Result<u32, String> {
         match op {
             Op::Int(x) => Ok(*x as u32),
             Op::Float(x) => x
@@ -1227,6 +1254,10 @@ impl Wave {
             "s_cbranch_scc0" | "s_cbranch_scc1" => {
                 Ok(self.scc.ok_or("undefined SCC")? == (op == "s_cbranch_scc1"))
             }
+            "s_cbranch_cdbgsys"
+            | "s_cbranch_cdbgsys_and_user"
+            | "s_cbranch_cdbgsys_or_user"
+            | "s_cbranch_cdbguser" => Ok(false),
             _ => Err("unsupported branch".into()),
         }
     }
@@ -2038,7 +2069,15 @@ impl Wave {
         if i.op_sext != 0 {
             return Err("unsupported sext modifier".into());
         }
-        if self.gpr_idx.is_some() && !matches!(op, "s_set_gpr_idx_off" | "v_writelane_b32") {
+        if self.gpr_idx.is_some()
+            && !matches!(
+                op,
+                "s_set_gpr_idx_off"
+                    | "s_set_gpr_idx_idx"
+                    | "s_set_gpr_idx_mode"
+                    | "v_writelane_b32"
+            )
+        {
             return Err("unsupported GPR indexing on instruction".into());
         }
         self.ticks = self.ticks.wrapping_add(1);
@@ -2121,21 +2160,39 @@ impl Wave {
             || op.starts_with("s_buffer_atomic_")
             || op.starts_with("s_dcache_")
             || op.starts_with("s_atc_");
-        let is_alu_ext_mod_ok = op.starts_with("v_pk_")
+        let is_mfma_or_smfmac = op.starts_with("v_mfma_") || op.starts_with("v_smfmac_");
+        let is_alu_ext_mod_ok = if is_mfma_or_smfmac {
+            i.mods.iter().all(|m| {
+                matches!(m, ParsedMod::KeyValue { key, .. }
+                    if matches!(key.as_str(), "cbsz" | "abid" | "blgp" | "op_sel" | "op_sel_hi"))
+            })
+        } else if op.starts_with("v_pk_")
             || op.starts_with("v_cvt_scalef32_")
+            || op.starts_with("v_cvt_sr_")
+            || op.starts_with("v_cvt_pk")
             || op.starts_with("v_mad_mix")
             || op.starts_with("v_bitop3_")
             || op.starts_with("v_permlane")
-            || i.mods.iter().all(|m| match m {
+            || op.starts_with("v_dot")
+        {
+            i.mods.iter().all(|m| match m {
                 ParsedMod::Flag(f) => f == "clamp",
-                ParsedMod::KeyValue { key, .. } => {
-                    matches!(
-                        key.as_str(),
-                        "op_sel" | "op_sel_hi" | "neg_lo" | "neg_hi" | "mul" | "div" | "bound_ctrl"
-                    )
-                }
+                ParsedMod::KeyValue { key, .. } => matches!(
+                    key.as_str(),
+                    "op_sel" | "op_sel_hi" | "neg_lo" | "neg_hi" | "bound_ctrl" | "bitop3"
+                ),
                 _ => false,
-            });
+            })
+        } else {
+            (op.starts_with("v_")
+                && (op.ends_with("_f32")
+                    || op.ends_with("_f64")
+                    || op.ends_with("_f16")
+                    || op.ends_with("_bf16")))
+                && i.mods
+                    .iter()
+                    .all(|m| matches!(m, ParsedMod::Flag(f) if f == "clamp"))
+        };
         if op != "s_waitcnt" && !i.mods.is_empty() {
             let smem_ok = is_smem_op
                 && i.mods.iter().all(|m| {
@@ -2245,7 +2302,15 @@ impl Wave {
                 if buffers.buf_len(index as usize).is_none() {
                     return Err("unmapped scalar buffer".into());
                 }
-                let offset = self.scalar(off)? as usize;
+                let base_off = match off {
+                    Op::Int(v) => *v,
+                    _ => i64::from(self.scalar(off)?),
+                };
+                let eff_off = base_off.wrapping_add(scalar_ext::parse_smem_offset_mod(i)?);
+                if eff_off < 0 {
+                    return Err("negative scalar buffer offset".into());
+                }
+                let offset = eff_off as usize;
                 if (base_lo as usize + offset) % 4 != 0 {
                     return Err("unaligned scalar buffer load".into());
                 }
@@ -2284,8 +2349,13 @@ impl Wave {
                 };
                 let d = reg(dst, S, n)?;
                 let ptr = self.pair(reg(base, S, 2)?)?;
+                let base_off = match off {
+                    Op::Int(v) => *v,
+                    _ => i64::from(self.scalar(off)?),
+                };
+                let eff_off = base_off.wrapping_add(scalar_ext::parse_smem_offset_mod(i)?);
                 let eff = ptr
-                    .checked_add(self.scalar(off)? as u64)
+                    .checked_add_signed(eff_off)
                     .ok_or("SMEM address overflow")?;
                 if (KERNARG..(2 << 32)).contains(&eff) {
                     let pos = eff - KERNARG;
@@ -2297,6 +2367,18 @@ impl Wave {
                         let bytes = args.get(at..at + 4).ok_or("kernarg out of bounds")?;
                         self.s[d + j]
                             .write(Word::Pending(u32::from_le_bytes(bytes.try_into().unwrap())))?;
+                    }
+                } else if (crate::DISPATCH_PTR..crate::DISPATCH_PTR + 64).contains(&eff) {
+                    let pos = (eff - crate::DISPATCH_PTR) as usize;
+                    if pos % 4 != 0 || pos + usize::from(n) * 4 > self.dispatch_packet.len() {
+                        return Err("dispatch packet out of bounds".into());
+                    }
+                    for j in 0..usize::from(n) {
+                        let at = pos + j * 4;
+                        let val = u32::from_le_bytes(
+                            self.dispatch_packet[at..at + 4].try_into().unwrap(),
+                        );
+                        self.s[d + j].write(Word::Pending(val))?;
                     }
                 } else if eff >= (2 << 32) {
                     let index = ((eff >> 32) - 2) as usize;
@@ -2335,8 +2417,13 @@ impl Wave {
                 };
                 let s = reg(src, S, n)?;
                 let ptr = self.pair(reg(base, S, 2)?)?;
+                let base_off = match off {
+                    Op::Int(v) => *v,
+                    _ => i64::from(self.scalar(off)?),
+                };
+                let eff_off = base_off.wrapping_add(scalar_ext::parse_smem_offset_mod(i)?);
                 let eff = ptr
-                    .checked_add(self.scalar(off)? as u64)
+                    .checked_add_signed(eff_off)
                     .ok_or("SMEM store address overflow")?;
                 if eff < (2 << 32) {
                     return Err("invalid SMEM store pointer".into());

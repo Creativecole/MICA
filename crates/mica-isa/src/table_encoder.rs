@@ -736,6 +736,14 @@ fn encode_sop2(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>, C
 
 fn encode_smem(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>, CodecError> {
     check_no_operand_mods(ins)?;
+    let is_buf_smem = entry.mnem.starts_with("s_buffer_") || entry.mnem.contains("_buffer");
+    let valid_smem_off = |n: i64| -> bool {
+        if is_buf_smem {
+            (0..=0x001F_FFFF).contains(&n)
+        } else {
+            (-0x0010_0000..=0x001F_FFFF).contains(&n)
+        }
+    };
     let mut glc = false;
     let mut offset_mod: Option<u32> = None;
     for m in &ins.mods {
@@ -743,9 +751,9 @@ fn encode_smem(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>, C
             ParsedMod::Flag(f) if (f == "glc" || f == "sc0") && !glc => glc = true,
             ParsedMod::KeyValue { key, value } if key == "offset" && offset_mod.is_none() => {
                 let v = parse_int_str(value)
-                    .filter(|n| (0..=0x001F_FFFF).contains(n))
+                    .filter(|n| valid_smem_off(*n))
                     .ok_or_else(|| CodecError::new(None, "SMEM offset out of range"))?;
-                offset_mod = Some(v as u32);
+                offset_mod = Some((v as u32) & 0x001F_FFFF);
             }
             _ => return Err(CodecError::new(None, "unsupported SMEM modifier")),
         }
@@ -792,12 +800,12 @@ fn encode_smem(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>, C
                 }
             },
             "soffset" => match op {
-                ParsedOperand::Int(v) if (0..=0x001F_FFFF).contains(v) => {
+                ParsedOperand::Int(v) if valid_smem_off(*v) => {
                     if offset_mod.is_some() {
                         return Err(CodecError::new(None, "unexpected SMEM offset modifier"));
                     }
                     imm = true;
-                    w1 = *v as u32;
+                    w1 = (*v as u32) & 0x001F_FFFF;
                 }
                 ParsedOperand::Reg { .. } | ParsedOperand::Named(_) => {
                     let reg_code = encode_sdst_dw(Some(op), 1)?;
@@ -1165,11 +1173,29 @@ fn encode_vop2(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>, C
     if !ins.mods.is_empty() || ops.len() != expected {
         return Err(CodecError::new(None, "invalid VOP2 operands or modifiers"));
     }
+    let mk_swapped = needs_extra_lit
+        && matches!(entry.mnem.as_str(), "v_fmamk_f32" | "v_madmk_f16")
+        && matches!(
+            ops.get(2),
+            Some(ParsedOperand::Int(_) | ParsedOperand::Float(_))
+        )
+        && matches!(
+            ops.get(3),
+            Some(ParsedOperand::Reg {
+                file: RegFile::V,
+                ..
+            })
+        );
     let mut vdst = 0u8;
     let mut vsrc1 = 0u8;
     let mut src0 = 0u16;
-    let mut lit = None;
-    for (o, op) in entry.ops.iter().zip(ops) {
+    let mut lit: Option<u32> = None;
+    for (idx, o) in entry.ops.iter().enumerate() {
+        let op = if mk_swapped && idx == 2 {
+            &ops[3]
+        } else {
+            &ops[idx]
+        };
         match o.field.as_str() {
             "vdst" => vdst = encode_vgpr_dw(Some(op), o.dwords)?,
             "vsrc1" => vsrc1 = encode_vgpr_dw(Some(op), o.dwords)?,
@@ -1184,32 +1210,48 @@ fn encode_vop2(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>, C
                 }
             }
             "simm32" => {
-                let ParsedOperand::Int(v) = op else {
-                    return Err(CodecError::new(None, "expected simm32 literal"));
+                let v = match op {
+                    ParsedOperand::Int(n)
+                        if (i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(n) =>
+                    {
+                        *n as u32
+                    }
+                    ParsedOperand::Float(f) => f
+                        .parse::<f32>()
+                        .map_err(|_| CodecError::new(None, "invalid VOP2 float literal"))?
+                        .to_bits(),
+                    _ => return Err(CodecError::new(None, "expected simm32 literal")),
                 };
-                if !(i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(v) {
-                    return Err(CodecError::new(None, "simm32 out of range"));
+                if lit.is_some_and(|prev| prev != v) {
+                    return Err(CodecError::new(None, "conflicting VOP2 literals"));
                 }
-                lit = Some(*v as u32);
+                lit = Some(v);
             }
             _ => {}
         }
     }
     if needs_extra_lit {
-        match ops.get(entry.ops.len()) {
-            Some(ParsedOperand::Int(v))
-                if (i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(v) =>
+        let lit_op = if mk_swapped {
+            ops.get(2)
+        } else {
+            ops.get(entry.ops.len())
+        };
+        let v = match lit_op {
+            Some(ParsedOperand::Int(n))
+                if (i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(n) =>
             {
-                lit = Some(*v as u32);
+                *n as u32
             }
-            Some(ParsedOperand::Float(f)) => {
-                let val: f32 = f
-                    .parse()
-                    .map_err(|_| CodecError::new(None, "invalid VOP2 float literal"))?;
-                lit = Some(val.to_bits());
-            }
+            Some(ParsedOperand::Float(f)) => f
+                .parse::<f32>()
+                .map_err(|_| CodecError::new(None, "invalid VOP2 float literal"))?
+                .to_bits(),
             _ => return Err(CodecError::new(None, "missing VOP2 literal")),
+        };
+        if lit.is_some_and(|prev| prev != v) {
+            return Err(CodecError::new(None, "conflicting VOP2 literals"));
         }
+        lit = Some(v);
     }
     let w: u32 = (u32::from(entry.op) << 25)
         | (u32::from(vdst) << 17)
@@ -1655,6 +1697,12 @@ fn encode_vop3p_mfma(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<
                     start,
                     count,
                 } if u32::from(*count) == o.dwords => {
+                    if entry.mnem.starts_with("v_smfmac_") && *f != RegFile::V {
+                        return Err(CodecError::new(
+                            None,
+                            "v_smfmac src2 index operand must be a VGPR",
+                        ));
+                    }
                     src2_file = Some(*f);
                     src_words[2] = 256 + *start;
                 }
@@ -1851,7 +1899,9 @@ fn encode_vop3px2(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>
 
 fn encode_ds(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>, CodecError> {
     check_no_operand_mods(ins)?;
-    let is_two_offset = entry.mnem.contains("read2") || entry.mnem.contains("write2");
+    let is_two_offset = entry.mnem.contains("read2")
+        || entry.mnem.contains("write2")
+        || entry.mnem.contains("wrxchg2");
     let gds = has_flag(ins, "gds");
     for m in &ins.mods {
         match m {
@@ -2048,13 +2098,54 @@ fn encode_mubuf(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>, 
     Ok([w0.to_le_bytes(), w1.to_le_bytes()].concat())
 }
 
+fn parse_mtbuf_dfmt(s: &str) -> Option<u32> {
+    match s {
+        "BUF_DATA_FORMAT_INVALID" => Some(0),
+        "BUF_DATA_FORMAT_8" => Some(1),
+        "BUF_DATA_FORMAT_16" => Some(2),
+        "BUF_DATA_FORMAT_8_8" => Some(3),
+        "BUF_DATA_FORMAT_32" => Some(4),
+        "BUF_DATA_FORMAT_16_16" => Some(5),
+        "BUF_DATA_FORMAT_10_11_11" => Some(6),
+        "BUF_DATA_FORMAT_11_11_10" => Some(7),
+        "BUF_DATA_FORMAT_10_10_10_2" => Some(8),
+        "BUF_DATA_FORMAT_2_10_10_10" => Some(9),
+        "BUF_DATA_FORMAT_8_8_8_8" => Some(10),
+        "BUF_DATA_FORMAT_32_32" => Some(11),
+        "BUF_DATA_FORMAT_16_16_16_16" => Some(12),
+        "BUF_DATA_FORMAT_32_32_32" => Some(13),
+        "BUF_DATA_FORMAT_32_32_32_32" => Some(14),
+        _ => parse_int_str(s)
+            .filter(|n| (0..=15).contains(n))
+            .map(|n| n as u32),
+    }
+}
+
+fn parse_mtbuf_nfmt(s: &str) -> Option<u32> {
+    match s {
+        "BUF_NUM_FORMAT_UNORM" => Some(0),
+        "BUF_NUM_FORMAT_SNORM" => Some(1),
+        "BUF_NUM_FORMAT_USCALED" => Some(2),
+        "BUF_NUM_FORMAT_SSCALED" => Some(3),
+        "BUF_NUM_FORMAT_UINT" => Some(4),
+        "BUF_NUM_FORMAT_SINT" => Some(5),
+        "BUF_NUM_FORMAT_SNORM_OGL" => Some(6),
+        "BUF_NUM_FORMAT_FLOAT" => Some(7),
+        _ => parse_int_str(s)
+            .filter(|n| (0..=7).contains(n))
+            .map(|n| n as u32),
+    }
+}
+
 fn encode_mtbuf(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>, CodecError> {
     check_no_operand_mods(ins)?;
     let offen = has_flag(ins, "offen");
     let idxen = has_flag(ins, "idxen");
     let sc0 = has_flag(ins, "glc") || has_flag(ins, "sc0");
+    let sc1 = has_flag(ins, "sc1");
     let nt = has_flag(ins, "slc") || has_flag(ins, "nt");
-    let mut dfmt = 0u32;
+    // LLVM defaults omitted format: to [BUF_DATA_FORMAT_8, BUF_NUM_FORMAT_UNORM] (1, 0).
+    let mut dfmt = 1u32;
     let mut nfmt = 0u32;
     for m in &ins.mods {
         match m {
@@ -2063,20 +2154,19 @@ fn encode_mtbuf(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>, 
                 let inner = value.trim_start_matches('[').trim_end_matches(']');
                 let mut parts = inner.split(',').map(str::trim);
                 if let Some(d) = parts.next() {
-                    dfmt = parse_int_str(d)
-                        .filter(|n| (0..=15).contains(n))
-                        .ok_or_else(|| CodecError::new(None, "invalid MTBUF dfmt"))?
-                        as u32;
+                    dfmt = parse_mtbuf_dfmt(d)
+                        .ok_or_else(|| CodecError::new(None, "invalid MTBUF dfmt"))?;
                 }
                 if let Some(n) = parts.next() {
-                    nfmt = parse_int_str(n)
-                        .filter(|n| (0..=7).contains(n))
-                        .ok_or_else(|| CodecError::new(None, "invalid MTBUF nfmt"))?
-                        as u32;
+                    nfmt = parse_mtbuf_nfmt(n)
+                        .ok_or_else(|| CodecError::new(None, "invalid MTBUF nfmt"))?;
                 }
             }
             ParsedMod::Flag(f)
-                if matches!(f.as_str(), "offen" | "idxen" | "glc" | "sc0" | "slc" | "nt") => {}
+                if matches!(
+                    f.as_str(),
+                    "offen" | "idxen" | "glc" | "sc0" | "sc1" | "slc" | "nt"
+                ) => {}
             _ => return Err(CodecError::new(None, "unsupported MTBUF modifier")),
         }
     }
@@ -2152,6 +2242,7 @@ fn encode_mtbuf(entry: &RawOpEntry, ins: &ParsedInstruction) -> Result<Vec<u8>, 
     let w1: u32 = (u32::from(soff) << 24)
         | (acc << 23)
         | (u32::from(nt) << 22)
+        | (u32::from(sc1) << 21)
         | (u32::from(srsrc) << 16)
         | (u32::from(vdata) << 8)
         | u32::from(vaddr);

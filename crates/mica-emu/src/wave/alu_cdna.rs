@@ -52,8 +52,9 @@ fn sr_round_f32_to_bits(val: f32, rand: u32, shift: u32) -> f32 {
 }
 
 fn pack_fp8_or_bf8_with_sr(val: f32, is_bf8: bool, is_gfx942: bool, rand: Option<u32>) -> u32 {
+    // E4M3 (FP8) has 3 mantissa bits (shift = 23 - 3 = 20); E5M2 (BF8) has 2 (shift = 21).
     let v = if let Some(r) = rand {
-        sr_round_f32_to_bits(val, r, 20)
+        sr_round_f32_to_bits(val, r, if is_bf8 { 21 } else { 20 })
     } else {
         val
     };
@@ -63,6 +64,17 @@ fn pack_fp8_or_bf8_with_sr(val: f32, is_bf8: bool, is_gfx942: bool, rand: Option
         u32::from(vector::pack_fp8_fnuz(v))
     } else {
         u32::from(vector::pack_fp8_ocp(v))
+    }
+}
+
+#[inline]
+fn mx_scale_f32(scale_bits: u32) -> f32 {
+    // CDNA 4 MX scale factor uses only the IEEE-754 f32 exponent field: 2^(exp - 127).
+    let exp = (scale_bits >> 23) & 0xff;
+    if exp == 0 {
+        0.0
+    } else {
+        f32::from_bits(exp << 23)
     }
 }
 
@@ -144,7 +156,7 @@ impl Wave {
             ("v_permlane16_swap_b32" | "v_permlane32_swap_b32", [dst, src]) => {
                 let d = reg(dst, RegFile::V, 1)?;
                 let s = reg(src, RegFile::V, 1)?;
-                let xor_bit = if op == "v_permlane32_swap_b32" {
+                let half = if op == "v_permlane32_swap_b32" {
                     32
                 } else {
                     16
@@ -154,15 +166,20 @@ impl Wave {
                 });
                 let old_d = self.v[d];
                 let old_s = self.v[s];
+                // CDNA 4 swaps only odd half of vdst with even half of vsrc;
+                // even half of vdst and odd half of vsrc are preserved untouched.
                 for lane in self.active() {
-                    let peer = lane ^ xor_bit;
-                    if peer < self.lanes && (self.exec & (1 << peer)) != 0 {
-                        let dval = old_s[peer].read()?;
-                        let sval = old_d[peer].read()?;
-                        self.v[d][lane].write(Word::Ready(dval))?;
-                        self.v[s][lane].write(Word::Ready(sval))?;
+                    let peer = lane ^ half;
+                    let peer_active = peer < self.lanes && (self.exec & (1 << peer)) != 0;
+                    if (lane & half) != 0 {
+                        if peer_active {
+                            self.v[d][lane].write(Word::Ready(old_s[peer].read()?))?;
+                        } else if bound_ctrl {
+                            self.v[d][lane].write(Word::Ready(0))?;
+                        }
+                    } else if peer_active {
+                        self.v[s][lane].write(Word::Ready(old_d[peer].read()?))?;
                     } else if bound_ctrl {
-                        self.v[d][lane].write(Word::Ready(0))?;
                         self.v[s][lane].write(Word::Ready(0))?;
                     }
                 }
@@ -269,19 +286,19 @@ impl Wave {
                     self.v[d][lane].write(Word::Ready(vector::pack_f16_rne(x.mul_add(k, y))))?;
                 }
             }
-            ("v_madak_f16", [dst, a, b, lit]) => {
+            ("v_madak_f16", [dst, _, _, _]) => {
                 let d = reg(dst, RegFile::V, 1)?;
                 for lane in self.active() {
-                    let x = matrix::fp16(self.value(a, lane)? & 0xffff);
-                    let y = matrix::fp16(self.value(b, lane)? & 0xffff);
-                    let k = matrix::fp16(self.value(lit, lane)? & 0xffff);
+                    let x = self.f16_src(i, 1, lane)?;
+                    let y = self.f16_src(i, 2, lane)?;
+                    let k = self.f16_src(i, 3, lane)?;
                     self.v[d][lane].write(Word::Ready(vector::pack_f16_rne(x.mul_add(y, k))))?;
                 }
             }
-            ("v_fmac_f64", [dst, a, b]) => {
+            ("v_fmac_f64", [dst, _, _]) => {
                 for lane in self.active() {
-                    let x = f64::from_bits(self.read_v64(a, lane)?);
-                    let y = f64::from_bits(self.read_v64(b, lane)?);
+                    let x = self.f64_src(i, 1, lane)?;
+                    let y = self.f64_src(i, 2, lane)?;
                     let z = f64::from_bits(self.read_v64(dst, lane)?);
                     self.write_v64(dst, lane, x.mul_add(y, z).to_bits())?;
                 }
@@ -324,10 +341,17 @@ impl Wave {
                 let d = reg(dst, RegFile::V, 1)?;
                 for lane in self.active() {
                     let x = self.f32_src(i, 1, lane)?;
-                    let exp = if !x.is_finite() || x == 0.0 {
+                    let bits = x.abs().to_bits();
+                    let raw_exp = (bits >> 23) & 0xff;
+                    let mant = bits & 0x007f_ffff;
+                    let exp = if raw_exp == 0xff || (raw_exp == 0 && mant == 0) {
                         0i32
+                    } else if raw_exp == 0 {
+                        // Subnormal: normalize leading 1 bit to produce -148..=-126.
+                        let lz = mant.leading_zeros() as i32 - 9;
+                        -126 - lz
                     } else {
-                        ((x.abs().to_bits() >> 23) & 0xff) as i32 - 126
+                        raw_exp as i32 - 126
                     };
                     self.v[d][lane].write(Word::Ready(exp as u32))?;
                 }
@@ -350,10 +374,36 @@ impl Wave {
                 }
             }
             ("v_trig_preop_f64", [dst, a, b]) => {
+                // First 256 bits of 2/pi (big-endian bit stream) for Payne-Hanek window extraction.
+                // 2/pi = 0.a2f9836e_4e441529_fc2757d1_f534ddc0_db629599_3c439041_fe5163ab_debbc561...
+                const TWO_OVER_PI_WORDS: [u64; 4] = [
+                    0xa2f9_836e_4e44_1529,
+                    0xfc27_57d1_f534_ddc0,
+                    0xdb62_9599_3c43_9041,
+                    0xfe51_63ab_debb_c561,
+                ];
                 for lane in self.active() {
-                    let _ = self.read_v64(a, lane)?;
-                    let _ = self.value(b, lane)?;
-                    self.write_v64(dst, lane, (2.0 / std::f64::consts::PI).to_bits())?;
+                    let x = f64::from_bits(self.read_v64(a, lane)?);
+                    let shift = self.value(b, lane)? as i32;
+                    let res = if !x.is_finite() || x == 0.0 {
+                        0.0
+                    } else {
+                        let bit_pos = shift.clamp(0, 192) as usize;
+                        let w = bit_pos / 64;
+                        let rem = bit_pos % 64;
+                        let hi = TWO_OVER_PI_WORDS.get(w).copied().unwrap_or(0);
+                        let lo = TWO_OVER_PI_WORDS.get(w + 1).copied().unwrap_or(0);
+                        let chunk = if rem == 0 {
+                            hi
+                        } else {
+                            (hi << rem) | (lo >> (64 - rem))
+                        };
+                        let mant53 = (chunk >> 11) as f64;
+                        let scale_exp =
+                            ((x.abs().to_bits() >> 52) & 0x7ff) as i32 - 1023 - shift - 53;
+                        mant53 * 2.0f64.powi(scale_exp.clamp(-1022, 1023))
+                    };
+                    self.write_v64(dst, lane, res.to_bits())?;
                 }
             }
             // --- Unscaled BF16 / FP8 / BF8 / packed converts ---
@@ -376,8 +426,10 @@ impl Wave {
             ("v_cvt_pk_f32_fp8" | "v_cvt_pk_f32_bf8", [dst, a]) => {
                 let is_bf8 = op.ends_with("_bf8");
                 let is_g942 = self.target == mica_isa::Target::Gfx942;
+                let op_sel = parse_sel_bits(i, "op_sel", 4, [0, 0, 0, 0]);
+                let sh = if op_sel[0] != 0 { 16 } else { 0 };
                 for lane in self.active() {
-                    let x = self.value(a, lane)?;
+                    let x = self.value(a, lane)? >> sh;
                     let f0 = decode_fp8_or_bf8(x, is_bf8, is_g942);
                     let f1 = decode_fp8_or_bf8(x >> 8, is_bf8, is_g942);
                     let pair = u64::from(f0.to_bits()) | (u64::from(f1.to_bits()) << 32);
@@ -410,12 +462,25 @@ impl Wave {
                     self.v[d][lane].write(Word::Ready(lo | (hi << 16)))?;
                 }
             }
-            ("v_cvt_pk_u8_f32" | "v_cvt_pkaccum_u8_f32", [dst, a, b, c]) => {
+            ("v_cvt_pk_u8_f32", [dst, a, b, c]) => {
                 let d = reg(dst, RegFile::V, 1)?;
                 for lane in self.active() {
                     let x = f32::from_bits(self.value(a, lane)?).clamp(0.0, 255.0) as u32;
                     let idx = self.value(b, lane)? & 3;
                     let old = self.value(c, lane)?;
+                    let mask = 0xffu32 << (idx * 8);
+                    self.v[d][lane].write(Word::Ready((old & !mask) | (x << (idx * 8))))?;
+                }
+            }
+            ("v_cvt_pkaccum_u8_f32", [dst, a, b]) => {
+                let d = reg(dst, RegFile::V, 1)?;
+                for lane in self.active() {
+                    let x = f32::from_bits(self.value(a, lane)?).clamp(0.0, 255.0) as u32;
+                    let idx = self.value(b, lane)? & 3;
+                    let old = match self.v[d][lane] {
+                        Word::Ready(v) => v,
+                        _ => 0,
+                    };
                     let mask = 0xffu32 << (idx * 8);
                     self.v[d][lane].write(Word::Ready((old & !mask) | (x << (idx * 8))))?;
                 }
@@ -546,24 +611,29 @@ impl Wave {
                     self.v[d][lane].write(Word::Ready(r))?;
                 }
             }
-            ("v_ldexp_f16" | "v_mac_f16" | "v_pack_b32_f16", [dst, a, b]) => {
+            ("v_ldexp_f16" | "v_mac_f16" | "v_pack_b32_f16", [dst, _, _]) => {
                 let d = reg(dst, RegFile::V, 1)?;
                 for lane in self.active() {
-                    let x = self.value(a, lane)?;
-                    let y = self.value(b, lane)?;
                     let r = match op {
-                        "v_ldexp_f16" => vector::pack_f16_rne(clamp_unit(
-                            matrix::fp16(x & 0xffff) * 2.0f32.powi(y as i16 as i32),
-                            do_clamp,
-                        )),
-                        "v_mac_f16" => {
-                            let z = matrix::fp16(self.v[d][lane].read()? & 0xffff);
+                        "v_ldexp_f16" => {
+                            let x = self.f16_src(i, 1, lane)?;
+                            let y = self.value(&i.operands[2], lane)?;
                             vector::pack_f16_rne(clamp_unit(
-                                matrix::fp16(x & 0xffff).mul_add(matrix::fp16(y & 0xffff), z),
+                                x * 2.0f32.powi(y as i16 as i32),
                                 do_clamp,
                             ))
                         }
-                        _ => (x & 0xffff) | ((y & 0xffff) << 16),
+                        "v_mac_f16" => {
+                            let x = self.f16_src(i, 1, lane)?;
+                            let y = self.f16_src(i, 2, lane)?;
+                            let z = matrix::fp16(self.v[d][lane].read()? & 0xffff);
+                            vector::pack_f16_rne(clamp_unit(x.mul_add(y, z), do_clamp))
+                        }
+                        _ => {
+                            let x = vector::pack_f16_rne(self.f16_src(i, 1, lane)?);
+                            let y = vector::pack_f16_rne(self.f16_src(i, 2, lane)?);
+                            (x & 0xffff) | ((y & 0xffff) << 16)
+                        }
                     };
                     self.v[d][lane].write(Word::Ready(r))?;
                 }
@@ -577,26 +647,35 @@ impl Wave {
                 | "v_min3_f16"
                 | "v_max3_f16"
                 | "v_med3_f16",
-                [dst, a, b, c],
+                [dst, _, _, _],
             ) => {
                 let d = reg(dst, RegFile::V, 1)?;
                 for lane in self.active() {
-                    let x = matrix::fp16(self.value(a, lane)? & 0xffff);
-                    let y = matrix::fp16(self.value(b, lane)? & 0xffff);
-                    let z = matrix::fp16(self.value(c, lane)? & 0xffff);
+                    let x = self.f16_src(i, 1, lane)?;
+                    let y = self.f16_src(i, 2, lane)?;
+                    let z = self.f16_src(i, 3, lane)?;
                     let v = match op {
                         "v_min3_f16" => x.min(y).min(z),
                         "v_max3_f16" => x.max(y).max(z),
                         "v_med3_f16" => x.max(y).min(z).max(x.min(y)),
                         "v_div_fixup_f16" | "v_div_fixup_legacy_f16" => {
-                            if y == 0.0 && z == 0.0 {
+                            let sign = y.is_sign_negative() ^ z.is_sign_negative();
+                            let s_inf = if sign {
+                                f32::NEG_INFINITY
+                            } else {
+                                f32::INFINITY
+                            };
+                            let s_zero = if sign { -0.0 } else { 0.0 };
+                            if y.is_nan()
+                                || z.is_nan()
+                                || (y == 0.0 && z == 0.0)
+                                || (y.is_infinite() && z.is_infinite())
+                            {
                                 f32::NAN
-                            } else if y == 0.0 {
-                                if z.is_sign_negative() ^ y.is_sign_negative() {
-                                    f32::NEG_INFINITY
-                                } else {
-                                    f32::INFINITY
-                                }
+                            } else if z.is_infinite() || y == 0.0 {
+                                s_inf
+                            } else if y.is_infinite() || z == 0.0 {
+                                s_zero
                             } else {
                                 x
                             }
@@ -611,7 +690,7 @@ impl Wave {
             (
                 "v_add_i16" | "v_sub_i16" | "v_add_i32" | "v_sub_i32" | "v_min_i16" | "v_max_i16"
                 | "v_min_u16" | "v_max_u16" | "v_mul_hi_i32_i24" | "v_mul_hi_u32_u24"
-                | "v_xnor_b32" | "v_bfm_b32" | "v_ashr_pk_i8_i32" | "v_ashr_pk_u8_i32",
+                | "v_xnor_b32" | "v_bfm_b32",
                 [dst, a, b],
             ) => {
                 let d = reg(dst, RegFile::V, 1)?;
@@ -635,14 +714,40 @@ impl Wave {
                             ((u64::from(x & 0xffffff) * u64::from(y & 0xffffff)) >> 32) as u32
                         }
                         "v_xnor_b32" => !(x ^ y),
-                        "v_bfm_b32" => ((1u32 << (x & 31)) - 1).wrapping_shl(y & 31),
-                        "v_ashr_pk_i8_i32" => {
-                            let v = (x as i32).wrapping_shr(y & 31);
-                            v.clamp(-128, 127) as i8 as u8 as u32
-                        }
-                        _ => ((x as i32).wrapping_shr(y & 31)).clamp(0, 255) as u32,
+                        _ => ((1u32 << (x & 31)) - 1).wrapping_shl(y & 31),
                     };
                     self.v[d][lane].write(Word::Ready(r))?;
+                }
+            }
+            ("v_ashr_pk_i8_i32" | "v_ashr_pk_u8_i32", [dst, a, b, c]) => {
+                let d = reg(dst, RegFile::V, 1)?;
+                let op_sel = parse_sel_bits(i, "op_sel", 4, [0, 0, 0, 0]);
+                let dst_hi = op_sel[3] != 0;
+                for lane in self.active() {
+                    let x = self.value(a, lane)? as i32;
+                    let y = self.value(b, lane)? as i32;
+                    let sh = self.value(c, lane)? & 31;
+                    let (b0, b1) = if op == "v_ashr_pk_i8_i32" {
+                        (
+                            (x >> sh).clamp(-128, 127) as i8 as u8 as u32,
+                            (y >> sh).clamp(-128, 127) as i8 as u8 as u32,
+                        )
+                    } else {
+                        (
+                            (x >> sh).clamp(0, 255) as u32,
+                            (y >> sh).clamp(0, 255) as u32,
+                        )
+                    };
+                    let old = match self.v[d][lane] {
+                        Word::Ready(v) => v,
+                        _ => 0,
+                    };
+                    let out = if dst_hi {
+                        (old & 0xffff) | (b0 << 16) | (b1 << 24)
+                    } else {
+                        (old & 0xffff_0000) | b0 | (b1 << 8)
+                    };
+                    self.v[d][lane].write(Word::Ready(out))?;
                 }
             }
             ("v_sat_pk_u8_i16", [dst, a]) => {
@@ -695,7 +800,8 @@ impl Wave {
             ("v_lshl_add_u64", [dst, a, b, c]) => {
                 for lane in self.active() {
                     let x = self.read_v64(a, lane)?;
-                    let sh = self.value(b, lane)? & 63;
+                    // CDNA ISA masks shift count to 3 bits (0..7).
+                    let sh = self.value(b, lane)? & 7;
                     let z = self.read_v64(c, lane)?;
                     self.write_v64(dst, lane, x.wrapping_shl(sh).wrapping_add(z))?;
                 }
@@ -705,15 +811,19 @@ impl Wave {
                 let op_sel = parse_sel_bits(i, "op_sel", 3, [0, 0, 0, 0]);
                 let op_sel_hi = parse_sel_bits(i, "op_sel_hi", 3, [1, 1, 1, 0]);
                 for lane in self.active() {
-                    let x = self.value(a, lane)?;
-                    let y = self.value(b, lane)?;
-                    let lo = if op_sel[0] != 0 { x >> 16 } else { x & 0xffff };
-                    let hi = if op_sel_hi[1] != 0 {
-                        y >> 16
+                    let x = self.read_v64(a, lane)?;
+                    let y = self.read_v64(b, lane)?;
+                    let lo = if op_sel[0] != 0 {
+                        (x >> 32) as u32
                     } else {
-                        y & 0xffff
+                        x as u32
                     };
-                    self.v[reg(dst, RegFile::V, 1)?][lane].write(Word::Ready(lo | (hi << 16)))?;
+                    let hi = if op_sel_hi[1] != 0 {
+                        (y >> 32) as u32
+                    } else {
+                        y as u32
+                    };
+                    self.write_v64(dst, lane, u64::from(lo) | (u64::from(hi) << 32))?;
                 }
             }
             ("v_pk_fmac_f16", [dst, a, b]) => {
@@ -787,17 +897,29 @@ impl Wave {
                 }
             }
             ("v_pk_add_f32" | "v_pk_mul_f32", [dst, a, b]) => {
+                let neg_lo = parse_sel_bits(i, "neg_lo", 3, [0, 0, 0, 0]);
+                let neg_hi = parse_sel_bits(i, "neg_hi", 3, [0, 0, 0, 0]);
+                let op_sel = parse_sel_bits(i, "op_sel", 3, [0, 0, 0, 0]);
+                let op_sel_hi = parse_sel_bits(i, "op_sel_hi", 3, [1, 1, 1, 0]);
                 for lane in self.active() {
-                    let x = self.read_v64(a, lane)?;
-                    let y = self.read_v64(b, lane)?;
-                    let x0 = f32::from_bits(x as u32);
-                    let x1 = f32::from_bits((x >> 32) as u32);
-                    let y0 = f32::from_bits(y as u32);
-                    let y1 = f32::from_bits((y >> 32) as u32);
+                    let (x0, x1) = self.read_pk_f32(a, lane)?;
+                    let (y0, y1) = self.read_pk_f32(b, lane)?;
+                    let pick = |p: (f32, f32), sel: u8, neg: u8| {
+                        let f = if sel != 0 { p.1 } else { p.0 };
+                        if neg != 0 {
+                            -f
+                        } else {
+                            f
+                        }
+                    };
+                    let a0 = pick((x0, x1), op_sel[0], neg_lo[0]);
+                    let b0 = pick((y0, y1), op_sel[1], neg_lo[1]);
+                    let a1 = pick((x0, x1), op_sel_hi[0], neg_hi[0]);
+                    let b1 = pick((y0, y1), op_sel_hi[1], neg_hi[1]);
                     let (r0, r1) = if op == "v_pk_add_f32" {
-                        (x0 + y0, x1 + y1)
+                        (clamp_unit(a0 + b0, do_clamp), clamp_unit(a1 + b1, do_clamp))
                     } else {
-                        (x0 * y0, x1 * y1)
+                        (clamp_unit(a0 * b0, do_clamp), clamp_unit(a1 * b1, do_clamp))
                     };
                     self.write_v64(
                         dst,
@@ -812,22 +934,28 @@ impl Wave {
                 let op_sel = parse_sel_bits(i, "op_sel", 3, [0, 0, 0, 0]);
                 let op_sel_hi = parse_sel_bits(i, "op_sel_hi", 3, [1, 1, 1, 0]);
                 for lane in self.active() {
-                    let x = self.read_v64(a, lane)?;
-                    let y = self.read_v64(b, lane)?;
-                    let z = self.read_v64(c, lane)?;
-                    let pick = |v: u64, sel: u8, neg: u8| {
-                        let f = f32::from_bits(if sel != 0 { (v >> 32) as u32 } else { v as u32 });
+                    let x = self.read_pk_f32(a, lane)?;
+                    let y = self.read_pk_f32(b, lane)?;
+                    let z = self.read_pk_f32(c, lane)?;
+                    let pick = |p: (f32, f32), sel: u8, neg: u8| {
+                        let f = if sel != 0 { p.1 } else { p.0 };
                         if neg != 0 {
                             -f
                         } else {
                             f
                         }
                     };
-                    let r0 = pick(x, op_sel[0], neg_lo[0])
-                        .mul_add(pick(y, op_sel[1], neg_lo[1]), pick(z, op_sel[2], neg_lo[2]));
-                    let r1 = pick(x, op_sel_hi[0], neg_hi[0]).mul_add(
-                        pick(y, op_sel_hi[1], neg_hi[1]),
-                        pick(z, op_sel_hi[2], neg_hi[2]),
+                    let r0 = clamp_unit(
+                        pick(x, op_sel[0], neg_lo[0])
+                            .mul_add(pick(y, op_sel[1], neg_lo[1]), pick(z, op_sel[2], neg_lo[2])),
+                        do_clamp,
+                    );
+                    let r1 = clamp_unit(
+                        pick(x, op_sel_hi[0], neg_hi[0]).mul_add(
+                            pick(y, op_sel_hi[1], neg_hi[1]),
+                            pick(z, op_sel_hi[2], neg_hi[2]),
+                        ),
+                        do_clamp,
                     );
                     self.write_v64(
                         dst,
@@ -958,18 +1086,34 @@ impl Wave {
             }
             ("v_mad_mix_f32" | "v_mad_mixlo_f16" | "v_mad_mixhi_f16", [dst, a, b, c]) => {
                 let d = reg(dst, RegFile::V, 1)?;
-                let op_sel_hi = parse_sel_bits(i, "op_sel_hi", 3, [0, 0, 0, 0]);
+                // Decoder omits op_sel_hi on VOP3P when all three bits are 1 ([1,1,1]).
+                let op_sel_hi = parse_sel_bits(i, "op_sel_hi", 3, [1, 1, 1, 0]);
+                let op_sel = parse_sel_bits(i, "op_sel", 3, [0, 0, 0, 0]);
+                let neg_lo = parse_sel_bits(i, "neg_lo", 3, [0, 0, 0, 0]);
+                let neg_hi = parse_sel_bits(i, "neg_hi", 3, [0, 0, 0, 0]);
                 for lane in self.active() {
-                    let read_mix = |val: u32, is_f16: bool| {
-                        if is_f16 {
-                            matrix::fp16(val & 0xffff)
+                    let read_mix = |val: u32, idx: usize| {
+                        let mut f = if op_sel_hi[idx] != 0 {
+                            let h = if op_sel[idx] != 0 {
+                                val >> 16
+                            } else {
+                                val & 0xffff
+                            };
+                            matrix::fp16(h)
                         } else {
                             f32::from_bits(val)
+                        };
+                        if neg_hi[idx] != 0 {
+                            f = f.abs();
                         }
+                        if neg_lo[idx] != 0 {
+                            f = -f;
+                        }
+                        f
                     };
-                    let res = read_mix(self.value(a, lane)?, op_sel_hi[0] != 0).mul_add(
-                        read_mix(self.value(b, lane)?, op_sel_hi[1] != 0),
-                        read_mix(self.value(c, lane)?, op_sel_hi[2] != 0),
+                    let res = read_mix(self.value(a, lane)?, 0).mul_add(
+                        read_mix(self.value(b, lane)?, 1),
+                        read_mix(self.value(c, lane)?, 2),
                     );
                     let out = match op {
                         "v_mad_mix_f32" => clamp_unit(res, do_clamp).to_bits(),
@@ -1023,11 +1167,12 @@ impl Wave {
                             acc
                         }
                         _ => {
+                            // AMD ISA masks bytes where src1 (y) is zero.
                             for sh in [0, 8, 16, 24] {
-                                let b0 = (x >> sh) & 0xff;
-                                if b0 != 0 {
+                                let b1 = (y >> sh) & 0xff;
+                                if b1 != 0 {
                                     acc = acc.wrapping_add(
-                                        (b0 as i32 - ((y >> sh) & 0xff) as i32).unsigned_abs(),
+                                        (((x >> sh) & 0xff) as i32 - b1 as i32).unsigned_abs(),
                                     );
                                 }
                             }
@@ -1075,13 +1220,13 @@ impl Wave {
                     }
                 }
             }
-            ("v_cubeid_f32" | "v_cubesc_f32" | "v_cubetc_f32" | "v_cubema_f32", [dst, a, b, c]) => {
+            ("v_cubeid_f32" | "v_cubesc_f32" | "v_cubetc_f32" | "v_cubema_f32", [dst, _, _, _]) => {
                 let d = reg(dst, RegFile::V, 1)?;
                 for lane in self.active() {
                     let (x, y, z) = (
-                        f32::from_bits(self.value(a, lane)?),
-                        f32::from_bits(self.value(b, lane)?),
-                        f32::from_bits(self.value(c, lane)?),
+                        self.f32_src(i, 1, lane)?,
+                        self.f32_src(i, 2, lane)?,
+                        self.f32_src(i, 3, lane)?,
                     );
                     let (ax, ay, az) = (x.abs(), y.abs(), z.abs());
                     let (id, sc, tc, ma) = if az >= ax && az >= ay {
@@ -1116,19 +1261,48 @@ impl Wave {
     }
 
     fn exec_sr_cvt(&mut self, op: &str, i: &ParsedInstruction) -> Result<(), String> {
-        let [dst, src, rand_op] = i.operands.as_slice() else {
+        let [dst, _, rand_op] = i.operands.as_slice() else {
             return Err(format!("invalid operands for {op}"));
         };
         let d = reg(dst, RegFile::V, 1)?;
         let is_g942 = self.target == mica_isa::Target::Gfx942;
+        let op_sel = parse_sel_bits(i, "op_sel", 4, [0, 0, 0, 0]);
+        let dst_byte = ((op_sel[3] << 1) | op_sel[2]) as usize;
+        let dst_hi = op_sel[3] != 0;
         for lane in self.active() {
-            let x = f32::from_bits(self.value(src, lane)?);
+            let x = self.f32_src(i, 1, lane)?;
             let r = self.value(rand_op, lane)?;
+            let old = match self.v[d][lane] {
+                Word::Ready(v) => v,
+                _ => 0,
+            };
             let out = match op {
-                "v_cvt_sr_bf16_f32" => vector::pack_bf16(sr_round_f32_to_bits(x, r, 16)),
-                "v_cvt_sr_f16_f32" => vector::pack_f16_rne(sr_round_f32_to_bits(x, r, 13)),
-                "v_cvt_sr_fp8_f32" => pack_fp8_or_bf8_with_sr(x, false, is_g942, Some(r)),
-                "v_cvt_sr_bf8_f32" => pack_fp8_or_bf8_with_sr(x, true, is_g942, Some(r)),
+                "v_cvt_sr_bf16_f32" => {
+                    let h = vector::pack_bf16(sr_round_f32_to_bits(x, r, 16)) & 0xffff;
+                    if dst_hi {
+                        (old & 0xffff) | (h << 16)
+                    } else {
+                        (old & 0xffff_0000) | h
+                    }
+                }
+                "v_cvt_sr_f16_f32" => {
+                    let h = vector::pack_f16_rne(sr_round_f32_to_bits(x, r, 13)) & 0xffff;
+                    if dst_hi {
+                        (old & 0xffff) | (h << 16)
+                    } else {
+                        (old & 0xffff_0000) | h
+                    }
+                }
+                "v_cvt_sr_fp8_f32" => {
+                    let b = pack_fp8_or_bf8_with_sr(x, false, is_g942, Some(r)) & 0xff;
+                    let sh = (dst_byte & 3) * 8;
+                    (old & !(0xffu32 << sh)) | (b << sh)
+                }
+                "v_cvt_sr_bf8_f32" => {
+                    let b = pack_fp8_or_bf8_with_sr(x, true, is_g942, Some(r)) & 0xff;
+                    let sh = (dst_byte & 3) * 8;
+                    (old & !(0xffu32 << sh)) | (b << sh)
+                }
                 _ => return Err(format!("unsupported SR cvt {op}")),
             };
             self.v[d][lane].write(Word::Ready(out))?;
@@ -1140,15 +1314,10 @@ impl Wave {
         let is_sr = op.contains("_sr_");
         let is_g942 = self.target == mica_isa::Target::Gfx942;
         let body = op.strip_prefix("v_cvt_scalef32_").unwrap();
-        let is_to_small = body.contains("_fp8_")
-            || body.contains("_bf8_")
-            || body.contains("_fp4_")
-            || body.contains("_fp6_")
-            || body.contains("_bf6_");
         let op_sel = parse_sel_bits(i, "op_sel", 4, [0, 0, 0, 0]);
-        let dst_hi = op_sel[2] != 0;
+        let dst_hi = op_sel[3] != 0;
+        let dst_byte = ((op_sel[3] << 1) | op_sel[2]) as usize & 3;
 
-        // Decode format token from mnemonic name.
         let small_fmt = if body.contains("fp4") {
             "fp4"
         } else if body.contains("bf6") {
@@ -1162,15 +1331,18 @@ impl Wave {
         };
         let is_pk32 = body.contains("pk32") || body.contains("2xpk16");
 
-        let read_src_f32 = |w: &Wave, o: &super::Op, lane: usize| -> Result<f32, String> {
-            Ok(if body.ends_with("_f16") {
-                matrix::fp16(w.value(o, lane)? & 0xffff)
-            } else if body.ends_with("_bf16") {
-                matrix::bf16(w.value(o, lane)? & 0xffff)
-            } else {
-                f32::from_bits(w.value(o, lane)?)
-            })
-        };
+        let read_src_f32 =
+            |w: &Wave, o: &super::Op, lane: usize, hi: bool| -> Result<f32, String> {
+                Ok(if body.ends_with("_f16") {
+                    let raw = w.value(o, lane)?;
+                    matrix::fp16((if hi { raw >> 16 } else { raw }) & 0xffff)
+                } else if body.ends_with("_bf16") {
+                    let raw = w.value(o, lane)?;
+                    matrix::bf16((if hi { raw >> 16 } else { raw }) & 0xffff)
+                } else {
+                    f32::from_bits(w.value(o, lane)?)
+                })
+            };
         let pack_wide = |v: f32| -> u32 {
             if body.starts_with("f16_")
                 || body.starts_with("pk_f16_")
@@ -1195,30 +1367,52 @@ impl Wave {
             || body.starts_with("pk_fp8")
             || body.starts_with("pk_bf8")
             || body.starts_with("sr_");
-        let _ = is_to_small;
 
         if is_pk32 {
-            // 32-element packed FP6/BF6 conversion.
             let is_bf6 = small_fmt == "bf6";
             if is_target_small {
-                let d_dw = 6u16;
-                let (df, d) = self.vector_range(&i.operands[0], d_dw)?;
+                let (df, d) = self.vector_range(&i.operands[0], 6)?;
                 let scale_op = i.operands.last().unwrap();
+                let is_2x16 = body.starts_with("2xpk16_");
+                let is_f32_src = body.ends_with("_f32");
+                let is_bf16_src = body.ends_with("_bf16");
                 for lane in self.active() {
-                    let scale = f32::from_bits(self.value(scale_op, lane)?);
+                    let scale = mx_scale_f32(self.value(scale_op, lane)?);
+                    let rand = if is_sr {
+                        self.value(&i.operands[2], lane)?
+                    } else {
+                        0
+                    };
                     let mut packed = [0u32; 6];
                     for idx in 0..32usize {
-                        let s_op = if idx < 16 {
-                            &i.operands[1]
-                        } else {
-                            &i.operands[2]
-                        };
-                        let v = if let Ok(base) = reg(s_op, RegFile::V, 16) {
+                        let v = if is_2x16 {
+                            let s_op = if idx < 16 {
+                                &i.operands[1]
+                            } else {
+                                &i.operands[2]
+                            };
+                            let base = reg(s_op, RegFile::V, 16)?;
                             f32::from_bits(self.v[base + (idx % 16)][lane].read()?)
+                        } else if is_f32_src {
+                            let base = reg(&i.operands[1], RegFile::V, 32)?;
+                            f32::from_bits(self.v[base + idx][lane].read()?)
                         } else {
-                            0.0
+                            let base = reg(&i.operands[1], RegFile::V, 16)?;
+                            let word = self.v[base + idx / 2][lane].read()?;
+                            let half = (word >> ((idx % 2) * 16)) & 0xffff;
+                            if is_bf16_src {
+                                matrix::bf16(half)
+                            } else {
+                                matrix::fp16(half)
+                            }
                         };
-                        let code = matrix_ext::fp6_encode_rne(v * scale, is_bf6);
+                        let scaled = if is_sr {
+                            let sr_shift = if is_bf6 { 21 } else { 20 };
+                            sr_round_f32_to_bits(v * scale, rand.rotate_right(idx as u32), sr_shift)
+                        } else {
+                            v * scale
+                        };
+                        let code = matrix_ext::fp6_encode_rne(scaled, is_bf6);
                         write_bit_field(&mut packed, idx, 6, code);
                     }
                     for (j, &w) in packed.iter().enumerate() {
@@ -1235,7 +1429,7 @@ impl Wave {
                 let (sf, sr) = self.vector_range(&i.operands[1], 6)?;
                 let scale_op = &i.operands[2];
                 for lane in self.active() {
-                    let scale = f32::from_bits(self.value(scale_op, lane)?);
+                    let scale = mx_scale_f32(self.value(scale_op, lane)?);
                     let mut raw = [0u32; 6];
                     for (j, slot) in raw.iter_mut().enumerate() {
                         *slot = self.vectors(sf)[sr + j][lane].read()?;
@@ -1282,7 +1476,7 @@ impl Wave {
                 let (df, d) = self.vector_range(dst, out_dw)?;
                 for lane in self.active() {
                     let s = self.value(src, lane)?;
-                    let scale = f32::from_bits(self.value(scale_op, lane)?);
+                    let scale = mx_scale_f32(self.value(scale_op, lane)?);
                     let dec = |code: u32| -> f32 {
                         let base = match small_fmt {
                             "fp4" => matrix_ext::fp4_decode(code & 0xf),
@@ -1293,8 +1487,15 @@ impl Wave {
                     };
                     if is_pair_f32 {
                         let shift = if small_fmt == "fp4" { 4 } else { 8 };
-                        let v0 = dec(s).to_bits();
-                        let v1 = dec(s >> shift).to_bits();
+                        let src_s = if small_fmt == "fp4" {
+                            s >> (usize::from(op_sel[0]) * 8)
+                        } else if op_sel[0] != 0 {
+                            s >> 16
+                        } else {
+                            s
+                        };
+                        let v0 = dec(src_s).to_bits();
+                        let v1 = dec(src_s >> shift).to_bits();
                         self.vectors(df)[d][lane].write(Word::Ready(v0))?;
                         self.vectors(df)[d + 1][lane].write(Word::Ready(v1))?;
                     } else if is_pk {
@@ -1304,7 +1505,8 @@ impl Wave {
                         let p1 = pack_wide(dec(src_s >> shift)) & 0xffff;
                         self.vectors(df)[d][lane].write(Word::Ready(p0 | (p1 << 16)))?;
                     } else {
-                        let v = dec(s);
+                        let byte_sel = ((op_sel[1] << 1) | op_sel[0]) as usize & 3;
+                        let v = dec(s >> (byte_sel * 8));
                         self.vectors(df)[d][lane].write(Word::Ready(pack_wide(v)))?;
                     }
                 }
@@ -1313,9 +1515,9 @@ impl Wave {
                 let d = reg(dst, RegFile::V, 1)?;
                 let is_bf8 = small_fmt == "bf8";
                 for lane in self.active() {
-                    let x = read_src_f32(self, src0, lane)?;
-                    let y = read_src_f32(self, src1, lane)?;
-                    let scale = f32::from_bits(self.value(scale_op, lane)?);
+                    let x = read_src_f32(self, src0, lane, op_sel[0] != 0)?;
+                    let y = read_src_f32(self, src1, lane, op_sel[1] != 0)?;
+                    let scale = mx_scale_f32(self.value(scale_op, lane)?);
                     let old = match self.v[d][lane] {
                         Word::Ready(v) => v,
                         _ => 0,
@@ -1323,7 +1525,7 @@ impl Wave {
                     let out = if small_fmt == "fp4" {
                         let c0 = matrix_ext::fp4_encode_rne(x * scale);
                         let c1 = matrix_ext::fp4_encode_rne(y * scale);
-                        let sh = if dst_hi { 16 } else { 0 };
+                        let sh = dst_byte * 8;
                         let mask = 0xffu32 << sh;
                         (old & !mask) | ((c0 | (c1 << 4)) << sh)
                     } else {
@@ -1338,39 +1540,48 @@ impl Wave {
                     self.v[d][lane].write(Word::Ready(out))?;
                 }
             }
-            [dst, src0, src1, scale_op] if is_sr => {
+            [dst, src0, rand_op, scale_op] if is_sr => {
                 let d = reg(dst, RegFile::V, 1)?;
                 let is_bf8 = small_fmt == "bf8";
                 for lane in self.active() {
-                    let x = read_src_f32(self, src0, lane)?;
-                    let rand = self.value(src1, lane)?;
-                    let scale = f32::from_bits(self.value(scale_op, lane)?);
-                    let c = if small_fmt == "fp4" {
-                        let lo =
-                            matrix_ext::fp4_encode_rne(sr_round_f32_to_bits(x * scale, rand, 21));
-                        let hi = matrix_ext::fp4_encode_rne(sr_round_f32_to_bits(
-                            x * scale,
-                            rand >> 8,
-                            21,
-                        ));
-                        lo | (hi << 4)
-                    } else {
-                        pack_fp8_or_bf8_with_sr(x * scale, is_bf8, is_g942, Some(rand))
-                    };
-                    self.v[d][lane].write(Word::Ready(c))?;
-                }
-            }
-            [dst, src0, src1, rand_op, scale_op] if is_sr => {
-                let d = reg(dst, RegFile::V, 1)?;
-                for lane in self.active() {
-                    let x = read_src_f32(self, src0, lane)?;
-                    let y = read_src_f32(self, src1, lane)?;
                     let rand = self.value(rand_op, lane)?;
-                    let scale = f32::from_bits(self.value(scale_op, lane)?);
-                    let c0 = matrix_ext::fp4_encode_rne(sr_round_f32_to_bits(x * scale, rand, 21));
-                    let c1 =
-                        matrix_ext::fp4_encode_rne(sr_round_f32_to_bits(y * scale, rand >> 16, 21));
-                    self.v[d][lane].write(Word::Ready(c0 | (c1 << 4)))?;
+                    let scale = mx_scale_f32(self.value(scale_op, lane)?);
+                    let old = match self.v[d][lane] {
+                        Word::Ready(v) => v,
+                        _ => 0,
+                    };
+                    let out = if small_fmt == "fp4" {
+                        // v_cvt_scalef32_sr_pk_fp4_f32 uses 2-dword src0; _{f16,bf16} packs 2 halves in 1 dword.
+                        let (x, y) = if body.ends_with("_f32") {
+                            let sr = reg(src0, RegFile::V, 2)?;
+                            (
+                                f32::from_bits(self.v[sr][lane].read()?),
+                                f32::from_bits(self.v[sr + 1][lane].read()?),
+                            )
+                        } else {
+                            (
+                                read_src_f32(self, src0, lane, false)?,
+                                read_src_f32(self, src0, lane, true)?,
+                            )
+                        };
+                        // OCP FP4 E2M1 has 1 mantissa bit => SR shift = 23 - 1 = 22.
+                        let c0 =
+                            matrix_ext::fp4_encode_rne(sr_round_f32_to_bits(x * scale, rand, 22));
+                        let c1 = matrix_ext::fp4_encode_rne(sr_round_f32_to_bits(
+                            y * scale,
+                            rand >> 16,
+                            22,
+                        ));
+                        let sh = dst_byte * 8;
+                        (old & !(0xffu32 << sh)) | ((c0 | (c1 << 4)) << sh)
+                    } else {
+                        let x = read_src_f32(self, src0, lane, op_sel[0] != 0)?;
+                        let b =
+                            pack_fp8_or_bf8_with_sr(x * scale, is_bf8, is_g942, Some(rand)) & 0xff;
+                        let sh = dst_byte * 8;
+                        (old & !(0xffu32 << sh)) | (b << sh)
+                    };
+                    self.v[d][lane].write(Word::Ready(out))?;
                 }
             }
             [dst, src, scale_op] if is_target_small => {
@@ -1378,7 +1589,7 @@ impl Wave {
                 let is_bf8 = small_fmt == "bf8";
                 for lane in self.active() {
                     let s = self.value(src, lane)?;
-                    let scale = f32::from_bits(self.value(scale_op, lane)?);
+                    let scale = mx_scale_f32(self.value(scale_op, lane)?);
                     let (x, y) = if body.ends_with("_bf16") {
                         (matrix::bf16(s & 0xffff), matrix::bf16(s >> 16))
                     } else if body.ends_with("_f16") {
@@ -1393,11 +1604,16 @@ impl Wave {
                     let out = if small_fmt == "fp4" {
                         let c0 = matrix_ext::fp4_encode_rne(x * scale);
                         let c1 = matrix_ext::fp4_encode_rne(y * scale);
-                        (old & 0xffff_ff00) | c0 | (c1 << 4)
+                        let sh = dst_byte * 8;
+                        (old & !(0xffu32 << sh)) | ((c0 | (c1 << 4)) << sh)
                     } else {
                         let c0 = pack_fp8_or_bf8_with_sr(x * scale, is_bf8, is_g942, None);
                         let c1 = pack_fp8_or_bf8_with_sr(y * scale, is_bf8, is_g942, None);
-                        (old & 0xffff_0000) | c0 | (c1 << 8)
+                        if dst_hi {
+                            (old & 0xffff) | (c0 << 16) | (c1 << 24)
+                        } else {
+                            (old & 0xffff_0000) | c0 | (c1 << 8)
+                        }
                     };
                     self.v[d][lane].write(Word::Ready(out))?;
                 }

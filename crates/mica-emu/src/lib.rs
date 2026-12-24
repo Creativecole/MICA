@@ -102,6 +102,7 @@ fn field(meta: &MpValue, name: &str) -> Result<usize, String> {
 fn launch(
     k: &KernelEntry,
     abi: u8,
+    groups: (u32, u32, u32),
     args: &[(bool, u32)],
     buffers: &[Vec<u8>],
 ) -> Result<(usize, Vec<u8>), String> {
@@ -200,9 +201,32 @@ fn launch(
             let hval: u64 = match hk {
                 "hidden_group_size_x" => wg as u64,
                 "hidden_group_size_y" | "hidden_group_size_z" => 1,
-                "hidden_grid_dims" => 1,
-                "hidden_shared_base" => SHARED_APERTURE,
-                "hidden_private_base" => PRIVATE_APERTURE,
+                "hidden_block_count_x" => u64::from(groups.0),
+                "hidden_block_count_y" => u64::from(groups.1),
+                "hidden_block_count_z" => u64::from(groups.2),
+                "hidden_grid_dims" => {
+                    if groups.2 > 1 {
+                        3
+                    } else if groups.1 > 1 {
+                        2
+                    } else {
+                        1
+                    }
+                }
+                "hidden_shared_base" => {
+                    if width == 4 {
+                        u64::from(SHARED_APERTURE_HI)
+                    } else {
+                        SHARED_APERTURE
+                    }
+                }
+                "hidden_private_base" => {
+                    if width == 4 {
+                        u64::from(PRIVATE_APERTURE_HI)
+                    } else {
+                        PRIVATE_APERTURE
+                    }
+                }
                 _ => 0,
             };
             let take = width.min(8);
@@ -340,6 +364,8 @@ struct LaunchCtx<'a> {
     props: u16,
     has_y: bool,
     has_z: bool,
+    groups_x: u32,
+    groups_y: u32,
     groups_z: u32,
     fp: wave::FpMode,
     alternate: bool,
@@ -384,6 +410,7 @@ fn run_workgroup_parallel_waves(
                 ctx.props,
                 (ctx.wg, 1, 1),
                 (x, y, z),
+                (ctx.groups_x, ctx.groups_y, ctx.groups_z),
                 ctx.private_bytes as u32,
                 ctx.rsrc1,
             );
@@ -602,6 +629,7 @@ fn run_workgroup(
                 ctx.props,
                 (ctx.wg, 1, 1),
                 (x, y, z),
+                (ctx.groups_x, ctx.groups_y, ctx.groups_z),
                 ctx.private_bytes as u32,
                 ctx.rsrc1,
             );
@@ -660,7 +688,10 @@ fn run_workgroup(
                         }
                     })?;
                 if let (Some(before), Some(event)) = (snapshot, report.event()) {
-                    event.next_pc = if matches!(ins.fast, FastOp::Endpgm) {
+                    event.next_pc = if matches!(ins.fast, FastOp::Endpgm)
+                        || w.halted
+                        || w.index >= instrs.len()
+                    {
                         None
                     } else {
                         Some(instrs[w.index].pc)
@@ -716,7 +747,7 @@ fn execute(
         .iter()
         .find(|k| k.name == symbol)
         .ok_or_else(|| format!("unknown kernel {symbol}"))?;
-    let (wg, data) = launch(k, image[8], args, buffers)?;
+    let (wg, data) = launch(k, image[8], groups, args, buffers)?;
     let program = decode(k, obj.target)?;
     let mut report = Report::new_hot(
         obj.target.spec().lds_banks as usize,
@@ -772,6 +803,8 @@ fn execute(
         },
         has_y,
         has_z,
+        groups_x: groups.0,
+        groups_y: groups.1,
         groups_z: groups.2,
         fp: wave::FpMode {
             denorm: desc.float_denorm_mode & 3,
@@ -1024,10 +1057,17 @@ impl Instruction {
             let taken = orig_exec & mask;
             let fall = orig_exec & !mask;
             if taken != 0 && fall != 0 {
+                // Hardware executes the path with fewer active lanes first to bound stack depth.
                 wave.fork_stack.push((orig_exec, None));
-                wave.fork_stack.push((fall, Some(wave.index + 1)));
-                wave.exec = taken;
-                wave.index = target;
+                if taken.count_ones() <= fall.count_ones() {
+                    wave.fork_stack.push((fall, Some(wave.index + 1)));
+                    wave.exec = taken;
+                    wave.index = target;
+                } else {
+                    wave.fork_stack.push((taken, Some(target)));
+                    wave.exec = fall;
+                    wave.index += 1;
+                }
                 return Ok(());
             } else if taken != 0 {
                 wave.exec = taken;
@@ -1037,36 +1077,46 @@ impl Instruction {
             wave.exec = fall;
         } else if self.ins.mnemonic == "s_cbranch_g_fork" {
             let mask = wave.read_sgpr64(&self.ins.operands[0])?;
-            let addr = wave.read_sgpr64(&self.ins.operands[1])?;
-            let target = program
-                .binary_search_by_key(&addr.wrapping_sub(base), |s| s.pc as u64)
-                .map_err(|_| format!("invalid s_cbranch_g_fork target {addr:#x}"))?;
             let orig_exec = wave.exec;
             let taken = orig_exec & mask;
             let fall = orig_exec & !mask;
-            if taken != 0 && fall != 0 {
-                wave.fork_stack.push((orig_exec, None));
-                wave.fork_stack.push((fall, Some(wave.index + 1)));
-                wave.exec = taken;
-                wave.index = target;
-                return Ok(());
-            } else if taken != 0 {
+            if taken != 0 {
+                let addr = wave.read_sgpr64(&self.ins.operands[1])?;
+                let target = program
+                    .binary_search_by_key(&addr.wrapping_sub(base), |s| s.pc as u64)
+                    .map_err(|_| format!("invalid s_cbranch_g_fork target {addr:#x}"))?;
+                if fall != 0 {
+                    wave.fork_stack.push((orig_exec, None));
+                    if taken.count_ones() <= fall.count_ones() {
+                        wave.fork_stack.push((fall, Some(wave.index + 1)));
+                        wave.exec = taken;
+                        wave.index = target;
+                    } else {
+                        wave.fork_stack.push((taken, Some(target)));
+                        wave.exec = fall;
+                        wave.index += 1;
+                    }
+                    return Ok(());
+                }
                 wave.exec = taken;
                 wave.index = target;
                 return Ok(());
             }
             wave.exec = fall;
         } else if self.ins.mnemonic == "s_cbranch_join" {
-            match wave.fork_stack.pop() {
-                Some((saved_mask, Some(resume_idx))) => {
-                    wave.exec = saved_mask;
-                    wave.index = resume_idx;
-                    return Ok(());
+            let saved_csp = wave.scalar(&self.ins.operands[0])?;
+            if (wave.fork_stack.len() as u32) > saved_csp {
+                match wave.fork_stack.pop() {
+                    Some((saved_mask, Some(resume_idx))) => {
+                        wave.exec = saved_mask;
+                        wave.index = resume_idx;
+                        return Ok(());
+                    }
+                    Some((orig_exec, None)) => {
+                        wave.exec = orig_exec;
+                    }
+                    None => {}
                 }
-                Some((orig_exec, None)) => {
-                    wave.exec = orig_exec;
-                }
-                None => {}
             }
         } else if let Some(target) = self.target {
             if wave.taken(&self.ins.mnemonic)? {
@@ -1106,6 +1156,10 @@ fn decode(k: &KernelEntry, target: mica_isa::Target) -> Result<Program, String> 
                 | "s_cbranch_vccnz"
                 | "s_call_b64"
                 | "s_cbranch_i_fork"
+                | "s_cbranch_cdbgsys"
+                | "s_cbranch_cdbgsys_and_user"
+                | "s_cbranch_cdbgsys_or_user"
+                | "s_cbranch_cdbguser"
         ) {
             // SOPP displacements count dwords starting after the branch. A literal
             // extension word must never become an instruction entry point.
