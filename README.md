@@ -70,11 +70,11 @@ See [kernels][kernels], [emulation][emulation], [binary rewriting][rewrite], and
 
 See [AGENTS.md][agents] for the repository map and invariants. Design notes live in [architecture][arch], [threat model][threat], [MI300X profiling][roofline], and [docs/][docs].
 
+Inspired by [rumisle/thin](https://github.com/rumisle/thin).
+
 ## License
 
 Apache-2.0 ([LICENSE][license]). Decoder tables are generated from AMD's MIT-licensed [GPU ISA specifications](https://gpuopen.com/machine-readable-isa/); see [NOTICE][notice].
-
-Inspired by [rumisle/thin](https://github.com/rumisle/thin).
 
 [license]: LICENSE
 [notice]: NOTICE
