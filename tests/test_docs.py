@@ -128,3 +128,31 @@ def test_docs_use_lowercase_kebab_case_filenames() -> None:
         if p.name != "README.md" and not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*\.md", p.name)
     ]
     assert bad == [], f"docs/ files must use lowercase kebab-case: {bad}"
+
+
+def test_all_kernels_are_documented_in_kernels_doc() -> None:
+    """Every kernel module under `kernels/` is named in `docs/kernels.md`."""
+    kernels_doc = (ROOT / "docs" / "kernels.md").read_text(encoding="utf-8")
+    missing = [
+        p.name
+        for p in sorted((ROOT / "kernels").glob("*.py"))
+        if p.name != "__init__.py" and f"kernels/{p.name}" not in kernels_doc
+    ]
+    assert missing == [], f"kernels missing from docs/kernels.md: {missing}"
+
+
+def test_all_docs_are_indexed_in_readme_and_agents() -> None:
+    """Every document under `docs/` (except `README.md`) is indexed in `docs/README.md` and `AGENTS.md`."""
+    docs_readme = (ROOT / "docs" / "README.md").read_text(encoding="utf-8")
+    agents_md = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    missing_readme: list[str] = []
+    missing_agents: list[str] = []
+    for doc in sorted((ROOT / "docs").glob("*.md")):
+        if doc.name == "README.md":
+            continue
+        if doc.name not in docs_readme:
+            missing_readme.append(doc.name)
+        if f"docs/{doc.name}" not in agents_md:
+            missing_agents.append(f"docs/{doc.name}")
+    assert missing_readme == [], f"docs missing from docs/README.md: {missing_readme}"
+    assert missing_agents == [], f"docs missing from AGENTS.md: {missing_agents}"

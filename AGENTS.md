@@ -64,7 +64,10 @@ uv run --no-sync pytest -ra
 
 - `crates/mica-py` must pass `tools.check_binding` (`tools/binding-check`): flat layout, no business loops/branches, max 40 lines per function and 400 per file.
 - `crates/mica-verify` must keep zero dependency on `crates/mica-passes` (checked in CI via `cargo tree --locked -p mica-verify`).
-- Structural laws (crate DAG, zero `unsafe`, `mod.rs`-free layout, stdlib-only core, import latency/purity, shrink-only file-size ratchets in `tests/budgets.toml`) and executable docs are enforced by `tests/test_architecture.py` and `tests/test_docs.py`.
+- Structural laws (exact crate DAG, minimal third-party dep allowlist, zero `unsafe`, zero `todo!`/`unimplemented!`/`dbg!`/`println!` in library crates, `mod.rs`-free layout, stdlib-only Python core, import latency/purity, shrink-only file-size ratchets in `tests/budgets.toml`) and executable docs (including bidirectional kernel/doc inventory checks) are enforced by `tests/test_architecture.py` and `tests/test_docs.py`.
+- Keep lasting constraints here, external requirements beside code, and executable invariants in tests. Get explicit user approval before creating new freeform Markdown docs.
+- Library crates return typed `Result` / `Diag` errors on untrusted inputs (never panic on malformed ELF, assembly, or IR). Diagnostics use concise, lowercase, actionable text with no host paths.
+- Keep private host paths, session labels, and internal notes out of code, docs, fixtures, and commits.
 - The default compiler path never reorders, fuses, or silently spills instructions; binary reordering lives exclusively under `crates/mica-passes/src/rewrite/` and is gated by `equiv.rs` and wait/hazard checks.
 - Changes under the protected surface listed in `docs/verification-threat-model.md` require human maintainer review; `tools.check_proof_policy --diff-base origin/main` flags them on PRs.
 - Keep CPU validation distinct from hardware validation. MI300X GPU correctness, `mica benchmark --gpu` timings, and hardware stall counts remain `NOT_RUN` / unverified until executed on physical hardware.

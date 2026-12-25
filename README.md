@@ -2,20 +2,21 @@
 
 **Machine Instruction Compiler & Analyzer for AMD CDNA GPUs.**
 
-MICA is an instruction-level Python DSL and Rust toolchain targeting CDNA 3 (**gfx942** / MI300X)
-and CDNA 4 (**gfx950** / MI350X): deterministic compilation to native ELF64 `.co`, independent
-formal verification (Lean 4 / Z3 / `mica-verify`), Wave64 CPU emulation, and equivalence-checked
-binary rewriting.
+MICA is an instruction-level Python DSL and 100% safe Rust toolchain (`#![forbid(unsafe_code)]`,
+minimal core dependencies, zero Python runtime dependencies) targeting AMD CDNA 3 (**gfx942** /
+MI300X) and CDNA 4 (**gfx950** / MI350X).
 
-> Both `gfx942` and `gfx950` targets are CPU-verified (including LLVM 22 differential tests);
-> physical silicon benchmarks remain `NOT_RUN` until executed on hardware.
+> [!NOTE]
+> Both `gfx942` and `gfx950` targets are CPU-verified (including LLVM 22 differential suites and a
+> [100% static CDNA 3/4 ISA dispatch gate](tests/test_emu_tier_b.py)); physical silicon timings and
+> hardware counters remain `NOT_RUN` until executed on MI300X/MI350X hardware.
 
-| Layer | What it provides | Reference |
+| Layer | Capabilities & enforced guarantees | Reference |
 | --- | --- | --- |
-| **Compiler & DSL** | Exact-order Python DSL, CFG `s_waitcnt` lowering, aligned `v`/`s`/`a` regalloc, CDNA hazard padding, native ELF64 emitter | [Architecture][arch] · [Kernels][kernels] |
-| **Formal Verification** | Lean 4 layout/swizzle/regalloc proofs, Z3 BitVec address safety, independent `mica-verify` TCB (zero dep on `mica-passes`) | [Verification][formal] · [Threat Model][threat] |
-| **Wave64 Emulator** | Pure-Rust CPU interpreter, `check_async` dual-wave-order replay, dynamic hazards, MFMA/MX models, structured traces | [Emulation][emulation] |
-| **Binary Rewriter** | Alias-aware DAG scheduler, wait/NOP compaction, independent CFG+DAG equivalence verifier (`equiv.rs`) | [Binary Rewrite][rewrite] · [MI300X Guide][roofline] |
+| **Compiler & DSL** | Exact-order Python DSL, CFG `s_waitcnt` lowering, aligned `v`/`s`/`a` regalloc, CDNA hazard padding, table-driven 20-family ELF64 emitter | [architecture][arch] · [kernels][kernels] |
+| **Formal Verification** | Lean 4 layout/swizzle/regalloc proofs, Z3 BitVec address safety, independent `mica-verify` TCB (zero dep on `mica-passes`), [proof-policy gate](tools/check_proof_policy.py) | [formal-verification][formal] · [threat-model][threat] |
+| **Wave64 Emulator** | Pure-Rust CPU interpreter, `check_async` dual-wave-order replay, dynamic hazards, MFMA/MX models, structured traces | [emulation][emulation] |
+| **Binary Rewriter** | Alias/latency/LDS-bank-aware DAG scheduler, wait/NOP compaction, independent CFG+DAG equivalence verifier (`equiv.rs`) | [binary-rewrite][rewrite] · [roofline-guide][roofline] |
 
 ## Install
 
@@ -24,9 +25,8 @@ uv sync --locked --extra dev
 uv run maturin develop --release
 ```
 
-Requires Rust 1.86+, Python 3.12+, and [uv](https://docs.astral.sh/uv/) (zero mandatory third-party
-Python runtime dependencies). Optional extras: LLVM 22 (`llvm-mc`, `llvm-objdump`, `ld.lld`),
-Lean 4 + Z3 (`--extra verify`), and PyTorch (`--with torch`).
+Requires Rust 1.86+, Python 3.12+, and [uv](https://docs.astral.sh/uv/). Optional extras: LLVM 22
+(`llvm-mc`, `llvm-objdump`, `ld.lld`), Lean 4 + Z3 (`--extra verify`), and PyTorch (`--with torch`).
 
 ## Example
 
@@ -83,9 +83,10 @@ uv run python -m tools.check_binding
 uv run pytest -ra
 ```
 
-Repository map and invariants live in [AGENTS.md][agents]; structural laws, file-size ratchets, and
-executable doc tests are enforced automatically in `tests/test_architecture.py` and
-`tests/test_docs.py`. Full documentation is in [docs/][docs].
+Lasting invariants live in [AGENTS.md][agents]; architectural laws (crate DAG, external-dep
+allowlist, zero `unsafe`, file-size ratchets) and executable doc tests live in
+[test_architecture.py](tests/test_architecture.py) and [test_docs.py](tests/test_docs.py). Full
+documentation is indexed in [docs/][docs].
 
 ## Acknowledgments
 

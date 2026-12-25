@@ -46,8 +46,20 @@ ALLOWED_CRATE_DEPS: dict[str, set[str]] = {
     },
 }
 
+ALLOWED_EXTERNAL_DEPS: dict[str, set[str]] = {
+    "mica-isa": {"serde", "serde_json"},
+    "mica-ir": {"serde"},
+    "mica-verify": {"serde", "serde_json", "sha2"},
+    "mica-passes": {"serde"},
+    "mica-audit": {"serde"},
+    "mica-emu": {"serde"},
+    "mica-codegen": {"serde", "serde_json"},
+    "mica-py": {"pyo3", "serde", "serde_json"},
+}
+
 _TARGET_NAMES_RE = re.compile(r"\b(gfx942|gfx950)\b", re.IGNORECASE)
 _UNSAFE_TOKEN_RE = re.compile(r"\bunsafe\b")
+_FORBIDDEN_LIB_MACRO_RE = re.compile(r"\b(todo|unimplemented|dbg|println|eprintln)!")
 
 
 def _load_toml(path: Path) -> dict:
@@ -93,6 +105,33 @@ def test_workspace_crate_dependency_dag() -> None:
             violations.append(f"{name} [dev-dependencies] exceeds layer: {sorted(extra_dev)}")
 
     assert violations == [], "\n".join(violations)
+
+
+def test_workspace_external_dependencies_are_minimal() -> None:
+    """Core crates stay minimal; adding a third-party crate requires updating this contract."""
+    crates_dir = ROOT / "crates"
+    ws_names = set(ALLOWED_CRATE_DEPS)
+    violations: list[str] = []
+    for name, allowed in sorted(ALLOWED_EXTERNAL_DEPS.items()):
+        manifest = _load_toml(crates_dir / name / "Cargo.toml")
+        ext = set((manifest.get("dependencies") or {}).keys()) - ws_names
+        if ext != allowed:
+            violations.append(f"{name} external deps: got {sorted(ext)}, expected {sorted(allowed)}")
+    assert violations == [], "\n".join(violations)
+
+
+def test_library_crates_have_no_stub_or_stdio_macros() -> None:
+    """Non-test library code never contains `todo!`, `unimplemented!`, `dbg!`, or `println!`/`eprintln!`."""
+    hits: list[str] = []
+    for rs_file in sorted((ROOT / "crates").rglob("*.rs")):
+        if "tests" in rs_file.parts or rs_file.name == "tests.rs":
+            continue
+        body = rs_file.read_text(encoding="utf-8").split("#[cfg(test)]", 1)[0]
+        cleaned = _strip_rust_line_comments_and_strings(body)
+        for lineno, line in enumerate(cleaned.splitlines(), 1):
+            if _FORBIDDEN_LIB_MACRO_RE.search(line):
+                hits.append(f"{_rel(rs_file)}:{lineno}: {line.strip()}")
+    assert hits == [], "forbidden macro in library crate:\n" + "\n".join(hits)
 
 
 def test_all_crates_inherit_workspace_lints_and_forbid_unsafe() -> None:
