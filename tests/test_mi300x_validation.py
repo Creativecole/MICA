@@ -67,14 +67,18 @@ def test_padded_kernargs():
 
 
 @pytest.mark.skipif(not os.getenv("MICA_AITER_CACHE"), reason="requires pinned AITER cache")
-def test_pinned_gfx942_rewrites():
+@pytest.mark.parametrize("binary", [False, True])
+def test_pinned_gfx942_rewrites(binary):
     jobs = validation.aiter_jobs(Path(os.environ["MICA_AITER_CACHE"]), 7)
-    pairs = [validation.aiter_pair(job, False) for job in jobs]
+    pairs = [validation.aiter_pair(job, False, schedule_binary=binary) for job in jobs]
     assert len(pairs) == 7
     assert len({original["file"] for original, _ in pairs}) == 5
     for original, optimized in pairs:
         assert original["hardware"]["status"] == "NOT_RUN"
-        assert original["image"]["sha256"] != optimized["image"]["sha256"]
+        changed = original["image"]["sha256"] != optimized["image"]["sha256"]
+        assert optimized["image"]["changed"] == changed
+        # The waits-only pass leaves the pinned MHC and TopK kernels intact.
+        assert changed == (binary or "/pa/" in original["file"])
         assert optimized["reference"]["guard_ok"] and optimized["reference"]["inputs_unchanged"]
 
 
