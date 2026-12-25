@@ -795,28 +795,28 @@ impl Wave {
                         let byte = match code {
                             0..=7 => bytes[code as usize],
                             8 => {
-                                if y & 0x80 != 0 {
+                                if bytes[1] & 0x80 != 0 {
                                     0xff
                                 } else {
                                     0
                                 }
                             }
                             9 => {
-                                if y & 0x8000 != 0 {
+                                if bytes[3] & 0x80 != 0 {
                                     0xff
                                 } else {
                                     0
                                 }
                             }
                             10 => {
-                                if y & 0x80_0000 != 0 {
+                                if bytes[5] & 0x80 != 0 {
                                     0xff
                                 } else {
                                     0
                                 }
                             }
                             11 => {
-                                if y & 0x8000_0000 != 0 {
+                                if bytes[7] & 0x80 != 0 {
                                     0xff
                                 } else {
                                     0
