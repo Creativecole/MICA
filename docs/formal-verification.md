@@ -110,7 +110,7 @@ For every virtual value `v` with `(file, dwords, align, pinned, entry_live)` and
 
 ## Trusted Computing Base
 
-See [VERIFICATION_THREAT_MODEL.md](VERIFICATION_THREAT_MODEL.md) for the complete TCB enumeration, known holes, and reward-hacking defenses. Summary:
+See [verification-threat-model.md](verification-threat-model.md) for the complete TCB enumeration, known holes, and reward-hacking defenses. Summary:
 
 1. **Lean 4 kernel (`v4.37.1`)** and its standard axioms (`propext`, `Classical.choice`, `Quot.sound`).
 2. **Z3 SMT solver (`z3-solver==4.16.0.0`)** for BitVec unsatisfiability queries.
@@ -188,7 +188,7 @@ Artifact binding:
 ## Known Limitations and Initial Trust Baseline
 
 - **Initial Trust Baseline**: This branch introduces the initial formal specifications, locked theorem statements, proof policy, and CI workflows. An automated agent cannot self-certify that its own initial specifications match human engineering intent; **human maintainer review of `formal/specs/`, `formal/lean/Mica/SpecLock.lean`, `crates/mica-verify/`, `tools/check_proof_policy.py`, and `.github/workflows/formal-verification.yml` is mandatory before merging and before enabling required status checks**.
-- **Repository Configuration Needed**: GitHub branch protection rules, required status checks, and `CODEOWNERS` enforcement cannot be configured from inside a pull request. Maintainers must configure those settings on GitHub (see [VERIFICATION_THREAT_MODEL.md](VERIFICATION_THREAT_MODEL.md#required-manual-github-configuration)).
+- **Repository Configuration Needed**: GitHub branch protection rules, required status checks, and `CODEOWNERS` enforcement cannot be configured from inside a pull request. Maintainers must configure those settings on GitHub (see [verification-threat-model.md](verification-threat-model.md#required-manual-github-configuration)).
 - **Host vs Device Contract Split**: Kernel SMT proofs prove memory safety *conditional on* the launch contract enforced by the host grid helpers (`vadd_grid`, `gemm_grid`, `gemm_v2_grid`, `gemm_v3_grid`, `decode_grid`) plus the 64-bit allocator non-wraparound precondition (`base + byte_capacity <= 2^64`). Calling a raw kernel with unchecked arguments bypasses those preconditions.
 
 ## Reproduction Commands

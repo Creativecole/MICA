@@ -99,10 +99,10 @@ Apache License 2.0 ([LICENSE][license]); third-party attributions in [NOTICE][no
 [notice]: NOTICE
 [agents]: AGENTS.md
 [docs]: docs
-[arch]: docs/ARCHITECTURE.md
-[kernels]: docs/KERNELS.md
-[emulation]: docs/EMULATION.md
-[rewrite]: docs/BINARY_REWRITE.md
-[formal]: docs/FORMAL_VERIFICATION.md
-[threat]: docs/VERIFICATION_THREAT_MODEL.md
-[roofline]: docs/ROOFLINE_GUIDE.md
+[arch]: docs/architecture.md
+[kernels]: docs/kernels.md
+[emulation]: docs/emulation.md
+[rewrite]: docs/binary-rewrite.md
+[formal]: docs/formal-verification.md
+[threat]: docs/verification-threat-model.md
+[roofline]: docs/roofline-guide.md

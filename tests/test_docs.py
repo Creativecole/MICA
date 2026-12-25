@@ -1,6 +1,6 @@
 """Executable documentation and public-doc hygiene tests for MICA.
 
-Every code example in `README.md`, `docs/EMULATION.md`, and `docs/KERNELS.md` is executed
+Every code example in `README.md`, `docs/emulation.md`, and `docs/kernels.md` is executed
 rather than trusted on faith; every markdown link and `AGENTS.md` repository-map entry is
 verified against the live filesystem.
 """
@@ -95,28 +95,36 @@ def test_readme_example_executes() -> None:
 
 @pytest.mark.parametrize(
     "block_index",
-    range(len(_python_blocks(ROOT / "docs" / "EMULATION.md"))),
+    range(len(_python_blocks(ROOT / "docs" / "emulation.md"))),
 )
 def test_emulation_doc_examples_execute(block_index: int) -> None:
-    """Every Wave64 CPU emulation example in `docs/EMULATION.md` runs and passes its asserts."""
-    code = _python_blocks(ROOT / "docs" / "EMULATION.md")[block_index]
+    """Every Wave64 CPU emulation example in `docs/emulation.md` runs and passes its asserts."""
+    code = _python_blocks(ROOT / "docs" / "emulation.md")[block_index]
     ns: dict = {"__name__": "__main__"}
-    exec(compile(code, f"docs/EMULATION.md#block{block_index}", "exec"), ns)
+    exec(compile(code, f"docs/emulation.md#block{block_index}", "exec"), ns)
 
 
 def test_kernels_doc_cpu_examples_execute(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Every non-torch example in `docs/KERNELS.md` compiles and round-trips `.co` bytes."""
+    """Every non-torch example in `docs/kernels.md` compiles and round-trips `.co` bytes."""
     monkeypatch.syspath_prepend(str(ROOT))
     monkeypatch.chdir(tmp_path)
-    blocks = _python_blocks(ROOT / "docs" / "KERNELS.md")
-    assert blocks, "expected Python examples in docs/KERNELS.md"
+    blocks = _python_blocks(ROOT / "docs" / "kernels.md")
+    assert blocks, "expected Python examples in docs/kernels.md"
     ran = 0
     for idx, code in enumerate(blocks):
         if "import torch" in code:
             continue
         ns: dict = {"__name__": "__main__"}
-        exec(compile(code, f"docs/KERNELS.md#block{idx}", "exec"), ns)
+        exec(compile(code, f"docs/kernels.md#block{idx}", "exec"), ns)
         ran += 1
-    assert ran >= 5, f"expected at least 5 runnable CPU examples in docs/KERNELS.md, ran {ran}"
+    assert ran >= 5, f"expected at least 5 runnable CPU examples in docs/kernels.md, ran {ran}"
+def test_docs_use_lowercase_kebab_case_filenames() -> None:
+    """Files under `docs/` (except `README.md`) use lowercase kebab-case filenames."""
+    bad = [
+        p.name
+        for p in sorted((ROOT / "docs").glob("*.md"))
+        if p.name != "README.md" and not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*\.md", p.name)
+    ]
+    assert bad == [], f"docs/ files must use lowercase kebab-case: {bad}"

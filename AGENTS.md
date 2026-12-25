@@ -35,13 +35,13 @@ Python authors kernels and orchestrates tools. Rust implements IR snapshots, ISA
 | Doc | What |
 | --- | --- |
 | `docs/README.md` | Documentation index and reading guide. |
-| `docs/ARCHITECTURE.md` | Core compiler invariants, compilation pipeline, crate layering, and executable laws. |
-| `docs/KERNELS.md` | Native compilation, all 13 kernel specs/contracts, roundtrip/audit CLI, optional PyTorch/hipBLASLt harnesses, and ROCm GPU tests. |
-| `docs/EMULATION.md` | Wave64 CPU execution model, `check_async` replay, arithmetic models, tracing, 80-binary compatibility, and AITER regressions. |
-| `docs/BINARY_REWRITE.md` | Binary rewrite pipeline, alias/DAG/NOP passes, equivalence verifier, fuzzing, and 47-run evaluation numbers. |
-| `docs/FORMAL_VERIFICATION.md` | Verification taxonomy, Lean 4 / Z3 / `mica-verify` specs, and exit codes. |
-| `docs/VERIFICATION_THREAT_MODEL.md` | Threat model, TCB components, untrusted passes, and protected verification surface. |
-| `docs/ROOFLINE_GUIDE.md` | MI300X preflight, validation, timing protocol, `rocprofv3` counters, and roofline inputs. |
+| `docs/architecture.md` | Core compiler invariants, compilation pipeline, crate layering, and executable laws. |
+| `docs/kernels.md` | Native compilation, all 13 kernel specs/contracts, roundtrip/audit CLI, optional PyTorch/hipBLASLt harnesses, and ROCm GPU tests. |
+| `docs/emulation.md` | Wave64 CPU execution model, `check_async` replay, arithmetic models, tracing, 80-binary compatibility, and AITER regressions. |
+| `docs/binary-rewrite.md` | Binary rewrite pipeline, alias/DAG/NOP passes, equivalence verifier, fuzzing, and 47-run evaluation numbers. |
+| `docs/formal-verification.md` | Verification taxonomy, Lean 4 / Z3 / `mica-verify` specs, and exit codes. |
+| `docs/verification-threat-model.md` | Threat model, TCB components, untrusted passes, and protected verification surface. |
+| `docs/roofline-guide.md` | MI300X preflight, validation, timing protocol, `rocprofv3` counters, and roofline inputs. |
 
 ## Build and Test
 
@@ -66,5 +66,5 @@ uv run --no-sync pytest -ra
 - `crates/mica-verify` must keep zero dependency on `crates/mica-passes` (checked in CI via `cargo tree --locked -p mica-verify`).
 - Structural laws (crate DAG, zero `unsafe`, `mod.rs`-free layout, stdlib-only core, import latency/purity, shrink-only file-size ratchets in `tests/budgets.toml`) and executable docs are enforced by `tests/test_architecture.py` and `tests/test_docs.py`.
 - The default compiler path never reorders, fuses, or silently spills instructions; binary reordering lives exclusively under `crates/mica-passes/src/rewrite/` and is gated by `equiv.rs` and wait/hazard checks.
-- Changes under the protected surface listed in `docs/VERIFICATION_THREAT_MODEL.md` require human maintainer review; `tools.check_proof_policy --diff-base origin/main` flags them on PRs.
+- Changes under the protected surface listed in `docs/verification-threat-model.md` require human maintainer review; `tools.check_proof_policy --diff-base origin/main` flags them on PRs.
 - Keep CPU validation distinct from hardware validation. MI300X GPU correctness, `mica benchmark --gpu` timings, and hardware stall counts remain `NOT_RUN` / unverified until executed on physical hardware.
