@@ -74,7 +74,7 @@ Inspired by [rumisle/thin](https://github.com/rumisle/thin).
 
 ## License
 
-Apache-2.0 ([LICENSE][license]). Decoder tables are generated from AMD's MIT-licensed [GPU ISA specifications](https://gpuopen.com/machine-readable-isa/); see [NOTICE][notice].
+Apache License 2.0 ([LICENSE][license]); third-party attributions in [NOTICE][notice].
 
 [license]: LICENSE
 [notice]: NOTICE
