@@ -151,4 +151,42 @@ impl FpMode {
             .to_bits()
         }
     }
+
+    pub(super) fn apply_f32_out_mods(self, bits: u32, scale: f32, clamp: bool) -> u32 {
+        if scale == 1.0 && !clamp {
+            return bits;
+        }
+        let mut v = f32::from_bits(bits);
+        if scale != 1.0 {
+            v = self.output(v * scale);
+        }
+        if clamp {
+            v = if v.is_nan() || v <= 0.0 {
+                0.0
+            } else if v >= 1.0 {
+                1.0
+            } else {
+                v
+            };
+        }
+        v.to_bits()
+    }
+}
+
+/// Parses FP32 VOP3 output modifiers (`clamp`, `mul:2`, `mul:4`, `div:2`).
+/// Returns `None` if any modifier is unrecognized.
+pub(super) fn f32_out_mods(mods: &[mica_isa::asm::ParsedMod]) -> Option<(f32, bool)> {
+    use mica_isa::asm::ParsedMod;
+    let mut scale = 1.0f32;
+    let mut clamp = false;
+    for m in mods {
+        match m {
+            ParsedMod::Flag(f) if f == "clamp" => clamp = true,
+            ParsedMod::KeyValue { key, value } if key == "mul" && value == "2" => scale = 2.0,
+            ParsedMod::KeyValue { key, value } if key == "mul" && value == "4" => scale = 4.0,
+            ParsedMod::KeyValue { key, value } if key == "div" && value == "2" => scale = 0.5,
+            _ => return None,
+        }
+    }
+    Some((scale, clamp))
 }

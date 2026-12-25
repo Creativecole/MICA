@@ -166,15 +166,19 @@ impl Wave {
                 ),
                 _ => false,
             })
+        } else if op.starts_with("v_") && op.ends_with("_f32") {
+            super::fp::f32_out_mods(&i.mods).is_some()
         } else {
             (op.starts_with("v_")
-                && (op.ends_with("_f32")
-                    || op.ends_with("_f64")
-                    || op.ends_with("_f16")
-                    || op.ends_with("_bf16")))
+                && (op.ends_with("_f64") || op.ends_with("_f16") || op.ends_with("_bf16")))
                 && i.mods
                     .iter()
                     .all(|m| matches!(m, ParsedMod::Flag(f) if f == "clamp"))
+        };
+        let (omod_scale, do_clamp) = if op.starts_with("v_") && op.ends_with("_f32") {
+            super::fp::f32_out_mods(&i.mods).unwrap_or((1.0, false))
+        } else {
+            (1.0, false)
         };
         if op != "s_waitcnt" && !i.mods.is_empty() {
             let smem_ok = is_smem_op
@@ -324,7 +328,12 @@ impl Wave {
                         "v_ceil_f32" => self.fp.output(x.ceil()).to_bits(),
                         "v_trunc_f32" => self.fp.output(x.trunc()).to_bits(),
                         "v_rndne_f32" => self.fp.output(x.round_ties_even()).to_bits(),
-                        "v_cvt_f16_f32" => vector::pack_f16_rne(x),
+                        "v_cvt_f16_f32" => {
+                            let mod_bits =
+                                self.fp
+                                    .apply_f32_out_mods(x.to_bits(), omod_scale, do_clamp);
+                            vector::pack_f16_rne(f32::from_bits(mod_bits))
+                        }
                         "v_cvt_u32_f32" => {
                             if x.is_nan() || x <= 0.0 {
                                 0
@@ -346,6 +355,12 @@ impl Wave {
                             }
                         }
                     };
+                    let bits = if matches!(op, "v_cvt_f16_f32" | "v_cvt_u32_f32" | "v_cvt_i32_f32")
+                    {
+                        bits
+                    } else {
+                        self.fp.apply_f32_out_mods(bits, omod_scale, do_clamp)
+                    };
                     self.v[d][lane].write(Word::Ready(bits))?;
                 }
             }
@@ -359,7 +374,10 @@ impl Wave {
                     if i.op_neg & (1 << 1) != 0 {
                         x = -x;
                     }
-                    self.v[d][lane].write(Word::Ready(x.to_bits()))?;
+                    let bits = self
+                        .fp
+                        .apply_f32_out_mods(x.to_bits(), omod_scale, do_clamp);
+                    self.v[d][lane].write(Word::Ready(bits))?;
                 }
             }
             ("v_add_co_u32", [dst, a, b]) => {
@@ -423,7 +441,9 @@ impl Wave {
                     } else {
                         f64::from(raw as i32)
                     };
-                    self.v[d][lane].write(Word::Ready(self.fp.round_sum(x as f32, x, 0.0)))?;
+                    let raw = self.fp.round_sum(x as f32, x, 0.0);
+                    let bits = self.fp.apply_f32_out_mods(raw, omod_scale, do_clamp);
+                    self.v[d][lane].write(Word::Ready(bits))?;
                 }
             }
             ("v_ffbl_b32", [dst, a]) => {
@@ -480,6 +500,7 @@ impl Wave {
                             self.fp.f32_minmax(t, lo_xy, true)
                         }
                     };
+                    let bits = self.fp.apply_f32_out_mods(bits, omod_scale, do_clamp);
                     self.v[d][lane].write(Word::Ready(bits))?;
                 }
             }
@@ -489,7 +510,10 @@ impl Wave {
                     let x = self.f32_src(i, 1, lane)?;
                     let y = self.f32_src(i, 2, lane)?;
                     let z = self.fp.input(f32::from_bits(self.v[d][lane].read()?));
-                    self.v[d][lane].write(Word::Ready(self.fp.f32_fma(x, y, z)))?;
+                    let bits =
+                        self.fp
+                            .apply_f32_out_mods(self.fp.f32_fma(x, y, z), omod_scale, do_clamp);
+                    self.v[d][lane].write(Word::Ready(bits))?;
                 }
             }
             ("v_add_f32", [dst, a, b]) => {
@@ -514,7 +538,12 @@ impl Wave {
                             if i.op_neg & (1 << 2) != 0 {
                                 y = -y;
                             }
-                            Word::Ready(self.fp.add(x, y, false))
+                            let bits = self.fp.apply_f32_out_mods(
+                                self.fp.add(x, y, false),
+                                omod_scale,
+                                do_clamp,
+                            );
+                            Word::Ready(bits)
                         }
                     };
                     self.v[d][lane].write(next)?;
@@ -535,6 +564,7 @@ impl Wave {
                         "v_max_f32" => self.fp.f32_minmax(x, y, true),
                         _ => self.fp.f32_minmax(x, y, false),
                     };
+                    let bits = self.fp.apply_f32_out_mods(bits, omod_scale, do_clamp);
                     self.v[d][lane].write(Word::Ready(bits))?;
                 }
             }

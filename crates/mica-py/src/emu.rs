@@ -5,7 +5,8 @@ use pyo3::{prelude::*, types::PyBytes};
 type ResultBuffers<'py> = (String, Vec<Bound<'py, PyBytes>>);
 
 #[pyfunction]
-#[pyo3(signature=(image,symbol,groups,args,buffers,trace,check_async=false))]
+#[pyo3(signature=(image,symbol,groups,args,buffers,trace,check_async=false,async_schedules=0,async_seed=0))]
+#[allow(clippy::too_many_arguments)]
 fn emulate_co<'py>(
     py: Python<'py>,
     image: &[u8],
@@ -15,12 +16,14 @@ fn emulate_co<'py>(
     mut buffers: Vec<Vec<u8>>,
     trace: Option<&str>,
     check_async: bool,
+    async_schedules: usize,
+    async_seed: u64,
 ) -> PyResult<ResultBuffers<'py>> {
     let config = trace
         .map(serde_json::from_str)
         .transpose()
         .map_err(to_py_err)?;
-    let report = mica_emu::emulate_checked(
+    let report = mica_emu::emulate_checked_seeded(
         image,
         symbol,
         groups,
@@ -28,6 +31,8 @@ fn emulate_co<'py>(
         &mut buffers,
         config,
         check_async,
+        async_schedules,
+        async_seed,
     )
     .map_err(to_py_err)?;
     Ok((

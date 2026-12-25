@@ -140,7 +140,7 @@ uv run python -m tools.aiter_seam --cache target/aiter --drain -o target/emu-rep
 
 The opt-in compiler scheduler increased static overlap from 0 to 6 on GEMM v2 and 0 to 3 on Decode GEMV for both `gfx942` and `gfx950`, with bitwise-identical outputs and passing independent verification.
 
-Original `gfx942` MHC Seam v4s fails strict emulation at `+0xa58` on a pending load. The `--drain` experiment replaces nine raw `0xcf7f` waits with `vmcnt(0)` in memory; seed 7 with two tokens matched NumPy for both BF16 outputs and FP32 statistics. That modified image is excluded from original-binary counts.
+Original `gfx942` MHC Seam v4s fails strict emulation at `+0xa58` on a pending load because it issues 101 vector memory operations before the first raw `s_waitcnt 0xcf7f` wait (relying on 6-bit `VM_CNT=63` hardware saturation rather than explicit counter tracking). The `--drain` experiment replaces nine raw `0xcf7f` waits with `vmcnt(0)` in memory; seed 7 with two tokens matched NumPy for both BF16 outputs and FP32 statistics. That modified image is excluded from original-binary counts, and strict emulation intentionally keeps rejecting the original binary.
 
 ## AITER CPU Regressions
 
@@ -170,6 +170,8 @@ MICA_AITER_CACHE=/tmp/mica_aiter_cache uv run pytest tests/test_aiter_regression
 
 ## Supported Extensions and Coverage
 
+- **Seeded randomized async replay (`emulate_co(..., check_async=True, async_schedules=N, async_seed=S)`):** in addition to forward and reverse delayed-store replay, `async_schedules` (0..64) executes seeded random wave-interleaving quanta (`1..=8` instructions), shuffled workgroup order, and shuffled barrier-publish order, rejecting launches whose final buffer bytes differ across any schedule.
+- **Semantic differential suite ([`tests/test_emu_semantics_diff.py`](../tests/test_emu_semantics_diff.py)):** covers FP32/FP16 boundaries (`+0/-0`, `Inf`, `NaN`, subnormals, `clamp`, `mul:2`, `abs`/`neg`), randomized Wave64 integer/carry/shift/bitfield ops, `EXEC`/`VCC`/`SCC` combinations, `ds_bpermute_b32`/`v_mov_b32_dpp` shuffles, multi-schedule replay on `vadd`/`gemm_v2`/`rmsnorm`/`flash_attention`, and an intentionally racy multi-wave negative control.
 - **100% static CDNA 3/4 ISA coverage gate ([`tests/test_emu_tier_b.py`](../tests/test_emu_tier_b.py)):** verifies every non-privileged mnemonic in the embedded `gfx942` and `gfx950` AMD XML ISA tables has execution dispatch coverage across `crates/mica-emu/src/{lib,program,wave}.rs` and `wave/*.rs`.
 - **Tier A & Tier B LLVM 22 end-to-end suites ([`tests/test_emu_tier_a.py`](../tests/test_emu_tier_a.py), [`tests/test_emu_tier_b.py`](../tests/test_emu_tier_b.py)):** cover `SCRATCH` and `FLAT` memory apertures, `MTBUF`/format/DMA transfers, full `DS` and global/LDS atomics, generalized `DPP16`/`SDWA`, `VOP3SD`/FP64 arithmetic, `s_call_b64`/`s_setpc_b64`/`s_swappc_b64`/fork-join control flow, `SOPK`/SMEM ops, sparse `SMFMAC`, `MX` conversions, `HW_REG_MODE`, and full AMDHSA ABI register initialization.
 - **ABI v4 & legacy extensions:** padded kernargs (`by_value` `pad` / `*_pad` slots of 4, 8, or 12 bytes, zero-filled), SMEM global loads, `global_* ... off` 64-bit VGPR pointers, `buffer_load_short_d16`, `s_set_gpr_idx_on`/`off` (mode 8 on `v_writelane_b32`), FP32 `abs`/`neg` modifiers, and unpublished-LDS poison propagation.

@@ -106,7 +106,16 @@ pub fn emulate_with_trace(
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    runner::execute(image, symbol, groups, args, buffers, config, false, cpus)
+    runner::execute(
+        image,
+        symbol,
+        groups,
+        args,
+        buffers,
+        config,
+        runner::ScheduleMode::Forward,
+        cpus,
+    )
 }
 
 /// Optionally replay the launch against private buffers in the opposite wave order.
@@ -120,16 +129,51 @@ pub fn emulate_checked(
     config: Option<TraceConfig>,
     check_async: bool,
 ) -> Result<Report, String> {
-    if !check_async {
+    emulate_checked_seeded(
+        image,
+        symbol,
+        groups,
+        args,
+        buffers,
+        config,
+        check_async,
+        0,
+        0,
+    )
+}
+
+/// Replay the launch under forward order, optional reverse order, and `async_schedules`
+/// seeded randomized wave-interleaving schedules. Commits only if every schedule matches.
+#[allow(clippy::too_many_arguments)]
+pub fn emulate_checked_seeded(
+    image: &[u8],
+    symbol: &str,
+    groups: (u32, u32, u32),
+    args: &[(bool, u32)],
+    buffers: &mut [Vec<u8>],
+    config: Option<TraceConfig>,
+    check_async: bool,
+    async_schedules: usize,
+    async_seed: u64,
+) -> Result<Report, String> {
+    if !check_async && async_schedules == 0 {
         return emulate_with_trace(image, symbol, groups, args, buffers, config);
     }
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
+    let mut schedules = Vec::with_capacity(usize::from(check_async) + async_schedules);
+    if check_async {
+        schedules.push(("reverse".to_owned(), runner::ScheduleMode::Reverse));
+    }
+    for i in 0..async_schedules {
+        let seed = async_seed ^ ((i as u64).wrapping_add(1)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        schedules.push((format!("rand-{i}"), runner::ScheduleMode::Randomized(seed)));
+    }
     let half_cpus = (cpus / 2).max(1);
     let mut baseline = buffers.to_vec();
-    let mut alternate = baseline.clone();
-    let (res_b, res_a) = std::thread::scope(|s| {
+    let template = baseline.clone();
+    let (res_b, replays) = std::thread::scope(|s| {
         let h_b = s.spawn(|| {
             runner::execute(
                 image,
@@ -138,28 +182,30 @@ pub fn emulate_checked(
                 args,
                 &mut baseline,
                 config,
-                false,
+                runner::ScheduleMode::Forward,
                 half_cpus,
             )
         });
-        let r_a = runner::execute(
-            image,
-            symbol,
-            groups,
-            args,
-            &mut alternate,
-            None,
-            true,
-            half_cpus,
-        );
+        let mut results = Vec::with_capacity(schedules.len());
+        for (label, mode) in schedules {
+            let mut copy = template.clone();
+            let r = runner::execute(
+                image, symbol, groups, args, &mut copy, None, mode, half_cpus,
+            );
+            results.push((label, r, copy));
+        }
         let r_b = h_b.join().expect("baseline emulator thread panicked");
-        (r_b, r_a)
+        (r_b, results)
     });
     let report = res_b?;
-    res_a?;
-    for (i, (a, b)) in baseline.iter().zip(alternate).enumerate() {
-        if let Some(byte) = a.iter().zip(&b).position(|(x, y)| x != y) {
-            return Err(format!("async replay differs at buffer {i} byte {byte}"));
+    for (label, res, alt) in replays {
+        res?;
+        for (i, (a, b)) in baseline.iter().zip(alt).enumerate() {
+            if let Some(byte) = a.iter().zip(&b).position(|(x, y)| x != y) {
+                return Err(format!(
+                    "async replay differs (schedule {label}) at buffer {i} byte {byte}"
+                ));
+            }
         }
     }
     buffers.swap_with_slice(&mut baseline);

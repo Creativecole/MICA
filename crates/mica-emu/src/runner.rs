@@ -190,6 +190,43 @@ fn launch(
     Ok((wg, data))
 }
 
+/// Execution schedule mode for workgroup and wavefront ordering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScheduleMode {
+    Forward,
+    Reverse,
+    Randomized(u64),
+}
+
+impl ScheduleMode {
+    #[inline]
+    fn uses_pending(self) -> bool {
+        !matches!(self, Self::Forward)
+    }
+
+    #[inline]
+    fn is_reverse(self) -> bool {
+        matches!(self, Self::Reverse)
+    }
+}
+
+#[inline]
+fn next_u64(state: &mut u64) -> u64 {
+    let mut x = (*state).max(1);
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+}
+
+fn shuffle<T>(slice: &mut [T], rng: &mut u64) {
+    for i in (1..slice.len()).rev() {
+        let j = (next_u64(rng) as usize) % (i + 1);
+        slice.swap(i, j);
+    }
+}
+
 struct LaunchCtx<'a> {
     symbol: &'a str,
     target: mica_isa::Target,
@@ -209,7 +246,7 @@ struct LaunchCtx<'a> {
     groups_y: u32,
     groups_z: u32,
     fp: wave::FpMode,
-    alternate: bool,
+    schedule: ScheduleMode,
 }
 
 impl LaunchCtx<'_> {
@@ -262,7 +299,8 @@ impl LaunchCtx<'_> {
                     self.private_bytes,
                 );
                 wave.pending = self
-                    .alternate
+                    .schedule
+                    .uses_pending()
                     .then(|| wave::PendingMemory::with_lds_words(self.lds_words));
                 wave.fp = self.fp;
                 wave.configure_amdhsa(
@@ -277,7 +315,7 @@ impl LaunchCtx<'_> {
                 wave
             })
             .collect();
-        if self.alternate {
+        if self.schedule.is_reverse() {
             waves.reverse();
         }
         waves
@@ -339,7 +377,7 @@ fn run_workgroup_parallel_waves(
             let b1 = &b1;
             let b2 = &b2;
             let outcomes = &outcomes;
-            let id = if ctx.alternate {
+            let id = if ctx.schedule.is_reverse() {
                 num_waves - 1 - slot
             } else {
                 slot
@@ -481,7 +519,11 @@ fn run_workgroup(
         let mut waiting = 0;
         let count = waves.len();
         for (id, w) in waves.iter_mut().enumerate() {
-            let id = if ctx.alternate { count - 1 - id } else { id };
+            let id = if ctx.schedule.is_reverse() {
+                count - 1 - id
+            } else {
+                id
+            };
             let selected =
                 trace_cfg.filter(|c| c.group == (x, y) && c.group_z == z && c.wave == id);
             loop {
@@ -548,6 +590,82 @@ fn run_workgroup(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaveRunState {
+    Active,
+    AtBarrier,
+    Halted,
+}
+
+fn run_workgroup_interleaved(
+    ctx: &LaunchCtx<'_>,
+    coord: (u32, u32, u32),
+    mem: &mut MemSpace<'_>,
+    report: &mut Report,
+    rng: &mut u64,
+) -> Result<(), String> {
+    let mut lds = vec![None; ctx.lds_words];
+    let mut waves = ctx.spawn_waves(coord);
+    let num_waves = waves.len();
+    report.waves += num_waves as u64;
+    let instrs = &ctx.program.instrs;
+    let mut states = vec![WaveRunState::Active; num_waves];
+    let mut pub_order: Vec<usize> = (0..num_waves).collect();
+
+    loop {
+        let active: Vec<usize> = (0..num_waves)
+            .filter(|&i| states[i] == WaveRunState::Active)
+            .collect();
+        if active.is_empty() {
+            let waiting = states
+                .iter()
+                .filter(|&&s| s == WaveRunState::AtBarrier)
+                .count();
+            if waiting == 0 {
+                break;
+            }
+            if waiting != num_waves {
+                return Err(format!("{}: divergent barrier", ctx.format_group(coord)));
+            }
+            shuffle(&mut pub_order, rng);
+            for &i in &pub_order {
+                waves[i].publish(&mut lds);
+            }
+            report.barriers += 1;
+            states.fill(WaveRunState::Active);
+            continue;
+        }
+        let pick = active[(next_u64(rng) as usize) % active.len()];
+        let quantum = ((next_u64(rng) as usize) % 8) + 1;
+        let w = &mut waves[pick];
+        for _ in 0..quantum {
+            let idx = w.index;
+            let ins = &instrs[idx];
+            report.pc = ins.pc;
+            report.pc_idx = idx;
+            report.recording = false;
+            ins.execute((ctx.base_vaddr, instrs), w, ctx.data, &lds, mem, report)
+                .map_err(|e| ctx.format_step_err(coord, pick, ins, e))?;
+            match ins.fast {
+                FastOp::Barrier => {
+                    states[pick] = WaveRunState::AtBarrier;
+                    break;
+                }
+                FastOp::Endpgm => {
+                    states[pick] = WaveRunState::Halted;
+                    break;
+                }
+                _ if w.halted => {
+                    states[pick] = WaveRunState::Halted;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute(
     image: &[u8],
@@ -556,7 +674,7 @@ pub(crate) fn execute(
     args: &[(bool, u32)],
     buffers: &mut [Vec<u8>],
     config: Option<TraceConfig>,
-    alternate: bool,
+    schedule: ScheduleMode,
     max_threads: usize,
 ) -> Result<Report, String> {
     if groups.0 == 0 || groups.1 == 0 || groups.2 == 0 {
@@ -623,11 +741,12 @@ pub(crate) fn execute(
             denorm: desc.float_denorm_mode & 3,
             rounding: desc.float_round_mode & 3,
         },
-        alternate,
+        schedule,
     };
 
     let total_groups = (groups.0 as usize) * (groups.1 as usize) * (groups.2 as usize);
-    let order = |n: u32| (0..n).map(move |i| if alternate { n - 1 - i } else { i });
+    let rev = schedule.is_reverse();
+    let order = |n: u32| (0..n).map(move |i| if rev { n - 1 - i } else { i });
     let mut coords = Vec::with_capacity(total_groups);
     for z in order(groups.2) {
         for y in order(groups.1) {
@@ -636,11 +755,22 @@ pub(crate) fn execute(
             }
         }
     }
+    let mut rng_state = match schedule {
+        ScheduleMode::Randomized(seed) => seed.max(1),
+        _ => 1,
+    };
+    if matches!(schedule, ScheduleMode::Randomized(_)) {
+        shuffle(&mut coords, &mut rng_state);
+    }
 
-    let use_parallel = config.is_none() && total_groups > 1 && max_threads > 1;
+    let is_rand = matches!(schedule, ScheduleMode::Randomized(_));
+    let use_parallel = !is_rand && config.is_none() && total_groups > 1 && max_threads > 1;
     let num_waves_per_wg = wg.div_ceil(64);
-    let use_parallel_waves_single =
-        config.is_none() && total_groups == 1 && num_waves_per_wg > 1 && max_threads > 1;
+    let use_parallel_waves_single = !is_rand
+        && config.is_none()
+        && total_groups == 1
+        && num_waves_per_wg > 1
+        && max_threads > 1;
     let mut need_seq_fallback = !use_parallel && !use_parallel_waves_single;
 
     if use_parallel_waves_single {
@@ -737,7 +867,11 @@ pub(crate) fn execute(
     if need_seq_fallback {
         let mut mem = MemSpace::Direct(buffers);
         for coord in coords {
-            run_workgroup(&ctx, coord, &mut mem, &mut report, config.as_ref())?;
+            if is_rand {
+                run_workgroup_interleaved(&ctx, coord, &mut mem, &mut report, &mut rng_state)?;
+            } else {
+                run_workgroup(&ctx, coord, &mut mem, &mut report, config.as_ref())?;
+            }
         }
     }
 
@@ -781,5 +915,20 @@ mod tests {
         assert!(wa.write_bytes(0, 0, &7u32.to_le_bytes()));
         assert_eq!(wb.read_u32(0, 0), Some(22));
         assert!(has_inter_wg_raw_conflict(&[wa.finish(), wb.finish()], 1));
+    }
+
+    #[test]
+    fn seeded_rng_and_shuffle_are_deterministic() {
+        let mut a = [0u32, 1, 2, 3, 4, 5, 6, 7];
+        let mut b = a;
+        let mut r1 = 42u64;
+        let mut r2 = 42u64;
+        shuffle(&mut a, &mut r1);
+        shuffle(&mut b, &mut r2);
+        assert_eq!(a, b);
+        assert_ne!(a, [0, 1, 2, 3, 4, 5, 6, 7]);
+        let mut sorted = a;
+        sorted.sort();
+        assert_eq!(sorted, [0, 1, 2, 3, 4, 5, 6, 7]);
     }
 }

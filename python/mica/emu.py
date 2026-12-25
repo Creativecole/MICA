@@ -26,14 +26,19 @@ class TraceConfig:
 def emulate_co(
     image: bytes, *, symbol: str, grid: tuple[int, int, int], args: Sequence[Any],
     trace: TraceConfig | bool = False, check_async: bool = False,
+    async_schedules: int = 0, async_seed: int = 0,
 ) -> dict[str, Any]:
     """Execute an X, XY or XYZ grid with writable contiguous buffers and raw u32 scalars.
 
     Buffer writes are committed only after successful execution. Identical views
     share device storage. Partially overlapping views are unsupported.
-    check_async replays in reverse workgroup and wave order with delayed
-    stores and checks cross-queue aliases. It samples two schedules.
+    check_async replays in reverse workgroup and wave order with delayed stores.
+    async_schedules adds seeded randomized wave-interleaving schedules (0..64).
     """
+    if isinstance(async_schedules, bool) or not 0 <= async_schedules <= 64:
+        raise ValueError("expected async_schedules in 0..64")
+    if isinstance(async_seed, bool) or not 0 <= async_seed < 2**64:
+        raise ValueError("expected async_seed as u64")
     groups, y, z = map(operator.index, grid)
     if not 0 < groups < 2**32 or not 0 < y <= 65535 or not 0 < z <= 65535:
         raise ValueError("expected grid (positive u32, 1..65535, 1..65535)")
@@ -73,7 +78,15 @@ def emulate_co(
         trace = TraceConfig()
     config = None if trace is False else json.dumps(asdict(trace))
     report, updated = _native.emulate_co(
-        image, symbol, (groups, y, z), packed, [bytes(b) for b in buffers], config, check_async
+        image,
+        symbol,
+        (groups, y, z),
+        packed,
+        [bytes(b) for b in buffers],
+        config,
+        check_async,
+        async_schedules,
+        async_seed,
     )
     for view, data in zip(buffers, updated, strict=True):
         view[:] = data
