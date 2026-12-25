@@ -147,6 +147,78 @@ pub(crate) fn lookup_entries(target: Target, mnem: &str) -> &'static [RawOpEntry
         .unwrap_or(&[])
 }
 
+/// Operand direction metadata derived from the embedded AMD CDNA XML ISA tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IsaOperandDir {
+    /// Whether the operand position is read as an input.
+    pub input: bool,
+    /// Whether the operand position is written as an output.
+    pub output: bool,
+}
+
+/// Look up XML-derived operand `(input, output)` directions for a mnemonic and operand count.
+///
+/// Matches `_e32`/`_e64`/`_dpp`/`_sdwa` encoding suffixes against the appropriate ISA families and
+/// conservatively unions `(input, output)` flags across any remaining matching encodings so no read
+/// or write is ever dropped.
+pub fn lookup_isa_operand_dirs(
+    target: Target,
+    mnemonic: &str,
+    operand_count: usize,
+) -> Option<Vec<IsaOperandDir>> {
+    let (base, want_e32, want_e64) = if let Some(b) = mnemonic.strip_suffix("_e32") {
+        (b, true, false)
+    } else if let Some(b) = mnemonic.strip_suffix("_e64") {
+        (b, false, true)
+    } else if let Some(b) = mnemonic
+        .strip_suffix("_dpp")
+        .or_else(|| mnemonic.strip_suffix("_sdwa"))
+    {
+        (b, true, false)
+    } else {
+        (mnemonic, false, false)
+    };
+    let entries = lookup_entries(target, base);
+    if entries.is_empty() {
+        return None;
+    }
+
+    let family_matches = |fam_str: &str| -> bool {
+        if want_e32 {
+            matches!(fam_str, "VOP1" | "VOP2" | "VOPC")
+        } else if want_e64 {
+            matches!(fam_str, "VOP3" | "VOP3SD" | "VOP3P")
+        } else {
+            true
+        }
+    };
+
+    let mut acc: Option<Vec<IsaOperandDir>> = None;
+    for entry in entries {
+        if !family_matches(&entry.fam) || entry.ops.len() != operand_count {
+            continue;
+        }
+        let cur: Vec<IsaOperandDir> = entry
+            .ops
+            .iter()
+            .map(|o| IsaOperandDir {
+                input: o.input,
+                output: o.out,
+            })
+            .collect();
+        match &mut acc {
+            None => acc = Some(cur),
+            Some(prev) => {
+                for (p, c) in prev.iter_mut().zip(&cur) {
+                    p.input |= c.input;
+                    p.output |= c.output;
+                }
+            }
+        }
+    }
+    acc
+}
+
 /// Returns true if `norm_mnemonic` appears in the official AMD CDNA 3 or CDNA 4 ISA tables.
 pub fn is_known_isa_mnemonic(norm_mnemonic: &str) -> bool {
     table_for(Target::Gfx942).mnemonics.contains(norm_mnemonic)

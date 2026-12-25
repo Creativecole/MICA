@@ -1,4 +1,7 @@
 //! Independent rewrite equivalence verifier over CFG, dependency DAG, and hazards.
+//!
+//! Uses `equiv_indep` (backed by AMD XML ISA operand directions and an independent conservative
+//! alias checker) with zero shared dependency/alias code from the optimizer passes.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -9,16 +12,24 @@ use mica_isa::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    alias::{self, AliasResult},
-    dep,
+    equiv_alias::{indep_block_memory, indep_may_alias},
+    equiv_indep::{indep_kernarg_unmodified, indep_rw},
 };
-use crate::{hazards::audit_asm_hazards_for_target, waitcnt::verify_asm_waits};
+use crate::{
+    flow,
+    hazards::{audit_flow_hazards, audit_flow_hazards_clean},
+    waitcnt::{verify_flow_waits, verify_flow_waits_clean},
+};
 
 /// Structured report from independent binary rewrite equivalence verification.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EquivalenceReport {
     /// Whether all CFG, instruction, dependency, and audit checks passed.
     pub verified: bool,
+    /// Distinct architectures in the image, in sorted order.
+    pub target: String,
+    /// Number of independently checked kernel slices.
+    pub kernels_checked: usize,
     /// Verification scope identifier (`"cfg+dependency-dag+audit"`).
     pub scope: String,
     /// Number of basic blocks checked.
@@ -39,18 +50,67 @@ pub struct EquivalenceReport {
     pub nops_after: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PendingMemBits {
+    ds_write: bool,
+    ds_read: bool,
+    dma: bool,
+    vmem_store: bool,
+    vmem_load: bool,
+    smem_read: bool,
+}
+
+impl PendingMemBits {
+    #[inline]
+    fn join(&self, other: &Self) -> Self {
+        Self {
+            ds_write: self.ds_write || other.ds_write,
+            ds_read: self.ds_read || other.ds_read,
+            dma: self.dma || other.dma,
+            vmem_store: self.vmem_store || other.vmem_store,
+            vmem_load: self.vmem_load || other.vmem_load,
+            smem_read: self.smem_read || other.smem_read,
+        }
+    }
+
+    #[inline]
+    fn apply_drain(&mut self, drain_lgkm0: bool, drain_vm0: bool) {
+        if drain_lgkm0 {
+            self.smem_read = false;
+            self.ds_write = false;
+            self.ds_read = false;
+        }
+        if drain_vm0 {
+            self.dma = false;
+            self.vmem_store = false;
+            self.vmem_load = false;
+        }
+    }
+
+    #[inline]
+    fn apply_op(&mut self, class: Option<OpClass>) {
+        match class {
+            Some(OpClass::DsWrite) => self.ds_write = true,
+            Some(OpClass::DsRead) => self.ds_read = true,
+            Some(OpClass::VmemLdsDma) => self.dma = true,
+            Some(OpClass::VmemStore | OpClass::ScratchStore) => self.vmem_store = true,
+            Some(OpClass::VmemLoad | OpClass::ScratchLoad) => self.vmem_load = true,
+            _ => {}
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct NormBlock {
     ops: Vec<ParsedInstruction>,
     norm_text: Vec<String>,
     succs: Vec<usize>,
-    ds_write_pending: Vec<bool>,
-    dma_pending: Vec<bool>,
-    vmem_store_pending: Vec<bool>,
+    pending: Vec<PendingMemBits>,
 }
 
 fn is_sync(ins: &ParsedInstruction) -> bool {
     matches!(ins.mnemonic.as_str(), "s_waitcnt" | "s_nop" | "s_code_end")
+        && !has_raw_or_exp_wait(ins)
 }
 
 fn is_terminator(ins: &ParsedInstruction) -> bool {
@@ -64,10 +124,9 @@ fn strip_comment(text: &str) -> &str {
     text.split("//").next().unwrap_or(text).trim()
 }
 
-fn extract_clause_bundles(asm_text: &str) -> Result<Vec<(i64, Vec<String>)>, String> {
-    let items = parse_asm(asm_text).map_err(|e| e.to_string())?;
-    let instrs: Vec<ParsedInstruction> = items
-        .into_iter()
+fn extract_clause_bundles(items: &[AsmItem]) -> Result<Vec<(i64, Vec<String>)>, String> {
+    let instrs: Vec<&ParsedInstruction> = items
+        .iter()
         .filter_map(|it| match it {
             AsmItem::Instruction(ins) => Some(ins),
             _ => None,
@@ -127,102 +186,111 @@ fn wait_drains_lgkm0(ins: &ParsedInstruction) -> bool {
             ))
 }
 
-fn extract_special_waits(asm_text: &str) -> Result<Vec<String>, String> {
-    let items = parse_asm(asm_text).map_err(|e| e.to_string())?;
+fn extract_special_waits(items: &[AsmItem]) -> Vec<String> {
     let mut special_waits = Vec::new();
     for item in items {
         let AsmItem::Instruction(ins) = item else {
             continue;
         };
-        if has_raw_or_exp_wait(&ins) {
+        if has_raw_or_exp_wait(ins) {
             special_waits.push(strip_comment(&ins.text).to_owned());
         }
     }
-    Ok(special_waits)
+    special_waits
+}
+
+#[derive(Default)]
+struct RawBlock {
+    label: Option<String>,
+    ops: Vec<ParsedInstruction>,
+    waits_before: Vec<Vec<(bool, bool)>>,
+    waits_tail: Vec<(bool, bool)>,
 }
 
 fn parse_normalized_cfg(
-    asm_text: &str,
+    items: &[AsmItem],
+    target: Target,
 ) -> Result<(Vec<NormBlock>, Vec<ParsedInstruction>, usize, usize), String> {
-    let mut instrs: Vec<ParsedInstruction> = Vec::new();
-    let mut labels: HashMap<String, usize> = HashMap::new();
-    let mut waits_before_pos: HashMap<usize, Vec<(bool, bool)>> = HashMap::new();
-    let mut waits_after_pos: HashMap<usize, Vec<(bool, bool)>> = HashMap::new();
+    let mut raw_blocks: Vec<RawBlock> = Vec::new();
+    let mut cur = RawBlock::default();
+    let mut pending_waits: Vec<(bool, bool)> = Vec::new();
+    let mut all_instrs: Vec<ParsedInstruction> = Vec::new();
     let mut waits = 0usize;
     let mut nops = 0usize;
+    let mut saw_endpgm = false;
     let mut ended = false;
-    let mut at_label = false;
 
-    for item in parse_asm(asm_text).map_err(|e| e.to_string())? {
+    for item in items {
         match item {
             AsmItem::Directive { .. } => continue,
             AsmItem::Label { name, .. } => {
-                labels.insert(name, instrs.len());
-                at_label = true;
+                ended = false;
+                // Keep label-delimited sync-only spans as explicit empty blocks so drains inside
+                // a wait-only branch arm never leak onto merge predecessors.
+                if cur.label.is_some() || !cur.ops.is_empty() || !pending_waits.is_empty() {
+                    cur.waits_tail.append(&mut pending_waits);
+                    raw_blocks.push(std::mem::take(&mut cur));
+                }
+                cur.label = Some(name.clone());
             }
             AsmItem::Instruction(ins) => {
                 if ins.mnemonic == "s_code_end" && ended {
                     continue;
                 }
+                if ended
+                    || ins.mnemonic.contains("pc_")
+                    || ins.mnemonic.starts_with("s_call")
+                    || ins.mnemonic.starts_with("s_rfe")
+                {
+                    return Err(format!("unsupported control flow at {}", ins.text));
+                }
                 if ins.mnemonic == "s_waitcnt" {
                     waits += 1;
-                    let drain = (wait_drains_lgkm0(&ins), wait_drains_vm0(&ins));
-                    let at_new_block =
-                        instrs.is_empty() || at_label || instrs.last().is_some_and(is_terminator);
-                    if at_new_block {
-                        waits_before_pos
-                            .entry(instrs.len())
-                            .or_default()
-                            .push(drain);
-                    } else {
-                        waits_after_pos
-                            .entry(instrs.len() - 1)
-                            .or_default()
-                            .push(drain);
+                    pending_waits.push((wait_drains_lgkm0(ins), wait_drains_vm0(ins)));
+                    // Preserve opaque waits as DAG fences, including their block and position.
+                    if !has_raw_or_exp_wait(ins) {
+                        continue;
                     }
-                    continue;
                 }
                 if ins.mnemonic == "s_nop" {
                     nops += 1;
                     continue;
                 }
-                at_label = false;
                 ended = ins.mnemonic == "s_endpgm";
-                instrs.push(ins);
+                if ended {
+                    saw_endpgm = true;
+                }
+                let is_term = is_terminator(ins);
+                cur.waits_before.push(std::mem::take(&mut pending_waits));
+                cur.ops.push(ins.clone());
+                all_instrs.push(ins.clone());
+                if is_term {
+                    raw_blocks.push(std::mem::take(&mut cur));
+                }
             }
         }
     }
-    if !ended {
+    if cur.label.is_some() || !cur.ops.is_empty() || !pending_waits.is_empty() {
+        cur.waits_tail.append(&mut pending_waits);
+        raw_blocks.push(cur);
+    }
+    if !saw_endpgm || !ended {
         return Err("expected terminal s_endpgm".into());
     }
 
-    // Collect block starts at entry, every label position, and right after every terminator.
-    let mut starts: Vec<usize> = vec![0];
-    for &pos in labels.values() {
-        if pos < instrs.len() {
-            starts.push(pos);
+    let mut label_to_block: HashMap<String, usize> = HashMap::new();
+    for (bid, rb) in raw_blocks.iter().enumerate() {
+        if let Some(name) = &rb.label {
+            label_to_block.insert(name.clone(), bid);
         }
     }
-    for (i, ins) in instrs.iter().enumerate() {
-        if is_terminator(ins) && i + 1 < instrs.len() {
-            starts.push(i + 1);
-        }
-    }
-    starts.sort_unstable();
-    starts.dedup();
 
-    let mut pos_to_block = HashMap::new();
-    for (bid, &s) in starts.iter().enumerate() {
-        pos_to_block.insert(s, bid);
-    }
-
-    let mut blocks = Vec::with_capacity(starts.len());
-    for (bid, &s) in starts.iter().enumerate() {
-        let e = starts.get(bid + 1).copied().unwrap_or(instrs.len());
-        let ops = instrs[s..e].to_vec();
+    let n_blocks = raw_blocks.len();
+    let mut blocks = Vec::with_capacity(n_blocks);
+    for (bid, rb) in raw_blocks.iter().enumerate() {
         let mut succs = Vec::new();
-        let mut norm_text = Vec::with_capacity(ops.len());
-        for (k, ins) in ops.iter().enumerate() {
+        let mut norm_text = Vec::with_capacity(rb.ops.len());
+        for (k, ins) in rb.ops.iter().enumerate() {
             let is_branch = lookup_op(&ins.mnemonic, ins.has_lds_mod())
                 .is_some_and(|op| op.class == OpClass::Branch);
             let text = if is_branch {
@@ -232,13 +300,10 @@ fn parse_normalized_cfg(
                         ins.text
                     ));
                 };
-                let &dest_pos = labels
+                let &dest_bid = label_to_block
                     .get(sym)
                     .ok_or_else(|| format!("unresolved branch target `{sym}`"))?;
-                let &dest_bid = pos_to_block
-                    .get(&dest_pos)
-                    .ok_or_else(|| format!("branch target `{sym}` not on block start"))?;
-                if k + 1 == ops.len() {
+                if k + 1 == rb.ops.len() {
                     succs.push(dest_bid);
                 }
                 format!("{} @B{dest_bid}", ins.mnemonic)
@@ -247,72 +312,62 @@ fn parse_normalized_cfg(
             };
             norm_text.push(text);
         }
-        if let Some(last) = ops.last() {
-            let class = lookup_op(&last.mnemonic, last.has_lds_mod()).map(|o| o.class);
-            if class != Some(OpClass::Endpgm)
-                && last.mnemonic != "s_branch"
-                && bid + 1 < starts.len()
-            {
-                succs.push(bid + 1);
+        let falls_through = match rb.ops.last() {
+            None => true,
+            Some(last) => {
+                let class = lookup_op(&last.mnemonic, last.has_lds_mod()).map(|o| o.class);
+                class != Some(OpClass::Endpgm) && last.mnemonic != "s_branch"
             }
+        };
+        if falls_through && bid + 1 < n_blocks {
+            succs.push(bid + 1);
         }
-        let n_ops = ops.len();
+        let n_ops = rb.ops.len();
         blocks.push(NormBlock {
-            ops,
+            ops: rb.ops.clone(),
             norm_text,
             succs,
-            ds_write_pending: vec![false; n_ops],
-            dma_pending: vec![false; n_ops],
-            vmem_store_pending: vec![false; n_ops],
+            pending: vec![PendingMemBits::default(); n_ops],
         });
     }
 
-    // Forward OR-join dataflow tracking whether a DS write, VMEM-to-LDS DMA, or global/scratch
-    // store may be pending without an intervening draining `lgkmcnt(0)` / `vmcnt(0)`.
-    let mut in_state = vec![(false, false, false); blocks.len()];
+    let kernarg_ok = indep_kernarg_unmodified(&all_instrs, target);
+    // Forward OR-join dataflow tracking pending RAW/WAR/WAW memory operations across the CFG.
+    let mut in_state = vec![PendingMemBits::default(); n_blocks];
     let mut changed = true;
     while changed {
         changed = false;
-        for (bid, &s) in starts.iter().enumerate() {
-            let (mut ds_w, mut dma, mut vm_s) = in_state[bid];
+        for (bid, rb) in raw_blocks.iter().enumerate() {
+            let mut st = in_state[bid];
             let block = &mut blocks[bid];
             for (k, ins) in block.ops.iter().enumerate() {
-                let gpos = s + k;
-                if let Some(ws) = waits_before_pos.get(&gpos) {
-                    for &(d_lgkm0, d_vm0) in ws {
-                        if d_lgkm0 {
-                            ds_w = false;
-                        }
-                        if d_vm0 {
-                            dma = false;
-                            vm_s = false;
-                        }
-                    }
+                for &(d_lgkm0, d_vm0) in &rb.waits_before[k] {
+                    st.apply_drain(d_lgkm0, d_vm0);
                 }
-                block.ds_write_pending[k] = ds_w;
-                block.dma_pending[k] = dma;
-                block.vmem_store_pending[k] = vm_s;
-                match lookup_op(&ins.mnemonic, ins.has_lds_mod()).map(|o| o.class) {
-                    Some(OpClass::DsWrite) => ds_w = true,
-                    Some(OpClass::VmemLdsDma) => dma = true,
-                    Some(OpClass::VmemStore | OpClass::ScratchStore) => vm_s = true,
-                    _ => {}
+                block.pending[k] = st;
+                let cls = lookup_op(&ins.mnemonic, ins.has_lds_mod()).map(|o| o.class);
+                st.apply_op(cls);
+                if cls == Some(OpClass::Smem)
+                    && !(kernarg_ok
+                        && ins.mnemonic.starts_with("s_load_")
+                        && matches!(
+                            ins.operands.get(1),
+                            Some(ParsedOperand::Reg {
+                                file: mica_isa::asm::RegFile::S,
+                                start: 0,
+                                count: 2
+                            })
+                        ))
+                {
+                    st.smem_read = true;
                 }
-                if let Some(ws) = waits_after_pos.get(&gpos) {
-                    for &(d_lgkm0, d_vm0) in ws {
-                        if d_lgkm0 {
-                            ds_w = false;
-                        }
-                        if d_vm0 {
-                            dma = false;
-                            vm_s = false;
-                        }
-                    }
-                }
+            }
+            for &(d_lgkm0, d_vm0) in &rb.waits_tail {
+                st.apply_drain(d_lgkm0, d_vm0);
             }
             for &succ in &block.succs {
                 let prev = in_state[succ];
-                let next = (prev.0 || ds_w, prev.1 || dma, prev.2 || vm_s);
+                let next = prev.join(&st);
                 if next != prev {
                     in_state[succ] = next;
                     changed = true;
@@ -321,14 +376,13 @@ fn parse_normalized_cfg(
         }
     }
 
-    // Filter out any unexpected sync remnants.
     for b in &blocks {
         if b.ops.iter().any(is_sync) {
             return Err("unexpected sync instruction in normalized block".into());
         }
     }
 
-    Ok((blocks, instrs, waits, nops))
+    Ok((blocks, all_instrs, waits, nops))
 }
 
 /// Independently verifies that `candidate_asm` preserves the CFG, non-sync instruction
@@ -339,48 +393,41 @@ pub fn verify_asm_equivalence(
     candidate_asm: &str,
     target: Target,
 ) -> Result<EquivalenceReport, String> {
-    let orig_waits = verify_asm_waits(original_asm, target);
-    if !orig_waits.is_empty() {
-        return Err(format!(
-            "original wait diagnostic: {}",
-            orig_waits[0].message
-        ));
-    }
-    let cand_waits = verify_asm_waits(candidate_asm, target);
-    if !cand_waits.is_empty() {
-        return Err(format!(
-            "candidate wait diagnostic: {}",
-            cand_waits[0].message
-        ));
-    }
-    let orig_haz = audit_asm_hazards_for_target(original_asm, target);
-    if !orig_haz.is_empty() {
-        return Err(format!(
-            "original hazard diagnostic: {}",
-            orig_haz[0].message
-        ));
-    }
-    let cand_haz = audit_asm_hazards_for_target(candidate_asm, target);
-    if !cand_haz.is_empty() {
-        return Err(format!(
-            "candidate hazard diagnostic: {}",
-            cand_haz[0].message
-        ));
+    let orig_items = parse_asm(original_asm).map_err(|e| e.to_string())?;
+    let cand_items = parse_asm(candidate_asm).map_err(|e| e.to_string())?;
+
+    // Keep diagnostic reconstruction off the successful path.
+    for (side, items) in [("original", &orig_items), ("candidate", &cand_items)] {
+        let cfg = flow::flow_from_items(items)?;
+        if !verify_flow_waits_clean(&cfg, target) {
+            let msg = verify_flow_waits(&cfg, target)
+                .into_iter()
+                .next()
+                .map_or_else(|| "inconclusive queue analysis".to_string(), |d| d.message);
+            return Err(format!("{side} wait diagnostic: {msg}"));
+        }
+        if !audit_flow_hazards_clean(&cfg, target) {
+            let msg = audit_flow_hazards(&cfg, target)
+                .into_iter()
+                .next()
+                .map_or_else(|| "inconclusive hazard analysis".to_string(), |d| d.message);
+            return Err(format!("{side} hazard diagnostic: {msg}"));
+        }
     }
 
-    let orig_clauses = extract_clause_bundles(original_asm)?;
-    let cand_clauses = extract_clause_bundles(candidate_asm)?;
+    let orig_clauses = extract_clause_bundles(&orig_items)?;
+    let cand_clauses = extract_clause_bundles(&cand_items)?;
     if orig_clauses != cand_clauses {
         return Err("s_clause bundle contiguity or contents changed".into());
     }
-    let orig_special_waits = extract_special_waits(original_asm)?;
-    let cand_special_waits = extract_special_waits(candidate_asm)?;
+    let orig_special_waits = extract_special_waits(&orig_items);
+    let cand_special_waits = extract_special_waits(&cand_items);
     if orig_special_waits != cand_special_waits {
         return Err("raw s_waitcnt immediate or expcnt wait sequence changed".into());
     }
 
-    let (oblocks, oinstrs, waits_before, nops_before) = parse_normalized_cfg(original_asm)?;
-    let (cblocks, cinstrs, waits_after, nops_after) = parse_normalized_cfg(candidate_asm)?;
+    let (oblocks, oinstrs, waits_before, nops_before) = parse_normalized_cfg(&orig_items, target)?;
+    let (cblocks, cinstrs, waits_after, nops_after) = parse_normalized_cfg(&cand_items, target)?;
     if oblocks.len() != cblocks.len() {
         return Err(format!(
             "basic block count mismatch: original {} vs candidate {}",
@@ -396,7 +443,7 @@ pub fn verify_asm_equivalence(
     });
 
     let kernarg_ok =
-        alias::kernarg_base_unmodified(&oinstrs) && alias::kernarg_base_unmodified(&cinstrs);
+        indep_kernarg_unmodified(&oinstrs, target) && indep_kernarg_unmodified(&cinstrs, target);
 
     let mut ops_checked = 0usize;
     let mut dep_edges_checked = 0usize;
@@ -424,7 +471,6 @@ pub fn verify_asm_equivalence(
             ));
         }
 
-        // FIFO match of duplicate instruction texts maps each original occurrence to candidate position.
         let mut buckets: HashMap<&str, VecDeque<usize>> = HashMap::new();
         for (cpos, text) in cb.norm_text.iter().enumerate() {
             buckets.entry(text.as_str()).or_default().push_back(cpos);
@@ -449,48 +495,96 @@ pub fn verify_asm_equivalence(
         ops_checked += ob.ops.len();
 
         // Reject candidates that drop or sink a draining wait across a previously protected
-        // ds_read, global/scratch load, or barrier.
+        // RAW, WAR, or cross-queue WAW memory operation or barrier.
         for (opos, ins) in ob.ops.iter().enumerate() {
             let cls = lookup_op(&ins.mnemonic, ins.has_lds_mod()).map(|o| o.class);
             let cpos = orig_to_cand[opos];
-            if cls == Some(OpClass::DsRead) {
-                if !ob.ds_write_pending[opos] && cb.ds_write_pending[cpos] {
+            let opend = ob.pending[opos];
+            let cpend = cb.pending[cpos];
+            match cls {
+                Some(OpClass::DsRead) => {
+                    if !opend.ds_write && cpend.ds_write {
+                        return Err(
+                            "candidate executes ds_read while prior ds_write is not drained by lgkmcnt(0)"
+                                .into(),
+                        );
+                    }
+                    if !opend.dma && cpend.dma {
+                        return Err(
+                            "candidate executes ds_read while prior VMEM-to-LDS DMA is not drained by vmcnt(0)"
+                                .into(),
+                        );
+                    }
+                }
+                Some(OpClass::DsWrite) => {
+                    if !opend.ds_read && cpend.ds_read {
+                        return Err(
+                            "candidate overwrites LDS while prior ds_read is not drained by lgkmcnt(0)"
+                                .into(),
+                        );
+                    }
+                    if !opend.dma && cpend.dma {
+                        return Err(
+                            "candidate executes ds_write while prior VMEM-to-LDS DMA is not drained by vmcnt(0)"
+                                .into(),
+                        );
+                    }
+                }
+                Some(OpClass::VmemLdsDma) => {
+                    if !opend.ds_read && cpend.ds_read {
+                        return Err(
+                            "candidate issues VMEM-to-LDS DMA while prior ds_read is not drained by lgkmcnt(0)"
+                                .into(),
+                        );
+                    }
+                    if !opend.ds_write && cpend.ds_write {
+                        return Err(
+                            "candidate issues VMEM-to-LDS DMA while prior ds_write is not drained by lgkmcnt(0)"
+                                .into(),
+                        );
+                    }
+                }
+                Some(OpClass::VmemStore) if !opend.smem_read && cpend.smem_read => {
                     return Err(
-                        "candidate executes ds_read while prior ds_write is not drained by lgkmcnt(0)"
-                            .into(),
+                        "candidate overwrites global memory before scalar read drains".into(),
                     );
                 }
-                if !ob.dma_pending[opos] && cb.dma_pending[cpos] {
-                    return Err(
-                        "candidate executes ds_read while prior VMEM-to-LDS DMA is not drained by vmcnt(0)"
-                            .into(),
-                    );
+                Some(OpClass::Barrier)
+                    if (!opend.ds_read && cpend.ds_read)
+                        || (!opend.vmem_load && cpend.vmem_load) =>
+                {
+                    return Err("candidate crosses barrier before memory read drains".into());
                 }
-            }
-            if matches!(
-                cls,
                 Some(OpClass::Barrier | OpClass::VmemLoad | OpClass::ScratchLoad)
-            ) && !ob.vmem_store_pending[opos]
-                && cb.vmem_store_pending[cpos]
-            {
-                return Err(
-                    "candidate executes memory load or barrier while prior global/scratch store is not drained by vmcnt(0)"
-                        .into(),
-                );
+                    if !opend.vmem_store && cpend.vmem_store =>
+                {
+                    return Err(
+                        "candidate executes memory load or barrier while prior global/scratch store is not drained by vmcnt(0)"
+                            .into(),
+                    );
+                }
+                Some(OpClass::VmemStore | OpClass::ScratchStore)
+                    if !opend.vmem_load && cpend.vmem_load =>
+                {
+                    return Err(
+                        "candidate executes global/scratch store while prior load is not drained by vmcnt(0)"
+                            .into(),
+                    );
+                }
+                _ => {}
             }
         }
 
-        // Check every sound register, special-reg, fence, and memory alias edge.
-        let refs: Vec<_> = ob.ops.iter().collect();
-        let rws: Vec<_> = ob.ops.iter().map(dep::full_rw).collect();
-        let mems = alias::analyze_block_memory(&refs, kernarg_ok);
+        // Independently verify every sound register, special-reg, fence, and memory alias edge.
+        let rws: Vec<_> = ob.ops.iter().map(|ins| indep_rw(ins, target)).collect();
+        let mems = indep_block_memory(&ob.ops, &rws, kernarg_ok);
         for i in 0..ob.ops.len() {
             for j in (i + 1)..ob.ops.len() {
                 let mut required =
-                    rws[i].is_fence || rws[j].is_fence || dep::regs_conflict(&rws[i], &rws[j]);
+                    rws[i].is_fence || rws[j].is_fence || rws[i].conflicts_with(&rws[j]);
                 if !required {
                     if let (Some(ma), Some(mb)) = (&mems[i], &mems[j]) {
-                        if alias::may_alias(ma, mb) == AliasResult::MayAlias {
+                        if indep_may_alias(ma, mb) {
                             required = true;
                         }
                     }
@@ -510,6 +604,8 @@ pub fn verify_asm_equivalence(
 
     Ok(EquivalenceReport {
         verified: true,
+        target: target.name().to_owned(),
+        kernels_checked: 1,
         scope: "cfg+dependency-dag+audit".to_owned(),
         blocks_checked: oblocks.len(),
         ops_checked,
@@ -578,70 +674,166 @@ mod tests {
         "#;
         let err2 = verify_asm_equivalence(drained_ds, dropped_ds, Target::Gfx942)
             .expect_err("dropping lgkmcnt(0) before ds_read must fail");
-        assert!(err2.contains("prior ds_write"), "unexpected error: {err2}");
+        assert!(err2.contains("ds_write"), "unexpected error: {err2}");
     }
 
     #[test]
-    fn rejects_dropped_store_drain_and_validates_cross_block_wait_sinking() {
+    fn rejects_dropped_vmem_store_drain_before_load_or_barrier() {
         let drained_store = r#"
-            buffer_store_dword v1, v0, s[4:7], 0 offen
+            buffer_store_dword v1, v0, s[8:11], 0 offen
             s_waitcnt vmcnt(0)
-            buffer_load_dword v2, v0, s[4:7], 0 offen
+            buffer_load_dword v2, v0, s[8:11], 0 offen
             s_waitcnt vmcnt(0)
             s_endpgm
         "#;
         let dropped_store = r#"
-            buffer_store_dword v1, v0, s[4:7], 0 offen
-            buffer_load_dword v2, v0, s[4:7], 0 offen
+            buffer_store_dword v1, v0, s[8:11], 0 offen
+            buffer_load_dword v2, v0, s[8:11], 0 offen
             s_waitcnt vmcnt(0)
             s_endpgm
         "#;
         let err = verify_asm_equivalence(drained_store, dropped_store, Target::Gfx942)
             .expect_err("dropping vmcnt(0) between store and load must fail");
-        assert!(
-            err.contains("global/scratch store"),
-            "unexpected error: {err}"
-        );
+        assert!(err.contains("store"), "unexpected error: {err}");
+    }
 
-        let before_branch = r#"
-            buffer_load_dword v1, v0, s[4:7], 0 offen
-            s_cmp_eq_u32 s8, 0
-            s_waitcnt vmcnt(0)
-            s_cbranch_scc1 .Lalt
-            v_add_f32 v2, v1, v1
+    #[test]
+    fn rejects_dropped_war_and_cross_queue_lds_waw_drains() {
+        // LDS WAR: ds_read followed by ds_write.
+        let lds_war_orig = r#"
+            ds_read_b32 v2, v0
+            s_waitcnt lgkmcnt(0)
+            ds_write_b32 v0, v1
+            s_waitcnt lgkmcnt(0)
             s_endpgm
-            .Lalt:
-            v_add_f32 v2, v3, v3
+        "#;
+        let lds_war_bad = r#"
+            ds_read_b32 v2, v0
+            ds_write_b32 v0, v1
+            s_waitcnt lgkmcnt(0)
+            s_endpgm
+        "#;
+        let err = verify_asm_equivalence(lds_war_orig, lds_war_bad, Target::Gfx942)
+            .expect_err("dropping lgkmcnt(0) between ds_read and ds_write must fail");
+        assert!(err.contains("ds_read"), "unexpected error: {err}");
+
+        // VMEM WAR: buffer_load followed by buffer_store across fallthrough label.
+        let vm_war_orig = r#"
+            buffer_load_dword v2, v0, s[8:11], 0 offen
+            s_waitcnt vmcnt(0)
+            .Lnext:
+            buffer_store_dword v1, v0, s[8:11], 0 offen
+            s_waitcnt vmcnt(0)
+            s_endpgm
+        "#;
+        let vm_war_bad = r#"
+            buffer_load_dword v2, v0, s[8:11], 0 offen
+            .Lnext:
+            buffer_store_dword v1, v0, s[8:11], 0 offen
+            s_waitcnt vmcnt(0)
+            s_endpgm
+        "#;
+        let err2 = verify_asm_equivalence(vm_war_orig, vm_war_bad, Target::Gfx942)
+            .expect_err("dropping vmcnt(0) between buffer_load and buffer_store must fail");
+        assert!(err2.contains("prior load"), "unexpected error: {err2}");
+
+        // Cross-queue LDS WAW: ds_write followed by VMEM-to-LDS DMA.
+        let lds_waw_orig = r#"
+            ds_write_b32 v0, v1
+            s_waitcnt lgkmcnt(0)
+            buffer_load_dword v4, s[8:11], 0 offen lds
+            s_waitcnt vmcnt(0)
+            s_endpgm
+        "#;
+        let lds_waw_bad = r#"
+            ds_write_b32 v0, v1
+            buffer_load_dword v4, s[8:11], 0 offen lds
+            s_waitcnt vmcnt(0) lgkmcnt(0)
+            s_endpgm
+        "#;
+        let err3 = verify_asm_equivalence(lds_waw_orig, lds_waw_bad, Target::Gfx942)
+            .expect_err("dropping lgkmcnt(0) between ds_write and LDS DMA must fail");
+        assert!(err3.contains("ds_write"), "unexpected error: {err3}");
+    }
+
+    #[test]
+    fn wait_only_label_block_does_not_leak_drain_to_other_predecessors() {
+        // Arm 1 (fallthrough) has a wait-only block `.Ldrain: s_waitcnt lgkmcnt(0)` before `.Ljoin:`.
+        // Arm 2 branches directly to `.Ljoin:` WITH a pending ds_write that was drained in original
+        // before the branch, then dropped in candidate. If `.Ldrain` leaked into `.Ljoin`, candidate
+        // would falsely pass!
+        let orig = r#"
+            ds_write_b32 v0, v1
+            s_waitcnt lgkmcnt(0)
+            s_cmp_eq_u32 s4, 0
+            s_cbranch_scc1 .Ljoin
+            .Ldrain:
+            s_waitcnt lgkmcnt(0)
+            .Ljoin:
+            ds_read_b32 v2, v0
+            s_waitcnt lgkmcnt(0)
+            s_endpgm
+        "#;
+        let leaked_bad = r#"
+            ds_write_b32 v0, v1
+            s_cmp_eq_u32 s4, 0
+            s_cbranch_scc1 .Ljoin
+            .Ldrain:
+            s_waitcnt lgkmcnt(0)
+            .Ljoin:
+            ds_read_b32 v2, v0
+            s_waitcnt lgkmcnt(0)
+            s_endpgm
+        "#;
+        let err = verify_asm_equivalence(orig, leaked_bad, Target::Gfx942)
+            .expect_err("wait-only block must not mask undrained branch arm");
+        assert!(err.contains("ds_write"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn validates_sunk_wait_after_conditional_branch() {
+        let before_branch = r#"
+            buffer_load_dword v2, v0, s[8:11], 0 offen
+            s_cmp_eq_u32 s4, 0
+            s_waitcnt vmcnt(0)
+            s_cbranch_scc1 .Lskip
+            v_add_f32 v3, v2, v1
+            s_branch .Ldone
+            .Lskip:
+            v_mov_b32 v3, v1
+            .Ldone:
             s_endpgm
         "#;
         let sunk_valid = r#"
-            buffer_load_dword v1, v0, s[4:7], 0 offen
-            s_cmp_eq_u32 s8, 0
-            s_cbranch_scc1 .Lalt
+            buffer_load_dword v2, v0, s[8:11], 0 offen
+            s_cmp_eq_u32 s4, 0
+            s_cbranch_scc1 .Lskip
             s_waitcnt vmcnt(0)
-            v_add_f32 v2, v1, v1
-            s_endpgm
-            .Lalt:
-            v_add_f32 v2, v3, v3
+            v_add_f32 v3, v2, v1
+            s_branch .Ldone
+            .Lskip:
+            v_mov_b32 v3, v1
+            .Ldone:
             s_endpgm
         "#;
         let sunk_invalid = r#"
-            buffer_load_dword v1, v0, s[4:7], 0 offen
-            s_cmp_eq_u32 s8, 0
-            s_cbranch_scc1 .Lalt
-            v_add_f32 v2, v1, v1
-            s_endpgm
-            .Lalt:
+            buffer_load_dword v2, v0, s[8:11], 0 offen
+            s_cmp_eq_u32 s4, 0
+            s_cbranch_scc1 .Lskip
+            v_add_f32 v3, v2, v1
+            s_branch .Ldone
+            .Lskip:
             s_waitcnt vmcnt(0)
-            v_add_f32 v2, v3, v3
+            v_mov_b32 v3, v1
+            .Ldone:
             s_endpgm
         "#;
         let rep = verify_asm_equivalence(before_branch, sunk_valid, Target::Gfx942)
-            .expect("sinking wait into consuming arm should verify");
+            .expect("moving wait into the sole consuming branch arm must verify");
         assert!(rep.verified);
         assert!(
             verify_asm_equivalence(before_branch, sunk_invalid, Target::Gfx942).is_err(),
-            "sinking wait only into non-consuming arm must fail"
+            "moving wait into the non-consuming arm must fail wait verification"
         );
     }
 }

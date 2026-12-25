@@ -13,6 +13,8 @@ pub mod alias;
 mod binary;
 mod dep;
 pub mod equiv;
+mod equiv_alias;
+mod equiv_indep;
 pub mod latency;
 pub mod lds;
 pub mod metrics;
