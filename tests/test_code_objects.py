@@ -565,3 +565,15 @@ def test_mx_operand_widths_and_scale_selectors_match_llvm(llvm, tmp_path):
     subprocess.run([llvm[0], "-triple=amdgcn-amd-amdhsa", "-mcpu=gfx950", "-filetype=obj",
                     "-o", obj], input=body, text=True, check=True)
     assert reencode_text("// gfx950\n.text\n" + body) == sections(obj.read_bytes())[".text"][2]
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_writelane_m0_selector_constant_bus(target):
+    from mica import reencode_text
+
+    prefix = f"// {target}\n.text\n"
+    # LLVM 22 llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=<target> --show-encoding
+    assert reencode_text(prefix + "v_writelane_b32 v8, s6, m0\n") == bytes.fromhex("08008ad206f80000")
+    for operands in ("m0, s6", "s6, s7"):
+        with pytest.raises(ValueError, match="constant bus"):
+            reencode_text(prefix + f"v_writelane_b32 v8, {operands}\n")

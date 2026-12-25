@@ -98,6 +98,11 @@ pub(super) fn encode_vop3(
             _ => {}
         }
     }
+    // LLVM accepts a scalar value plus M0 as the lane selector on both CDNA
+    // targets. M0 in the value slot still counts against the constant bus.
+    if entry.mnem == "v_writelane_b32" && src_words[1] == 124 {
+        src_present[1] = false;
+    }
     check_const_bus_vop3(&src_bus, &src_present)?;
     if (is_sd || is_bitop3) && (abs_bits != 0 || neg_bits != 0) {
         return Err(CodecError::new(None, "abs/neg invalid on VOP3SD/bitop3"));
