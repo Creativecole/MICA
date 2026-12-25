@@ -127,8 +127,13 @@ PRIVILEGED_OPS = {"s_rfe_b64", "s_rfe_restore_b64", "s_trap"}
 @pytest.mark.parametrize("target", ["gfx942", "gfx950"])
 def test_static_isa_table_100_percent_covered(target: str) -> None:
     emu_dir = REPO_ROOT / "crates" / "mica-emu" / "src"
-    # Scan only execution dispatch files — exclude bytecode.rs and trace.rs to avoid false positives.
-    dispatch_files = [emu_dir / "lib.rs", emu_dir / "wave.rs", *sorted((emu_dir / "wave").glob("*.rs"))]
+    # Scan only execution dispatch files — exclude bytecode.rs, trace.rs, and tests.rs to avoid false positives.
+    dispatch_files = [
+        emu_dir / "lib.rs",
+        emu_dir / "program.rs",
+        emu_dir / "wave.rs",
+        *(p for p in sorted((emu_dir / "wave").glob("*.rs")) if p.name != "tests.rs"),
+    ]
     emu_text = "\n".join(p.read_text() for p in dispatch_files)
     literals = set(re.findall(r'"([a-z0-9_]+)"', emu_text))
 
