@@ -121,3 +121,24 @@ def test_aiter_compact_waits(m):
     row = measure(cache, m, 7, download=online)
     assert row["passed"]
     assert row["before"]["instructions"] - row["after"]["instructions"] == 1
+
+
+@pytest.mark.parametrize("dtype", ["bf16fp8", "fp8"])
+def test_sparse_fmha_binary_rewrite(dtype):
+    from mica import audit_code_object, optimize_binary, roundtrip_co, verify_equivalence
+
+    cache, online = _require_aiter_source()
+    path = f"hsa/gfx942/fmha_v4_fwd/MI300/fwd_hd128_{dtype}_sparse_64x64.co"
+    image = run_aiter_kernels._load_image(path, cache_dir=cache, download=online)
+    rebuilt = optimize_binary(image).rebuilt
+    assert rebuilt != image
+    assert len(rebuilt) == len(image)
+    assert verify_equivalence(image, rebuilt)["verified"]
+    assert roundtrip_co(rebuilt).rebuilt == rebuilt
+    errors = [
+        finding
+        for kernel in audit_code_object(rebuilt)
+        for finding in kernel["findings"]
+        if finding["severity"] == "Error"
+    ]
+    assert not errors, errors

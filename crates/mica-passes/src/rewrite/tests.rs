@@ -404,3 +404,32 @@ fn loop_waits_move_only_across_producer_free_paths() {
         }
     }
 }
+
+#[test]
+fn masked_kernarg_load_must_drain_before_global_store() {
+    let asm = "s_and_b32 s1, s1, 0xffff\n\
+               s_load_dword s4, s[0:1], 0x100\n\
+               s_waitcnt lgkmcnt(0)\n\
+               buffer_store_dword v1, v0, s[8:11], 0 offen\n\
+               v_add_u32 v2, s4, v0\n\
+               s_endpgm\n";
+    let res = optimize_binary_asm(asm, Target::Gfx942).unwrap();
+    assert!(res.assembly.find("lgkmcnt(0)").unwrap() < res.assembly.find("buffer_store").unwrap());
+    equiv::verify_asm_equivalence(asm, &res.assembly, Target::Gfx942).unwrap();
+}
+
+#[test]
+fn local_window_counts_only_states_between_mfma_and_branch_target() {
+    for (nop, safe) in [(7, false), (8, true)] {
+        let asm = format!(
+            "v_mov_b32 v1, 0\n\
+            v_mfma_f32_32x32x16_fp8_fp8 v[36:51], v[162:163], v[146:147], v[36:51]\n\
+            s_nop {nop}\ns_cmp_lt_i32 s52, s54\ns_cbranch_scc1 .Luse\n\
+            s_nop 1\n.Luse:\nv_max3_f32 v25, v36, v37, v28\ns_endpgm\n"
+        );
+        let flow = crate::flow::flow(&asm).unwrap();
+        let mut model = crate::hazards::HazardModel::new(&flow);
+        assert_eq!(audit_flow_hazards(&flow, Target::Gfx942).is_empty(), safe);
+        assert_eq!(model.check_local_window_range(0, 2, Target::Gfx942), safe);
+    }
+}

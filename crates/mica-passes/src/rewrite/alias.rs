@@ -62,50 +62,13 @@ pub(crate) struct MemoryAccess {
 }
 
 /// Returns true if kernel entry `s[0:1]` still holds the read-only ABI kernarg pointer.
-///
-/// Permits the common `s_and_b32 s1, s1, 0xffff` aperture mask before the first `s_load`.
 pub(crate) fn kernarg_base_unmodified(instrs: &[ParsedInstruction]) -> bool {
-    let mut saw_load = false;
-    for ins in instrs {
-        let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
-        let class = spec.map(|s| s.class);
-        if class == Some(OpClass::Smem) {
-            saw_load = true;
-        }
+    // Even an aperture mask can change the address without an ABI proof of the high bits.
+    instrs.iter().all(|ins| {
+        let class = lookup_op(&ins.mnemonic, ins.has_lds_mod()).map(|s| s.class);
         let (writes, _) = physical_rw_sets(ins, class);
-        for w in writes {
-            if w.file != AsmRegFile::S {
-                continue;
-            }
-            if w.idx == 0 {
-                return false;
-            }
-            if w.idx == 1 {
-                let is_aperture_mask = !saw_load
-                    && ins.mnemonic == "s_and_b32"
-                    && matches!(
-                        ins.operands.as_slice(),
-                        [
-                            ParsedOperand::Reg {
-                                file: AsmRegFile::S,
-                                start: 1,
-                                count: 1
-                            },
-                            ParsedOperand::Reg {
-                                file: AsmRegFile::S,
-                                start: 1,
-                                count: 1
-                            },
-                            ParsedOperand::Int(0xffff),
-                        ]
-                    );
-                if !is_aperture_mask {
-                    return false;
-                }
-            }
-        }
-    }
-    true
+        !writes.iter().any(|w| w.file == AsmRegFile::S && w.idx < 2)
+    })
 }
 
 fn opaque_access(space: AddressSpace, kind: MemKind) -> MemoryAccess {

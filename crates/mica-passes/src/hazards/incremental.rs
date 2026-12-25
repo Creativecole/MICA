@@ -153,7 +153,13 @@ impl<'a> HazardModel<'a> {
             if self.barriers[at] {
                 continue;
             }
-            let next_elapsed = elapsed + self.steps[at];
+            // Distances count intervening states only. Charging a multi-pass MFMA
+            // for its own issue can hide consumers beyond the end of a reordered region.
+            let next_elapsed = if (start..end).contains(&at) {
+                0
+            } else {
+                elapsed + self.steps[at]
+            };
             if next_elapsed > 16 {
                 continue;
             }
