@@ -66,6 +66,7 @@ Changes to any file below can weaken verification guarantees and must require hu
 - `crates/mica-codegen/src/roundtrip.rs`
 - `crates/mica-py/src/verifier.rs`
 - `python/mica/verify_address.py`
+- `python/mica/verify_address_kernels.py`
 - `python/mica/verify_artifact.py`
 - `python/mica/verify_regalloc.py`
 - `python/mica/verify_cli.py`

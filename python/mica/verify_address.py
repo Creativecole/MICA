@@ -37,12 +37,15 @@ from mica.verify_artifact import (
     ensure_repo_on_syspath,
 )
 
+from mica.verify_address_kernels import EXTRA_ADDRESS_KERNELS, build_extra_kernel_context
+
 SUPPORTED_KERNELS: tuple[str, ...] = (
     "vadd",
     "gemm_v1",
     "gemm_v2",
     "gemm_v3",
     "decode_gemv",
+    *EXTRA_ADDRESS_KERNELS,
 )
 
 SUPPORTED_TARGETS: tuple[str, ...] = ("gfx942", "gfx950")
@@ -109,6 +112,11 @@ _NON_ADDRESS_DATA_OPS: frozenset[str] = frozenset(
         "v_mfma_f32_32x32x8_f16",
         "v_mfma_f32_16x16x32_bf16",
         "v_mfma_f32_16x16x32_fp8_fp8",
+        "v_exp_f32",
+        "v_rcp_f32",
+        "v_rsq_f32",
+        "v_max_f32",
+        "v_cvt_f32_u32",
     }
 )
 
@@ -441,6 +449,9 @@ class CDNASymbolicMachine:
     def _read_operand(self, op: Mapping[str, Any], pc: int) -> SymVal:
         if "Int" in op:
             return self._const_sym(int(op["Int"]))
+        if "Float" in op:
+            self._fresh_seq += 1
+            return SymVal(bv=self.z3.BitVec(f"f32_lit_{self._fresh_seq}", 32), exact=None, opaque=True)
         if "Phys" in op:
             p = op["Phys"]
             f, start, count = str(p["file"]), int(p["start"]), int(p["count"])
@@ -600,6 +611,9 @@ class CDNASymbolicMachine:
 
         if mn == "v_readfirstlane_b32":
             src = self._read_operand(srcs[0], pc)
+            if src.opaque or self.exec_bv.sexpr() != "true":
+                self._write_opaque_dsts(dsts, pc)
+                return None
             # Formally verify wave-uniformity in Z3 BitVec!
             tid_peer = z3.BitVec("tid_peer", 32)
             src_peer = z3.substitute(src.bv, (self.tid_bv, tid_peer))
@@ -1156,9 +1170,30 @@ class CDNASymbolicMachine:
                 self.scc_bv = bv_res != z3.BitVecVal(0, 32)
                 self.scc_int = None
                 self.scc_kind = "salu_nonzero"
+            exact_val: Any | None = None
+            new_align = 1
+            if (
+                val.exact is not None
+                and sh.const is not None
+                and 0 < sh.const < 32
+                and val.aligned_mod % (1 << sh.const) == 0
+            ):
+                div = 1 << sh.const
+                ni.append(z3.And(val.exact >= 0, val.exact < _U32_LIMIT))
+                exact_val = val.exact / div
+                new_align = val.aligned_mod // div
             self._write_operand(
                 dsts[0],
-                SymVal(bv=bv_res, exact=None, const=const_val, tid_only=tid_only, tid_table=tid_table, nowrap_int=ni, nowrap_bv=nb),
+                SymVal(
+                    bv=bv_res,
+                    exact=exact_val,
+                    const=const_val,
+                    tid_only=tid_only,
+                    tid_table=tid_table,
+                    nowrap_int=ni,
+                    nowrap_bv=nb,
+                    aligned_mod=new_align,
+                ),
                 pc,
             )
             return None
@@ -1377,6 +1412,8 @@ class CDNASymbolicMachine:
                 pred = a.bv != b.bv
                 if ea is not None and eb is not None:
                     pred_int = ea != eb
+            elif "_f32" in mn:
+                pred = z3.Bool(f"fcmp_pc{pc}")
             else:
                 raise UnsupportedError(f"pc:{pc}", f"unsupported compare opcode '{mn}'")
             if mn.startswith("s_cmp_"):
@@ -1687,83 +1724,13 @@ def _build_kernel_context(
     from mica import compile as mica_compile
     ensure_repo_on_syspath()
 
-    if kernel_key == "vadd":
-        from kernels.vadd import build_vadd
-
-        wg = 256 if wgsize is None else wgsize
-        kdef = build_vadd(target=target, wgsize=wg)
-        compiled = mica_compile(kdef)
-        pp = json.loads(compiled._artifact_json)["physical_program"]
-        opts = {"target": target, "wgsize": wg, "insert_hazards": True, "verify_waits": True}
-
-        x_lo, x_hi, x64, x_int = _make_ptr_pair(z3, "x")
-        y_lo, y_hi, y64, y_int = _make_ptr_pair(z3, "y")
-        z_lo, z_hi, z64, z_int = _make_ptr_pair(z3, "z")
-        n_int, groups_int, wgx_int = z3.Ints("n groups wgid_x")
-        n_sym = _make_scalar_sym(z3, "n", n_int)
-        wgx_sym = _make_scalar_sym(z3, "wgid_x", wgx_int)
-        tid_sym, tid_bv, tid_int = _make_tid_sym(z3, wg)
-
-        cap = 4 * n_int
-        pre_int = [
-            n_int >= 1,
-            n_int < (1 << 30),
-            groups_int >= 1,
-            (groups_int - 1) * wg < n_int,
-            n_int <= groups_int * wg,
-            groups_int * wg <= (1 << 30),
-            wgx_int >= 0,
-            wgx_int < groups_int,
-            tid_int >= 0,
-            tid_int < wg,
-            x_int >= 0,
-            x_int + cap <= _U64_LIMIT,
-            y_int >= 0,
-            y_int + cap <= _U64_LIMIT,
-            z_int >= 0,
-            z_int + cap <= _U64_LIMIT,
-        ]
-        pre_bv = [
-            z3.UGT(n_sym.bv, 0),
-            z3.ULT(n_sym.bv, 1 << 30),
-            z3.ULT(tid_bv, wg),
-        ]
-        pre_texts = [
-            f"1 <= wgsize == {wg} <= 1024",
-            "0 < n < 2^30",
-            f"groups = cdiv(n, {wg}) and groups * {wg} <= 2^30",
-            "0 <= wgid_x < groups and 0 <= tid_x < wgsize",
-            "x_ptr + 4*n <= 2^64, y_ptr + 4*n <= 2^64, z_ptr + 4*n <= 2^64",
-        ]
-        buffers = {
-            "x": BufferSpec("x", x_int, x64, cap),
-            "y": BufferSpec("y", y_int, y64, cap),
-            "z": BufferSpec("z", z_int, z64, cap),
-        }
-        return KernelVerifyContext(
-            kernel_key=kernel_key,
+    if kernel_key in ("vadd", "decode_gemv", *EXTRA_ADDRESS_KERNELS):
+        return build_extra_kernel_context(
+            z3,
+            kernel_key,
             target=target,
-            compiled=compiled,
-            physical_program=pp,
-            compile_options=opts,
-            precondition_texts=pre_texts,
-            pre_int=pre_int,
-            pre_bv=pre_bv,
-            witness_vars_int={
-                "n": n_int,
-                "groups": groups_int,
-                "wgid_x": wgx_int,
-                "tid_x": tid_int,
-                "x_ptr": x_int,
-                "y_ptr": y_int,
-                "z_ptr": z_int,
-            },
-            kernarg_vals={"x": (x_lo, x_hi), "y": (y_lo, y_hi), "z": (z_lo, z_hi), "n": (n_sym, None)},
-            wgid_vals={"wgid_x": wgx_sym},
-            tid_val=tid_sym,
-            tid_bv=tid_bv,
-            buffers=buffers,
-            allow_mubuf_suppression={"x", "y", "z"},
+            wgsize=wgsize,
+            unroll=unroll,
         )
 
     if kernel_key == "gemm_v1":
@@ -2089,116 +2056,6 @@ def _build_kernel_context(
             total_iters_int=kp,
         )
 
-    if kernel_key == "decode_gemv":
-        from kernels.decode_gemv import build_decode_gemv
-
-        wg = 256 if wgsize is None else wgsize
-        unr = 4 if unroll is None else unroll
-        step = wg * unr
-        kdef = build_decode_gemv(target=target, wgsize=wg, unroll=unr)
-        compiled = mica_compile(kdef)
-        pp = json.loads(compiled._artifact_json)["physical_program"]
-        opts = {"target": target, "wgsize": wg, "unroll": unr, "insert_hazards": True, "verify_waits": True}
-
-        x_lo, x_hi, x64, x_int = _make_ptr_pair(z3, "x")
-        w_lo, w_hi, w64, w_int = _make_ptr_pair(z3, "w")
-        y_lo, y_hi, y64, y_int = _make_ptr_pair(z3, "y")
-        m_int, n_int, k_int, iters_int = z3.Ints("m n k k_iters")
-        row_bytes_int = 4 * k_int
-        wgx_int, wgy_int = z3.Ints("wgid_x wgid_y")
-
-        n_sym = _make_scalar_sym(z3, "n", n_int)
-        row_sym = _make_scalar_sym(z3, "row_bytes", row_bytes_int, aligned_mod=4)
-        wgx_sym = _make_scalar_sym(z3, "wgid_x", wgx_int)
-        wgy_sym = _make_scalar_sym(z3, "wgid_y", wgy_int)
-        tid_sym, tid_bv, tid_int = _make_tid_sym(z3, wg)
-
-        cap_x = m_int * row_bytes_int
-        cap_w = n_int * row_bytes_int
-        cap_y = m_int * (4 * n_int)
-        pre_int = [
-            m_int >= 1,
-            m_int <= 65535,
-            n_int >= 1,
-            n_int < (1 << 30),
-            k_int >= 1,
-            k_int < (1 << 30),
-            iters_int >= 1,
-            (iters_int - 1) * step < k_int,
-            k_int <= iters_int * step,
-            iters_int * step <= (1 << 30),
-            n_int * wg < _U32_LIMIT,
-            wgx_int >= 0,
-            wgx_int < n_int,
-            wgy_int >= 0,
-            wgy_int < m_int,
-            tid_int >= 0,
-            tid_int < wg,
-            x_int >= 0,
-            x_int + cap_x <= _U64_LIMIT,
-            w_int >= 0,
-            w_int + cap_w <= _U64_LIMIT,
-            y_int >= 0,
-            y_int + cap_y <= _U64_LIMIT,
-        ]
-        pre_bv = [
-            (row_sym.bv & 3) == 0,
-            z3.UGT(row_sym.bv, 0),
-            z3.ULT(tid_bv, wg),
-        ]
-        pre_texts = [
-            f"wgsize == {wg} (multiple of 64), unroll == {unr}, step == {step}",
-            "1 <= m <= 65535, 0 < n < 2^30, 0 < k < 2^30, row_bytes == 4*k",
-            f"iters = cdiv(k, {step}), iters * {step} <= 2^30, n * {wg} < 2^32",
-            "0 <= wgid_x < n, 0 <= wgid_y < m, 0 <= tid_x < wgsize",
-            "x_ptr + m*4*k <= 2^64, w_ptr + n*4*k <= 2^64, y_ptr + 4*m*n <= 2^64",
-        ]
-        buffers = {
-            "x": BufferSpec("x", x_int, x64, cap_x, row_stride_int=row_bytes_int, row_index_int=wgy_int),
-            "w": BufferSpec("w", w_int, w64, cap_w, row_stride_int=row_bytes_int, row_index_int=wgx_int),
-            "y": BufferSpec(
-                "y",
-                y_int,
-                y64,
-                cap_y,
-                row_stride_int=4 * n_int,
-                row_index_int=wgy_int,
-                col_offset_int=4 * wgx_int,
-            ),
-        }
-        return KernelVerifyContext(
-            kernel_key=kernel_key,
-            target=target,
-            compiled=compiled,
-            physical_program=pp,
-            compile_options=opts,
-            precondition_texts=pre_texts,
-            pre_int=pre_int,
-            pre_bv=pre_bv,
-            witness_vars_int={
-                "m": m_int,
-                "n": n_int,
-                "k": k_int,
-                "k_iters": iters_int,
-                "wgid_x": wgx_int,
-                "wgid_y": wgy_int,
-                "tid_x": tid_int,
-            },
-            kernarg_vals={
-                "x": (x_lo, x_hi),
-                "w": (w_lo, w_hi),
-                "y": (y_lo, y_hi),
-                "n": (n_sym, None),
-                "row_bytes": (row_sym, None),
-            },
-            wgid_vals={"wgid_x": wgx_sym, "wgid_y": wgy_sym},
-            tid_val=tid_sym,
-            tid_bv=tid_bv,
-            buffers=buffers,
-            total_iters_int=iters_int,
-            allow_mubuf_suppression={"x", "w", "y"},
-        )
-
     raise ValueError(f"unsupported kernel_key {kernel_key!r}; expected one of {SUPPORTED_KERNELS}")
 
 
@@ -2232,8 +2089,9 @@ def _find_single_counted_loop(instrs: Sequence[Mapping[str, Any]]) -> dict[str, 
 
     header_idx, backedge_idx, backedge_mn, header_label = backedges[0]
 
-    # Find exit branches inside [header_idx, backedge_idx] jumping past backedge_idx.
+    # Find exit branches and internal forward `s_cbranch_execz` guards inside [header_idx, backedge_idx].
     exit_branches: list[tuple[int, str, int, str]] = []
+    execz_branches: dict[int, int] = {}
     for idx in range(header_idx + 1, backedge_idx):
         ins = instrs[idx]
         mn = str(ins.get("mnemonic", "")).lower()
@@ -2245,6 +2103,9 @@ def _find_single_counted_loop(instrs: Sequence[Mapping[str, Any]]) -> dict[str, 
             if tgt not in label_pos:
                 raise UnsupportedError(f"pc:{idx}", f"branch to unknown label '{tgt}'")
             tgt_idx = label_pos[tgt]
+            if mn == "s_cbranch_execz" and idx < tgt_idx <= backedge_idx:
+                execz_branches[idx] = tgt_idx
+                continue
             if tgt_idx <= backedge_idx:
                 raise UnsupportedError(f"pc:{idx}", f"internal loop branch to '{tgt}' is unsupported")
             exit_branches.append((idx, mn, tgt_idx, tgt))
@@ -2266,6 +2127,7 @@ def _find_single_counted_loop(instrs: Sequence[Mapping[str, Any]]) -> dict[str, 
         "backedge_idx": backedge_idx,
         "backedge_mn": backedge_mn,
         "exit_branches": exit_branches,
+        "execz_branches": execz_branches,
         "epilogue_idx": epilogue_idx,
         "label_pos": label_pos,
     }
@@ -3005,13 +2867,29 @@ def _execute_and_verify_program(
     loop_obligations_bv: list[ProofObligation] = []
     extra_witness_vars: dict[str, Any] = {}
 
+    def _join_execz_skip(state: CDNASymbolicMachine, saved: dict[tuple[str, int], SymVal], pc_idx: int) -> None:
+        for rkey, cur_v in list(state.regs.items()):
+            old_v = saved.get(rkey)
+            if old_v is None or old_v.opaque != cur_v.opaque or (not old_v.opaque and old_v.bv.sexpr() != cur_v.bv.sexpr()):
+                state.regs[rkey] = SymVal(bv=z3.BitVec(f"execz_join_{rkey[0]}{rkey[1]}_pc{pc_idx}", 32), exact=None, opaque=True)
+
     try:
+        label_pos_all = {str(ins["label"]): idx for idx, ins in enumerate(instrs) if ins.get("label")}
         loop_info = _find_single_counted_loop(instrs)
         if loop_info is None:
-            # Straight-line kernel: execute all instructions 0..N-1.
+            # Straight-line kernel (may contain forward `s_cbranch_execz` lane-skip guards).
+            execz_joins: dict[int, list[dict[tuple[str, int], SymVal]]] = {}
             for pc, ins in enumerate(instrs):
+                if pc in execz_joins:
+                    for saved in execz_joins.pop(pc):
+                        _join_execz_skip(machine, saved, pc)
                 target_lbl = machine.step(pc, ins, phase="main")
                 if target_lbl is not None:
+                    mn = str(ins.get("mnemonic", "")).lower()
+                    tgt_idx = label_pos_all.get(target_lbl)
+                    if mn == "s_cbranch_execz" and tgt_idx is not None and tgt_idx > pc:
+                        execz_joins.setdefault(tgt_idx, []).append(dict(machine.regs))
+                        continue
                     raise UnsupportedError(f"pc:{pc}", f"unexpected branch to '{target_lbl}' in straight-line kernel")
         else:
             if ctx.total_iters_int is None:
@@ -3021,12 +2899,28 @@ def _execute_and_verify_program(
             backedge_idx = loop_info["backedge_idx"]
             backedge_mn = loop_info["backedge_mn"]
             exit_branches = loop_info["exit_branches"]
+            execz_branches = loop_info.get("execz_branches", {})
             epilogue_idx = loop_info["epilogue_idx"]
 
             # Phase A: Execute actual prologue IR (0 .. header_idx - 1).
             for pc in range(header_idx):
                 target_lbl = machine.step(pc, instrs[pc], phase="prologue")
                 if target_lbl is not None:
+                    mn = str(instrs[pc].get("mnemonic", "")).lower()
+                    tgt_idx = label_pos_all.get(target_lbl)
+                    if tgt_idx == epilogue_idx and mn in ("s_cbranch_scc0", "s_cbranch_scc1") and machine.scc_int is not None:
+                        skip_cond = machine.scc_int if mn == "s_cbranch_scc1" else z3.Not(machine.scc_int)
+                        loop_obligations_int.append(
+                            ProofObligation(
+                                id=f"loop_prologue_skip_unreachable_pc{pc}",
+                                domain="loop_termination",
+                                statement=f"pc {pc}: prologue skip branch '{mn}' to epilogue is unreachable",
+                                backend="z3-int",
+                                query_kind="int",
+                                expr=z3.Not(skip_cond),
+                            )
+                        )
+                        continue
                     raise UnsupportedError(f"pc:{pc}", f"unexpected branch '{target_lbl}' in prologue")
             entry_state = machine.clone()
 
@@ -3040,9 +2934,16 @@ def _execute_and_verify_program(
             loop_carried_candidates = sorted(written_in_loop & loop_live_in)
 
             dry = entry_state.clone()
+            dry_execz: dict[int, list[dict[tuple[str, int], SymVal]]] = {}
             for pc in range(header_idx + 1, backedge_idx):
+                if pc in dry_execz:
+                    for saved in dry_execz.pop(pc):
+                        _join_execz_skip(dry, saved, pc)
                 ins = instrs[pc]
                 mn = str(ins.get("mnemonic", "")).lower()
+                if pc in execz_branches:
+                    dry_execz.setdefault(execz_branches[pc], []).append(dict(dry.regs))
+                    continue
                 if "branch" in mn:
                     continue  # dry-pass follows the full iteration path to backedge
                 dry.step(pc, ins, phase="dry_pass", record_mem=False)
@@ -3129,8 +3030,12 @@ def _execute_and_verify_program(
             path_bv: list[Any] = []
             exit_branch_map = {pc: (mn, tgt_idx) for pc, mn, tgt_idx, _ in exit_branches}
             exit_states: list[tuple[CDNASymbolicMachine, list[Any], list[Any]]] = []
+            body_execz: dict[int, list[dict[tuple[str, int], SymVal]]] = {}
 
             for pc in range(header_idx + 1, backedge_idx):
+                if pc in body_execz:
+                    for saved in body_execz.pop(pc):
+                        _join_execz_skip(loop_state, saved, pc)
                 if pc in exit_branch_map:
                     bmn, _ = exit_branch_map[pc]
                     if loop_state.scc_int is None:
@@ -3164,6 +3069,9 @@ def _execute_and_verify_program(
                     path_cond_bv=path_bv,
                 )
                 if target_lbl is not None:
+                    if pc in execz_branches:
+                        body_execz.setdefault(execz_branches[pc], []).append(dict(loop_state.regs))
+                        continue
                     raise UnsupportedError(f"pc:{pc}", f"unexpected internal branch to '{target_lbl}'")
 
             # Handle the backedge instruction at `backedge_idx`!

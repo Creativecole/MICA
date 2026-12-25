@@ -83,6 +83,7 @@ _SPEC_FILES_OPTIONAL: tuple[str, ...] = ()
 
 _VERIFIER_FILES: tuple[str, ...] = (
     "python/mica/verify_address.py",
+    "python/mica/verify_address_kernels.py",
     "python/mica/verify_artifact.py",
     "python/mica/verify_regalloc.py",
     "python/mica/verify_cli.py",

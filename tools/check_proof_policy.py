@@ -235,6 +235,14 @@ def check_report_policy(repo_root: Path, report_path: Path) -> list[str]:
         "gemm_v2_lds_mfma": "gemm_v2",
         "gemm_v3_swizzle_db": "gemm_v3",
         "decode_gemv_stream": "decode_gemv",
+        "gemm_fp8_splitk": "gemm_v4",
+        "gemm_v5_128x128x64_w2x2": "gemm_v5",
+        "flash_attn_f32": "flash_attention",
+        "paged_attn_f32": "paged_attention",
+        "rmsnorm_f32": "rmsnorm",
+        "rope_f32": "rope",
+        "swiglu_f32": "swiglu",
+        "moe_topk_router_f32": "moe_topk_router",
     }
 
     for idx, art in enumerate(artifacts):
@@ -359,6 +367,7 @@ def check_report_policy(repo_root: Path, report_path: Path) -> list[str]:
 
     required_targets = list(manifest["required_targets"])
     required_kernels = list(manifest["required_kernels"])
+    required_regalloc_kernels = list(manifest.get("required_regalloc_kernels", required_kernels))
 
     if "lean4_theorems" not in seen_kinds:
         errors.append("missing required `lean4_theorems` artifact in report")
@@ -369,6 +378,7 @@ def check_report_policy(repo_root: Path, report_path: Path) -> list[str]:
         for k in required_kernels:
             if (k, tgt) not in seen_addr:
                 errors.append(f"missing required SMT address safety proof for ({k}, {tgt})")
+        for k in required_regalloc_kernels:
             if (k, tgt) not in seen_reg:
                 errors.append(f"missing required regalloc validation for ({k}, {tgt})")
 

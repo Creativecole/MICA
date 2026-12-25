@@ -30,6 +30,14 @@ SUPPORTED_KERNELS: tuple[str, ...] = (
     "gemm_v2",
     "gemm_v3",
     "decode_gemv",
+    "gemm_v4",
+    "gemm_v5",
+    "flash_attention",
+    "paged_attention",
+    "rmsnorm",
+    "rope",
+    "swiglu",
+    "moe_topk_router",
 )
 
 SUPPORTED_TARGETS: tuple[str, ...] = ("gfx942", "gfx950")
@@ -44,9 +52,17 @@ TRUSTED_REGALLOC_ASSUMPTIONS: tuple[str, ...] = (
 def _build_kernel_def(kernel_key: str, target: str) -> KernelDef:
     ensure_repo_on_syspath()
     from kernels.decode_gemv import build_decode_gemv
+    from kernels.flash_attention import build_flash_attention
     from kernels.gemm_v1_naive import build_gemm_v1_naive
     from kernels.gemm_v2_lds_mfma import build_gemm_v2_lds_mfma
     from kernels.gemm_v3_swizzle_db import build_gemm_v3_swizzle_db
+    from kernels.gemm_v4_fp8_splitk import build_gemm_fp8_splitk
+    from kernels.gemm_v5_tiled import GemmV5Config, build_gemm_v5_tiled
+    from kernels.moe_topk_router import build_moe_topk_router
+    from kernels.paged_attention import build_paged_attention
+    from kernels.rmsnorm import build_rmsnorm
+    from kernels.rope import build_rope
+    from kernels.swiglu import build_swiglu
     from kernels.vadd import build_vadd
 
     builders: dict[str, Callable[..., KernelDef]] = {
@@ -55,6 +71,14 @@ def _build_kernel_def(kernel_key: str, target: str) -> KernelDef:
         "gemm_v2": build_gemm_v2_lds_mfma,
         "gemm_v3": build_gemm_v3_swizzle_db,
         "decode_gemv": build_decode_gemv,
+        "gemm_v4": build_gemm_fp8_splitk,
+        "gemm_v5": lambda *, target: build_gemm_v5_tiled(GemmV5Config(target=target)),
+        "flash_attention": build_flash_attention,
+        "paged_attention": build_paged_attention,
+        "rmsnorm": build_rmsnorm,
+        "rope": build_rope,
+        "swiglu": build_swiglu,
+        "moe_topk_router": build_moe_topk_router,
     }
     if kernel_key not in builders:
         raise ValueError(f"unsupported kernel_key {kernel_key!r}; expected one of {SUPPORTED_KERNELS}")

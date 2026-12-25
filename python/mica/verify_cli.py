@@ -20,7 +20,7 @@ from typing import Any, Mapping, Sequence
 from mica.compiler import compile
 from mica.layout import Layout, Swizzle, SwizzledLayout, analyze_lds_banks
 from mica.verify_address import (
-    SUPPORTED_KERNELS,
+    SUPPORTED_KERNELS as ADDRESS_KERNELS,
     SUPPORTED_TARGETS,
     verify_kernel_address_safety,
 )
@@ -35,7 +35,11 @@ from mica.verify_artifact import (
     save_proof_artifact,
     verify_proof_artifact_binding,
 )
-from mica.verify_regalloc import _build_kernel_def, verify_kernel_regalloc
+from mica.verify_regalloc import (
+    SUPPORTED_KERNELS as REGALLOC_KERNELS,
+    _build_kernel_def,
+    verify_kernel_regalloc,
+)
 
 TRUSTED_LEAN_ASSUMPTIONS: tuple[str, ...] = (
     "Lean 4 kernel (`v4.37.1`) type checker and standard axioms `{propext, Classical.choice, Quot.sound}` are sound.",
@@ -655,7 +659,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--regalloc", action="store_true", help="Run independent Rust regalloc translation validation")
     parser.add_argument(
         "--kernel",
-        choices=list(SUPPORTED_KERNELS),
+        choices=list(REGALLOC_KERNELS),
         default=None,
         help="Restrict address/regalloc verification (or --check-cert) to one kernel",
     )
@@ -706,7 +710,7 @@ def main(argv: list[str] | None = None) -> int:
 
     run_lean = args.all or args.lean
     run_layout = args.all or args.layout
-    run_addr = args.all or args.address or (args.kernel is not None and not args.regalloc)
+    run_addr = args.all or args.address or (args.kernel is not None and not args.regalloc and args.kernel in ADDRESS_KERNELS)
     run_reg = args.all or args.regalloc or (args.kernel is not None and not args.address)
 
     if not any((run_lean, run_layout, run_addr, run_reg)):
@@ -714,7 +718,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     targets = [args.target] if args.target else list(SUPPORTED_TARGETS)
-    kernels = [args.kernel] if args.kernel else list(SUPPORTED_KERNELS)
+    addr_kernels = [args.kernel] if args.kernel else list(ADDRESS_KERNELS)
+    reg_kernels = [args.kernel] if args.kernel else list(REGALLOC_KERNELS)
 
     t0 = time.perf_counter()
     artifacts: list[dict[str, Any]] = []
@@ -725,7 +730,7 @@ def main(argv: list[str] | None = None) -> int:
         artifacts.append(verify_layout_bridge(repo_root=root))
     if run_addr:
         for tgt in targets:
-            for k in kernels:
+            for k in addr_kernels:
                 artifacts.append(
                     verify_kernel_address_safety(
                         k,
@@ -736,7 +741,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
     if run_reg:
         for tgt in targets:
-            for k in kernels:
+            for k in reg_kernels:
                 artifacts.append(
                     verify_kernel_regalloc(
                         k,

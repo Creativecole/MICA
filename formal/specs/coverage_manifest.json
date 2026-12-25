@@ -9,7 +9,27 @@
     "gemm_v1",
     "gemm_v2",
     "gemm_v3",
-    "decode_gemv"
+    "decode_gemv",
+    "swiglu",
+    "moe_topk_router",
+    "gemm_v4",
+    "flash_attention",
+    "rope"
+  ],
+  "required_regalloc_kernels": [
+    "vadd",
+    "gemm_v1",
+    "gemm_v2",
+    "gemm_v3",
+    "decode_gemv",
+    "gemm_v4",
+    "gemm_v5",
+    "flash_attention",
+    "paged_attention",
+    "rmsnorm",
+    "rope",
+    "swiglu",
+    "moe_topk_router"
   ],
   "required_modules": [
     "lean_proofs",
@@ -65,6 +85,7 @@
     "crates/mica-codegen/src/roundtrip.rs",
     "crates/mica-py/src/verifier.rs",
     "python/mica/verify_address.py",
+    "python/mica/verify_address_kernels.py",
     "python/mica/verify_artifact.py",
     "python/mica/verify_regalloc.py",
     "python/mica/verify_cli.py",

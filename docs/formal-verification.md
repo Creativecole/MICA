@@ -37,7 +37,7 @@ Key non-equivalences:
 2. **Module 2 — Address Arithmetic and Overflow Safety (`formal/lean/Mica/Address.lean`, `python/mica/verify_address.py`)**
    - Model AMDGPU CDNA 32-bit unsigned/signed, 24-bit signed/unsigned multiply, 64-bit pointer + carry, shift, mask, XOR, EXEC mask, and MUBUF descriptor suppression semantics in Z3 `BitVec`.
    - Prove `Preconditions` are satisfiable (vacuity check) before proving `Preconditions ∧ ¬SafetyProperty` is `UNSAT`.
-   - Verify actual compiled physical IR emitted by MICA for all five kernels (`vadd_f32`, `gemm_v1_naive`, `gemm_v2_lds_mfma`, `gemm_v3_swizzle_db`, `decode_gemv_stream`) on both `gfx942` and `gfx950`, including inductive loop invariant proofs for K loops.
+   - Verify actual compiled physical IR emitted by MICA for ten kernels (`vadd_f32`, `gemm_v1_naive`, `gemm_v2_lds_mfma`, `gemm_v3_swizzle_db`, `decode_gemv_stream`, `swiglu_f32`, `moe_topk_router_f32`, `gemm_fp8_splitk`, `flash_attn_f32`, `rope_f32`) on both `gfx942` and `gfx950`, including inductive loop invariant proofs. `rmsnorm_f32` (two sequential loops), `paged_attn_f32` (indirect `block_tables` lookup), and `gemm_v5_128x128x64_w2x2` (multi-stage diamond CFG) remain regalloc-only pending lifter support.
    - Reject all negative address patterns (4 GiB wrap, mismatched `s_mul_hi_u32`, overwritten high half, wrong carry from `s_add_i32`, 24-bit multiply truncation, extreme strides, partial workgroups, illegal dimensions, zero-length buffers, end-of-access overflow, bypassed bounds branch) with replayable concrete counterexamples.
 
 3. **Module 3 — Register Allocation Translation Validation (`crates/mica-verify/`, `formal/lean/Mica/RegAlloc.lean`)**
@@ -143,10 +143,10 @@ Untrusted components checked by the TCB:
 | `SWIZZLE-05` | Swizzle | Composed `SwizzledLayout` injectivity and `bytes_required` coverage | Lean 4 | `Mica.Swizzle.swizzledLayout_injective`, `swizzledLayout_bytesRequired_covers` |
 | `LDS-01` | LDS Banks | `gemm_v3` `Swizzle(4,3,7)` conflict-free under `gfx942` (32-bank) and `gfx950` (64-bank) phase models | Lean 4 + Python | `Mica.Swizzle.gemm_v3_gfx942_conflict_free`, `gemm_v3_gfx950_conflict_free` |
 | `ADDR-00` | Address | BitVec arithmetic soundness lemmas (`mul64`, `addc64`, `mul24`, `mubuf`, `s_add_i32` counterexample) | Lean 4 | `Mica.Address.*` |
-| `ADDR-01..05` | Address | Compiled physical IR bounds, alignment, no-wrap, and inductive loop proofs for all 5 kernels × `{gfx942, gfx950}` | Z3 BitVec | `python/mica/verify_address.py` |
+| `ADDR-01..10` | Address | Compiled physical IR bounds, alignment, no-wrap, and inductive loop proofs for 10 kernels × `{gfx942, gfx950}` | Z3 BitVec | `python/mica/verify_address.py`, `python/mica/verify_address_kernels.py` |
 | `ADDR-NEG` | Address | 13 negative address cases (`SAT` + pure-Python replay) plus 11 live IR adversarial exploit controls | Z3 BitVec | `tests/test_formal_address.py`, `tests/test_formal_negative.py` |
 | `REG-01` | RegAlloc | Soundness of half-open interval, bounds, alignment, pinning, and rewrite checker | Lean 4 | `Mica.RegAlloc.checkAllocation_sound_*` |
-| `REG-02` | RegAlloc | Independent Rust translation validation of all 5 kernels × `{gfx942, gfx950}` + Z3 cross-check | Rust (`mica-verify`) + Z3 | `crates/mica-verify/src/regalloc.rs` |
+| `REG-02` | RegAlloc | Independent Rust translation validation of all 13 kernels × `{gfx942, gfx950}` + Z3 cross-check | Rust (`mica-verify`) + Z3 | `crates/mica-verify/src/regalloc.rs` |
 | `REG-MUT` | RegAlloc | Rejection of 14 allocation, rewrite, loop, async-load (incl. saturation), explicit-phys, RMW, and resource-report mutations | Rust + Python | `tools/run_formal_mutants.py`, `tests/test_formal_regalloc.py` |
 
 ## Supported Domains and Unsupported Cases
@@ -154,7 +154,8 @@ Untrusted components checked by the TCB:
 ### Supported
 - Affine layouts of arbitrary finite rank with positive integer shapes.
 - Bitwise XOR swizzles over arbitrary non-negative `(bits, base, shift)` parameters.
-- All five Phase 1 formally verified MICA kernels (`vadd_f32`, `gemm_v1_naive`, `gemm_v2_lds_mfma`, `gemm_v3_swizzle_db`, `decode_gemv_stream`) on `gfx942` and `gfx950`, including both global MUBUF and LDS accesses.
+- Z3 BitVec address verification for ten kernels (`vadd_f32`, `gemm_v1_naive`, `gemm_v2_lds_mfma`, `gemm_v3_swizzle_db`, `decode_gemv_stream`, `swiglu_f32`, `moe_topk_router_f32`, `gemm_fp8_splitk`, `flash_attn_f32`, `rope_f32`) on `gfx942` and `gfx950`, including both global MUBUF and LDS accesses.
+- Independent register allocation translation validation (`mica-verify` + Z3 cross-check) for all 13 kernels on `gfx942` and `gfx950` (`rmsnorm_f32`, `paged_attn_f32`, and `gemm_v5_128x128x64_w2x2` are regalloc-only; Z3 address lifting does not yet model sequential loops, indirect `block_tables`, or multi-stage diamond CFGs).
 - Arbitrary MICA IR programs with structured labels/branches, `Virt`/`VirtSlice`/`Phys`/`Named` operands, V/S/A register files, pinned values, and async queues (`vmcnt`, `lgkmcnt`).
 
 ### Unsupported / Explicitly Out of Scope (Phase 1)
