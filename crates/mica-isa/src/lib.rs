@@ -4,6 +4,7 @@
 pub mod asm;
 pub mod encoding;
 pub mod op;
+pub(crate) mod table;
 pub mod table_decoder;
 pub mod table_encoder;
 pub mod target;
@@ -15,7 +16,8 @@ pub use encoding::{
     decode_stream, encode_instruction, encode_instruction_for_target, CodecError, DecodedWord,
 };
 pub use op::{lookup_op, OpClass, OpSpec, WaitQueue};
-pub use table_decoder::{decode_stream_for_target, is_gfx950_only_mnemonic, is_known_isa_mnemonic};
+pub use table::{is_gfx950_only_mnemonic, is_known_isa_mnemonic};
+pub use table_decoder::decode_stream_for_target;
 pub use target::{Residency, Target, TargetSpec};
 
 fn mx_width(fmt: u32, default: u32) -> u32 {
