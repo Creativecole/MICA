@@ -180,11 +180,19 @@ def benchmark_binary(
             args=(*in_a, out_a, *spec.scalars),
             check_async=True,
         )
+        for label, inputs, output in (("before", in_b, out_b), ("after", in_a, out_a)):
+            if any(x.tobytes() != y.tobytes() for x, y in zip(inputs, spec.inputs, strict=True)):
+                raise ValueError(f"{case} {label} modified input buffers")
+            check = diff_mod.compare(output, spec.expected)
+            if not check["passed"]:
+                raise ValueError(f"{case} {label} failed CPU reference or guard check: {check}")
         exact = bool(np.array_equal(out_b.view(np.uint8), out_a.view(np.uint8)))
         if not exact:
             raise ValueError(f"CPU replay mismatch for case `{case}`")
         result["cpu_replay"] = {
             "case": case,
+            "reference_passed": True,
+            "inputs_unchanged": True,
             "exact_bits": exact,
             "before": _dynamic_metrics(rep_b),
             "after": _dynamic_metrics(rep_a),
@@ -333,7 +341,7 @@ def benchmark_binary(
 def _cmd_optimize(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="mica optimize",
-        description="Schedule, trim/shrink NOPs, and optimize waits in a single-entry .co binary.",
+        description="Schedule, trim/shrink NOPs, and optimize waits in isolated ELF or bundle kernels.",
     )
     parser.add_argument("original", type=Path)
     parser.add_argument("-o", "--output", type=Path, required=True)
@@ -348,7 +356,7 @@ def _cmd_optimize(argv: list[str]) -> int:
             stream.write(opt.rebuilt)
         report = {
             "verified": True,
-            "target": equiv["target"] if "target" in equiv else analyze_binary(image)["target"],
+            "target": equiv["target"],
             "equivalence": equiv,
             **{k: v for k, v in opt.__dict__.items() if k != "rebuilt"},
         }

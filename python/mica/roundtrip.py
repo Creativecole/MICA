@@ -157,7 +157,7 @@ class BinaryOptResult(WaitOptResult):
 
 
 def optimize_binary(image: bytes) -> BinaryOptResult:
-    """Schedule physical loads, trim/shrink NOPs, and optimize waits in a single-entry ELF."""
+    """Schedule loads and optimize waits and NOPs in isolated ELF or bundle kernels."""
     rebuilt, stats = _native.optimize_binary(bytes(image))
     return BinaryOptResult(rebuilt=rebuilt, **json.loads(stats))
 

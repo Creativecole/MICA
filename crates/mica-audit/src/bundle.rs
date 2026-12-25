@@ -177,3 +177,40 @@ pub fn select_bundle_slice(
 pub fn unbundle_offload(image: &[u8], target: Target) -> Result<Vec<u8>, ElfError> {
     select(image, target).map(Vec::from)
 }
+
+type RewriteMember<'a> = (&'a [u8], usize, Option<Target>);
+
+/// Rewriting touches every supported member. Even host payloads must be disjoint.
+pub(crate) fn rewrite_members(image: &[u8]) -> Result<Vec<RewriteMember<'_>>, ElfError> {
+    let Some(fields) = image.strip_prefix(SIGNATURE) else {
+        select_bundle_slice(image, None)?;
+        return Ok(vec![(image, 0, None)]);
+    };
+    let mut entries = Entries::parse(image, fields)?;
+    let mut members = Vec::new();
+    let mut ranges = Vec::new();
+    for entry in entries.by_ref() {
+        let entry = entry?;
+        if !entry.payload.is_empty() {
+            ranges.push((entry.start, entry.start + entry.payload.len()));
+        }
+        for arch in [Target::Gfx942, Target::Gfx950] {
+            if entry.matches(arch.name().as_bytes()) {
+                members.push((entry.payload, entry.start, Some(arch)));
+            }
+        }
+    }
+    ranges.sort_unstable();
+    let mut end = image.len() - entries.directory.0.len();
+    for (start, next) in ranges {
+        if start < end {
+            return Err(ElfError("overlapping bundle directory or payloads".into()));
+        }
+        end = next;
+    }
+    if members.is_empty() {
+        return Err(ElfError("no supported bundle members".into()));
+    }
+    members.sort_by_key(|m| m.1);
+    Ok(members)
+}

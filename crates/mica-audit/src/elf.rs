@@ -108,6 +108,7 @@ struct RawSection {
 
 #[derive(Clone)]
 struct RawSym {
+    local: bool,
     name: String,
     kind: u8,
     section: u16,
@@ -223,45 +224,7 @@ pub(crate) fn enclosing_text<'a>(image: &'a [u8], k: &KernelEntry) -> Option<(&'
 /// Parses an ELF64 AMDGPU code object from raw bytes.
 pub fn read_code_object(img: &[u8]) -> Result<CodeObject, ElfError> {
     let (target, e_flags, sections) = section_table(img)?;
-    // Parse symbols from .symtab and .dynsym.
-    let mut syms = Vec::new();
-    for sec in &sections {
-        if sec.kind == SHT_SYMTAB || sec.kind == SHT_DYNSYM {
-            let strtab = sections
-                .get(sec.link as usize)
-                .filter(|s| s.kind == 3)
-                .and_then(|s| img.get(s.offset as usize..(s.offset + s.size) as usize))
-                .ok_or_else(|| ElfError("invalid symbol string table link".into()))?;
-            let count = (sec.size as usize) / 24;
-            for i in 0..count {
-                let b = sec.offset as usize + i * 24;
-                let st_name = r_u32(img, b)? as usize;
-                let st_info = *img
-                    .get(b + 4)
-                    .ok_or_else(|| ElfError("truncated sym".into()))?;
-                let st_shndx = r_u16(img, b + 6)?;
-                let st_value = r_u64(img, b + 8)?;
-                let st_size = r_u64(img, b + 16)?;
-                // ELF index zero denotes an unnamed symbol, even for an empty table.
-                if st_name == 0 {
-                    continue;
-                }
-                let name = strtab
-                    .get(st_name..)
-                    .and_then(|bytes| std::ffi::CStr::from_bytes_until_nul(bytes).ok())
-                    .ok_or_else(|| ElfError(format!("invalid symbol string at index {st_name}")))?;
-                if !name.is_empty() {
-                    syms.push(RawSym {
-                        name: name.to_string_lossy().into_owned(),
-                        kind: st_info & 0x0F,
-                        section: st_shndx,
-                        value: st_value,
-                        size: st_size,
-                    });
-                }
-            }
-        }
-    }
+    let syms = parse_raw_symbols(img, &sections)?;
 
     // Parse NT_AMDGPU_METADATA MessagePack notes.
     let mut metadata: Option<MpValue> = None;
@@ -461,6 +424,171 @@ fn r_u64(b: &[u8], at: usize) -> Result<u64, ElfError> {
 
 const fn align4(n: usize) -> usize {
     (n + 3) & !3
+}
+
+/// Verified isolated kernel code slice eligible for in-place binary rewriting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KernelTextSlice {
+    /// Kernel symbol name.
+    pub name: String,
+    /// Target architecture inferred from ELF `e_flags`.
+    pub target: Target,
+    /// Byte offset of this kernel slice within the input image (including any offload bundle offset).
+    pub file_offset: usize,
+    /// Length of this kernel slice in bytes (positive multiple of 4).
+    pub len: usize,
+}
+
+fn parse_raw_symbols(img: &[u8], sections: &[RawSection]) -> Result<Vec<RawSym>, ElfError> {
+    let mut syms = Vec::new();
+    for sec in sections {
+        if sec.kind == SHT_SYMTAB || sec.kind == SHT_DYNSYM {
+            let strtab = sections
+                .get(sec.link as usize)
+                .filter(|s| s.kind == 3)
+                .and_then(|s| img.get(s.offset as usize..(s.offset + s.size) as usize))
+                .ok_or_else(|| ElfError("invalid symbol string table link".into()))?;
+            if sec.size % 24 != 0 {
+                return Err(ElfError("invalid symbol table size".into()));
+            }
+            let count = (sec.size as usize) / 24;
+            for i in 0..count {
+                let b = sec.offset as usize + i * 24;
+                let st_name = r_u32(img, b)? as usize;
+                let st_info = *img
+                    .get(b + 4)
+                    .ok_or_else(|| ElfError("truncated sym".into()))?;
+                let st_shndx = r_u16(img, b + 6)?;
+                let st_value = r_u64(img, b + 8)?;
+                let st_size = r_u64(img, b + 16)?;
+                if st_name == 0 {
+                    continue;
+                }
+                let name = strtab
+                    .get(st_name..)
+                    .and_then(|bytes| std::ffi::CStr::from_bytes_until_nul(bytes).ok())
+                    .ok_or_else(|| ElfError(format!("invalid symbol string at index {st_name}")))?;
+                if !name.is_empty() {
+                    syms.push(RawSym {
+                        name: name.to_string_lossy().into_owned(),
+                        kind: st_info & 0x0F,
+                        local: st_info >> 4 == 0,
+                        section: st_shndx,
+                        value: st_value,
+                        size: st_size,
+                    });
+                }
+            }
+        }
+    }
+    Ok(syms)
+}
+
+/// Return disjoint kernel slices in file order. An unsafe member rejects the whole rewrite.
+pub fn rewritable_kernel_slices(image: &[u8]) -> Result<Vec<KernelTextSlice>, ElfError> {
+    let mut slices = Vec::new();
+    for (elf, base, expected) in crate::bundle::rewrite_members(image)? {
+        let (target, text) = text_range(elf)?;
+        if expected.is_some_and(|arch| arch != target) {
+            return Err(ElfError("bundle target does not match ELF".into()));
+        }
+        if !matches!(r_u16(elf, 16)?, 2 | 3) {
+            return Err(ElfError("expected a linked ELF".into()));
+        }
+        let (_, _, sections) = section_table(elf)?;
+        let (idx, sec) = sections
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.flags & SHF_EXECINSTR != 0 && s.size != 0)
+            .ok_or_else(|| ElfError("missing executable section".into()))?;
+        let start = sec.offset;
+        let end = start + sec.size;
+        let overlaps =
+            |off: u64, size: u64| size != 0 && off < end && off.saturating_add(size) > start;
+        if start < 64
+            || sec.addr.checked_add(sec.size).is_none()
+            || overlaps(
+                r_u64(elf, 40)?,
+                u64::from(r_u16(elf, 58)?) * u64::from(r_u16(elf, 60)?),
+            )
+            || overlaps(
+                r_u64(elf, 32)?,
+                u64::from(r_u16(elf, 54)?) * u64::from(r_u16(elf, 56)?),
+            )
+            || sections
+                .iter()
+                .enumerate()
+                .any(|(i, s)| i != idx && s.kind != 8 && overlaps(s.offset, s.size))
+        {
+            return Err(ElfError("invalid or overlapping executable section".into()));
+        }
+        if sections
+            .iter()
+            .any(|s| matches!(s.kind, 4 | 9 | 19) && s.size != 0)
+        {
+            return Err(ElfError("expected kernel text without relocations".into()));
+        }
+        let obj = read_code_object(elf)?;
+        if obj.kernels.is_empty() {
+            return Err(ElfError("expected at least one kernel".into()));
+        }
+        let syms = parse_raw_symbols(elf, &sections)?;
+        let mut cursor = text.start;
+        let padding = |bytes: &[u8]| {
+            bytes.len() % 4 == 0
+                && bytes.chunks_exact(4).all(|word| {
+                    word == 0xbf9f0000u32.to_le_bytes() || word == 0xbf800000u32.to_le_bytes()
+                })
+        };
+        for k in &obj.kernels {
+            if k.vaddr < sec.addr
+                || k.vaddr >= sec.addr + sec.size
+                || k.code_size as u64 > sec.size - (k.vaddr - sec.addr)
+            {
+                return Err(ElfError("kernel outside executable section".into()));
+            }
+            let offset = text.start + (k.vaddr - sec.addr) as usize;
+            let limit = k.vaddr + k.code_size as u64;
+            if offset < cursor
+                || k.code_size == 0
+                || k.code_size % 4 != 0
+                || !padding(&elf[cursor..offset])
+            {
+                return Err(ElfError(
+                    "overlapping, unaligned or unaccounted kernel text".into(),
+                ));
+            }
+            if let (Some((addr, _)), Some(desc)) = (&k.descriptor_image, &k.descriptor) {
+                if addr.checked_add_signed(desc.entry_byte_offset) != Some(k.vaddr) {
+                    return Err(ElfError("kernel descriptor entry mismatch".into()));
+                }
+            } else if obj.kernels.len() > 1 {
+                return Err(ElfError(
+                    "missing kernel descriptor in multi-kernel image".into(),
+                ));
+            }
+            // Local zero-sized NOTYPE branch labels are not additional entry points.
+            if syms.iter().any(|s| {
+                usize::from(s.section) == idx
+                    && s.value > k.vaddr
+                    && s.value < limit
+                    && !(s.local && s.kind == 0 && s.size == 0)
+            }) {
+                return Err(ElfError("extra symbol inside kernel text".into()));
+            }
+            slices.push(KernelTextSlice {
+                name: k.name.clone(),
+                target,
+                file_offset: base + offset,
+                len: k.code_size,
+            });
+            cursor = offset + k.code_size;
+        }
+        if !padding(&elf[cursor..text.end]) {
+            return Err(ElfError("unaccounted trailing executable code".into()));
+        }
+    }
+    Ok(slices)
 }
 
 /// Restrict in-place text rewrites to a linked image with one entry and no relocations.

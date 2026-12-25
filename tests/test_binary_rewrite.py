@@ -590,3 +590,58 @@ def test_schedule_preserves_required_nop_and_join():
     opt = optimize_binary(image)
     assert not opt.branch_waits_moved
     assert not opt.nops_removed
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_independent_verifier_rejects_cross_lane_writes(target):
+    from mica import verify_equivalence
+
+    # Wave-local addresses are four bytes apart. Offset 4 aliases the next lane.
+    prefix = """v_lshrrev_b32 v4, 6, v0
+        v_add_u32 v4, v4, v0
+        v_lshlrev_b32 v4, 2, v4
+        v_mov_b32 v1, 1
+        v_mov_b32 v2, 2
+"""
+    first = "ds_write_b32 v4, v1\ns_waitcnt lgkmcnt(0)\n"
+    second = "ds_write_b32 v4, v2 offset:4\ns_waitcnt lgkmcnt(0)\n"
+    tail = "ds_read_b32 v3, v4\ns_waitcnt lgkmcnt(0)\ns_endpgm"
+    tpl = _template(target)
+    a = _splice_text(tpl, prefix + first + second + tail, target)
+    b = _splice_text(tpl, prefix + second + first + tail, target)
+    with pytest.raises(ValueError, match="dependency edge"):
+        verify_equivalence(a, b)
+
+
+@pytest.mark.parametrize("read,write", [
+    ("ds_read_b32 v1, v0", "buffer_load_dword v2, s[4:7], 0 offen lds"),
+    ("s_buffer_load_dwordx4 s[8:11], s[4:7], 0x0", "buffer_store_dword v1, v0, s[4:7], 0 offen"),
+])
+def test_independent_verifier_rejects_missing_read_drain(read, write):
+    from mica import verify_equivalence
+
+    tpl = _template("gfx942")
+    tail = f"{write}\ns_waitcnt vmcnt(0) lgkmcnt(0)\ns_barrier\ns_endpgm"
+    a = _splice_text(tpl, f"{read}\ns_waitcnt lgkmcnt(0)\n{tail}", "gfx942")
+    b = _splice_text(tpl, f"{read}\n{tail}", "gfx942")
+    with pytest.raises(ValueError, match="read"):
+        verify_equivalence(a, b)
+
+
+def test_expcnt_fence_cannot_change_position():
+    from mica import verify_equivalence
+
+    tpl = _template("gfx942")
+    a = _splice_text(tpl, "v_mov_b32 v1, v2\ns_waitcnt expcnt(0)\ns_endpgm", "gfx942")
+    b = _splice_text(tpl, "s_waitcnt expcnt(0)\nv_mov_b32 v1, v2\ns_endpgm", "gfx942")
+    with pytest.raises(ValueError, match="dependency edge"):
+        verify_equivalence(a, b)
+
+
+def test_benchmark_rejects_identically_unwritten_results():
+    from mica import benchmark_binary
+
+    tpl = compile(build_vadd(target="gfx942")).emit_co()
+    empty = _splice_text(tpl, "s_nop 0\ns_endpgm", "gfx942")
+    with pytest.raises(ValueError, match="reference"):
+        benchmark_binary(empty, empty, case="vadd")
