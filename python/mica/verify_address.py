@@ -37,6 +37,7 @@ from mica.verify_artifact import (
     ensure_repo_on_syspath,
 )
 
+from mica.verify_address_extra import EXTRA2_ADDRESS_KERNELS, build_extra2_kernel_context
 from mica.verify_address_kernels import EXTRA_ADDRESS_KERNELS, build_extra_kernel_context
 
 SUPPORTED_KERNELS: tuple[str, ...] = (
@@ -46,6 +47,7 @@ SUPPORTED_KERNELS: tuple[str, ...] = (
     "gemm_v3",
     "decode_gemv",
     *EXTRA_ADDRESS_KERNELS,
+    *EXTRA2_ADDRESS_KERNELS,
 )
 
 SUPPORTED_TARGETS: tuple[str, ...] = ("gfx942", "gfx950")
@@ -302,6 +304,8 @@ class CDNASymbolicMachine:
         tid_bv: Any,
         wgsize: int,
         timeout_ms: int = 15000,
+        buffers: Mapping[str, BufferSpec] | None = None,
+        smem_value_bindings: Mapping[str, SymVal] | None = None,
     ) -> None:
         self.z3 = z3
         self.program = program
@@ -309,6 +313,8 @@ class CDNASymbolicMachine:
         self.timeout_ms = timeout_ms
         self.tid_bv = tid_bv
         self.lds_bytes = int(program.get("lds_bytes", 0))
+        self.buffers_map: Mapping[str, BufferSpec] = buffers or {}
+        self.smem_value_bindings: Mapping[str, SymVal] = smem_value_bindings or {}
 
         # Kernarg offset -> (arg_name, size, SymVal_lo, SymVal_hi_or_None)
         self.kernarg_by_offset: dict[int, tuple[str, int, SymVal, SymVal | None]] = {}
@@ -579,11 +585,43 @@ class CDNASymbolicMachine:
             self._write_opaque_dsts(dsts, pc)
             return None
 
-        # 2. Kernarg loads: s_load_dword / s_load_dwordx2
+        # 2. Kernarg loads and non-kernarg scalar buffer loads: s_load_dword / s_load_dwordx2
         if mn in ("s_load_dword", "s_load_dwordx2"):
             base_pair = self._read_phys_tuple(srcs[0], 2, pc)
             if not (getattr(base_pair[0], "_is_kernarg_lo", False) and getattr(base_pair[1], "_is_kernarg_hi", False)):
-                raise UnsupportedError(f"pc:{pc}", f"{mn} from non-kernarg base pointer")
+                if mn != "s_load_dword":
+                    raise UnsupportedError(f"pc:{pc}", f"{mn} from non-kernarg base pointer")
+                off_sym = self._read_operand(srcs[1], pc)
+                buf_match = _identify_buffer_for_srsrc(base_pair, dict(self.buffers_map))
+                if buf_match is None:
+                    raise UnsupportedError(f"pc:{pc}", "s_load_dword from unbound non-kernarg pointer")
+                buf_name, _ = buf_match
+                if record_mem:
+                    self.mem_accesses.append(
+                        MemAccessRecord(
+                            pc=pc,
+                            phase=phase,
+                            mnemonic=mn,
+                            kind="smem_load",
+                            width=4,
+                            align=4,
+                            voffset=off_sym,
+                            soffset=self._const_sym(0),
+                            inst_offset=0,
+                            srsrc_regs=(base_pair[0], base_pair[1], self._const_sym(0), self._const_sym(_EXPECTED_RSRC3_FLAGS)),
+                            m0_val=None,
+                            exec_mask_bv=self.exec_bv,
+                            path_cond_int=list(path_cond_int),
+                            path_cond_bv=list(path_cond_bv),
+                            lds_access=None,
+                        )
+                    )
+                if buf_name in self.smem_value_bindings:
+                    bound = copy.copy(self.smem_value_bindings[buf_name])
+                    self._write_operand(dsts[0], bound, pc)
+                else:
+                    self._write_opaque_dsts(dsts, pc)
+                return None
             if "Int" not in srcs[1]:
                 raise UnsupportedError(f"pc:{pc}", f"{mn} with non-constant kernarg offset")
             off = int(srcs[1]["Int"])
@@ -1172,16 +1210,15 @@ class CDNASymbolicMachine:
                 self.scc_kind = "salu_nonzero"
             exact_val: Any | None = None
             new_align = 1
-            if (
-                val.exact is not None
-                and sh.const is not None
-                and 0 < sh.const < 32
-                and val.aligned_mod % (1 << sh.const) == 0
-            ):
-                div = 1 << sh.const
-                ni.append(z3.And(val.exact >= 0, val.exact < _U32_LIMIT))
-                exact_val = val.exact / div
-                new_align = val.aligned_mod // div
+            if val.exact is not None and sh.const is not None and 0 <= sh.const < 32:
+                if sh.const == 0:
+                    exact_val = val.exact
+                    new_align = val.aligned_mod
+                else:
+                    div = 1 << sh.const
+                    ni.append(z3.And(val.exact >= 0, val.exact < _U32_LIMIT))
+                    exact_val = val.exact / div
+                    new_align = (val.aligned_mod // div) if (val.aligned_mod % div == 0) else 1
             self._write_operand(
                 dsts[0],
                 SymVal(
@@ -1236,9 +1273,17 @@ class CDNASymbolicMachine:
                 self.scc_bv = bv_res != z3.BitVecVal(0, 32)
                 self.scc_int = None
                 self.scc_kind = "salu_nonzero"
+            exact_val: Any | None = None
+            if is_and:
+                v_op, m_op = (a, b) if (b.const is not None and a.exact is not None) else ((b, a) if (a.const is not None and b.exact is not None) else (None, None))
+                if v_op is not None and m_op is not None:
+                    mc = int(m_op.const)
+                    if mc >= 0 and (mc & (mc + 1)) == 0:
+                        ni.append(z3.And(v_op.exact >= 0, v_op.exact < _U32_LIMIT))
+                        exact_val = v_op.exact % (mc + 1)
             self._write_operand(
                 dsts[0],
-                SymVal(bv=bv_res, exact=None, const=const_val, tid_only=tid_only, tid_table=tid_table, nowrap_int=ni, nowrap_bv=nb),
+                SymVal(bv=bv_res, exact=exact_val, const=const_val, tid_only=tid_only, tid_table=tid_table, nowrap_int=ni, nowrap_bv=nb),
                 pc,
             )
             return None
@@ -1626,6 +1671,14 @@ class CDNASymbolicMachine:
             self._write_opaque_dsts(dsts, pc)
             return None
 
+        if mn in ("v_cndmask_b32", "v_cndmask_b32_e64"):
+            a = self._read_operand(srcs[0], pc)
+            b = self._read_operand(srcs[1], pc)
+            if a.opaque and b.opaque:
+                self._write_opaque_dsts(dsts, pc)
+                return None
+            raise UnsupportedError(f"pc:{pc}", f"'{mn}' on non-opaque address operand")
+
         # Any unrecognized opcode fails closed!
         raise UnsupportedError(f"pc:{pc}", f"unrecognized instruction '{mn}'")
 
@@ -1670,6 +1723,9 @@ class KernelVerifyContext:
     total_iters_bv: Any | None = None
     loop_step_k: int = 1  # unroll/step factor for loop iteration count
     allow_mubuf_suppression: set[str] = field(default_factory=set)  # arg_names allowed to suppress tail lanes
+    loop_iters_list: list[Any] | None = None
+    smem_value_bindings: dict[str, SymVal] = field(default_factory=dict)
+    allow_zero_trip_loop: bool = False
 
 
 def _make_ptr_pair(z3: Any, name: str) -> tuple[SymVal, SymVal, Any, Any]:
@@ -1733,121 +1789,13 @@ def _build_kernel_context(
             unroll=unroll,
         )
 
-    if kernel_key == "gemm_v1":
-        from kernels.gemm_v1_naive import build_gemm_v1_naive
-
-        wg = 256 if wgsize is None else wgsize
-        ku = 4 if k_unroll is None else k_unroll
-        kdef = build_gemm_v1_naive(target=target, wgsize=wg, k_unroll=ku)
-        compiled = mica_compile(kdef)
-        pp = json.loads(compiled._artifact_json)["physical_program"]
-        opts = {"target": target, "wgsize": wg, "k_unroll": ku, "insert_hazards": True, "verify_waits": True}
-
-        a_lo, a_hi, a64, a_int = _make_ptr_pair(z3, "a")
-        b_lo, b_hi, b64, b_int = _make_ptr_pair(z3, "b")
-        c_lo, c_hi, c64, c_int = _make_ptr_pair(z3, "c")
-        m_int, n_int, k_int, lda_dw, ldb_dw, groups_int, iters_int = z3.Ints(
-            "m n k lda_dw ldb_dw groups k_loop_iters"
-        )
-        lda_int = 4 * lda_dw
-        ldb_int = 4 * ldb_dw
-        wgx_int, wgy_int = z3.Ints("wgid_x wgid_y")
-        m_sym = _make_scalar_sym(z3, "m", m_int)
-        n_sym = _make_scalar_sym(z3, "n", n_int)
-        k_sym = _make_scalar_sym(z3, "k", k_int)
-        lda_sym = _make_scalar_sym(z3, "lda_bytes", lda_int, aligned_mod=4)
-        ldb_sym = _make_scalar_sym(z3, "ldb_bytes", ldb_int, aligned_mod=4)
-        wgx_sym = _make_scalar_sym(z3, "wgid_x", wgx_int)
-        wgy_sym = _make_scalar_sym(z3, "wgid_y", wgy_int)
-        tid_sym, tid_bv, tid_int = _make_tid_sym(z3, wg)
-
-        span_b = (k_int - 1) * ldb_int + 4 * n_int
-        cap_a = m_int * lda_int
-        cap_c = m_int * (4 * n_int)
-        pre_int = [
-            m_int >= 1,
-            m_int <= 65535,
-            n_int >= 1,
-            k_int >= 1,
-            lda_dw >= k_int,
-            lda_int < _U32_LIMIT,
-            ldb_dw >= n_int,
-            ldb_int < _U32_LIMIT,
-            groups_int >= 1,
-            (groups_int - 1) * wg < n_int,
-            n_int <= groups_int * wg,
-            span_b < _U32_LIMIT,
-            (k_int - 1) * ldb_int + groups_int * wg * 4 <= _U32_LIMIT,
-            iters_int >= 1,
-            (iters_int - 1) * ku < k_int,
-            k_int <= iters_int * ku,
-            wgx_int >= 0,
-            wgx_int < groups_int,
-            wgy_int >= 0,
-            wgy_int < m_int,
-            tid_int >= 0,
-            tid_int < wg,
-            a_int >= 0,
-            a_int + cap_a <= _U64_LIMIT,
-            b_int >= 0,
-            b_int + span_b <= _U64_LIMIT,
-            c_int >= 0,
-            c_int + cap_c <= _U64_LIMIT,
-        ]
-        pre_bv = [
-            (lda_sym.bv & 3) == 0,
-            (ldb_sym.bv & 3) == 0,
-            z3.ULT(tid_bv, wg),
-        ]
-        pre_texts = [
-            f"1 <= wgsize == {wg} <= 1024, k_unroll == {ku}, 1 <= m <= 65535, n >= 1, k >= 1",
-            "4 | lda_bytes, 4*k <= lda_bytes < 2^32; 4 | ldb_bytes, 4*n <= ldb_bytes < 2^32",
-            f"groups = cdiv(n, {wg}), (k-1)*ldb_bytes + 4*n < 2^32, (k-1)*ldb_bytes + groups*{wg}*4 <= 2^32",
-            "0 <= wgid_x < groups, 0 <= wgid_y < m, 0 <= tid_x < wgsize",
-            "a_ptr + m*lda_bytes <= 2^64, b_ptr + ((k-1)*ldb_bytes + 4*n) <= 2^64, c_ptr + 4*m*n <= 2^64",
-        ]
-        buffers = {
-            "a": BufferSpec("a", a_int, a64, cap_a, row_stride_int=lda_int, row_index_int=wgy_int),
-            "b": BufferSpec("b", b_int, b64, span_b),
-            "c": BufferSpec("c", c_int, c64, cap_c, row_stride_int=4 * n_int, row_index_int=wgy_int),
-        }
-        return KernelVerifyContext(
-            kernel_key=kernel_key,
+    if kernel_key in ("gemm_v1", *EXTRA2_ADDRESS_KERNELS):
+        return build_extra2_kernel_context(
+            z3,
+            kernel_key,
             target=target,
-            compiled=compiled,
-            physical_program=pp,
-            compile_options=opts,
-            precondition_texts=pre_texts,
-            pre_int=pre_int,
-            pre_bv=pre_bv,
-            witness_vars_int={
-                "m": m_int,
-                "n": n_int,
-                "k": k_int,
-                "lda_bytes": lda_int,
-                "ldb_bytes": ldb_int,
-                "groups": groups_int,
-                "wgid_x": wgx_int,
-                "wgid_y": wgy_int,
-                "tid_x": tid_int,
-            },
-            kernarg_vals={
-                "a": (a_lo, a_hi),
-                "b": (b_lo, b_hi),
-                "c": (c_lo, c_hi),
-                "m": (m_sym, None),
-                "n": (n_sym, None),
-                "k": (k_sym, None),
-                "lda_bytes": (lda_sym, None),
-                "ldb_bytes": (ldb_sym, None),
-            },
-            wgid_vals={"wgid_x": wgx_sym, "wgid_y": wgy_sym},
-            tid_val=tid_sym,
-            tid_bv=tid_bv,
-            buffers=buffers,
-            total_iters_int=iters_int,
-            loop_step_k=ku,
-            allow_mubuf_suppression={"b", "c"},
+            wgsize=wgsize,
+            k_unroll=k_unroll,
         )
 
     if kernel_key == "gemm_v2":
@@ -2064,8 +2012,8 @@ def _build_kernel_context(
 # ---------------------------------------------------------------------------
 
 
-def _find_single_counted_loop(instrs: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
-    """Identifies a natural counted loop directly from physical IR labels and branches."""
+def _find_counted_loops(instrs: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Identifies one or more disjoint, non-nested natural counted loops in physical IR."""
     label_pos: dict[str, int] = {}
     for idx, ins in enumerate(instrs):
         lbl = ins.get("label")
@@ -2083,54 +2031,66 @@ def _find_single_counted_loop(instrs: Sequence[Mapping[str, Any]]) -> dict[str, 
                     backedges.append((label_pos[tgt], idx, mn, tgt))
 
     if not backedges:
+        return []
+    backedges.sort()
+    for i in range(len(backedges) - 1):
+        if backedges[i][1] >= backedges[i + 1][0]:
+            raise UnsupportedError("cfg", "nested or overlapping backedges are unsupported")
+
+    loops: list[dict[str, Any]] = []
+    for header_idx, backedge_idx, backedge_mn, header_label in backedges:
+        exit_branches: list[tuple[int, str, int, str]] = []
+        execz_branches: dict[int, int] = {}
+        for idx in range(header_idx + 1, backedge_idx):
+            ins = instrs[idx]
+            mn = str(ins.get("mnemonic", "")).lower()
+            if "branch" in mn:
+                src0 = ins["srcs"][0]
+                if "Label" not in src0:
+                    raise UnsupportedError(f"pc:{idx}", "non-label branch inside loop")
+                tgt = str(src0["Label"])
+                if tgt not in label_pos:
+                    raise UnsupportedError(f"pc:{idx}", f"branch to unknown label '{tgt}'")
+                tgt_idx = label_pos[tgt]
+                if mn == "s_cbranch_execz" and idx < tgt_idx <= backedge_idx:
+                    execz_branches[idx] = tgt_idx
+                    continue
+                if tgt_idx <= backedge_idx:
+                    raise UnsupportedError(f"pc:{idx}", f"internal loop branch to '{tgt}' is unsupported")
+                exit_branches.append((idx, mn, tgt_idx, tgt))
+
+        if backedge_mn == "s_cbranch_scc0":
+            epilogue_idx = backedge_idx + 1
+        elif exit_branches:
+            targets = {t for _, _, t, _ in exit_branches}
+            if len(targets) != 1:
+                raise UnsupportedError("cfg", "loop exits to multiple distinct labels")
+            epilogue_idx = next(iter(targets))
+        else:
+            raise UnsupportedError("cfg", "unconditional backedge with no exit branch")
+
+        loops.append(
+            {
+                "header_idx": header_idx,
+                "header_label": header_label,
+                "backedge_idx": backedge_idx,
+                "backedge_mn": backedge_mn,
+                "exit_branches": exit_branches,
+                "execz_branches": execz_branches,
+                "epilogue_idx": epilogue_idx,
+                "label_pos": label_pos,
+            }
+        )
+    return loops
+
+
+def _find_single_counted_loop(instrs: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    loops = _find_counted_loops(instrs)
+    if not loops:
         return None
-    if len(backedges) > 1:
-        raise UnsupportedError("cfg", f"multiple/nested backedges ({len(backedges)}) are unsupported")
-
-    header_idx, backedge_idx, backedge_mn, header_label = backedges[0]
-
-    # Find exit branches and internal forward `s_cbranch_execz` guards inside [header_idx, backedge_idx].
-    exit_branches: list[tuple[int, str, int, str]] = []
-    execz_branches: dict[int, int] = {}
-    for idx in range(header_idx + 1, backedge_idx):
-        ins = instrs[idx]
-        mn = str(ins.get("mnemonic", "")).lower()
-        if "branch" in mn:
-            src0 = ins["srcs"][0]
-            if "Label" not in src0:
-                raise UnsupportedError(f"pc:{idx}", "non-label branch inside loop")
-            tgt = str(src0["Label"])
-            if tgt not in label_pos:
-                raise UnsupportedError(f"pc:{idx}", f"branch to unknown label '{tgt}'")
-            tgt_idx = label_pos[tgt]
-            if mn == "s_cbranch_execz" and idx < tgt_idx <= backedge_idx:
-                execz_branches[idx] = tgt_idx
-                continue
-            if tgt_idx <= backedge_idx:
-                raise UnsupportedError(f"pc:{idx}", f"internal loop branch to '{tgt}' is unsupported")
-            exit_branches.append((idx, mn, tgt_idx, tgt))
-
-    # Determine epilogue start index.
-    if backedge_mn == "s_cbranch_scc0":
-        epilogue_idx = backedge_idx + 1
-    elif exit_branches:
-        targets = {t for _, _, t, _ in exit_branches}
-        if len(targets) != 1:
-            raise UnsupportedError("cfg", "loop exits to multiple distinct labels")
-        epilogue_idx = next(iter(targets))
-    else:
-        raise UnsupportedError("cfg", "unconditional backedge with no exit branch")
-
-    return {
-        "header_idx": header_idx,
-        "header_label": header_label,
-        "backedge_idx": backedge_idx,
-        "backedge_mn": backedge_mn,
-        "exit_branches": exit_branches,
-        "execz_branches": execz_branches,
-        "epilogue_idx": epilogue_idx,
-        "label_pos": label_pos,
-    }
+    if len(loops) > 1:
+        raise UnsupportedError("cfg", f"multiple/nested backedges ({len(loops)}) are unsupported")
+    return loops[0]
 
 
 def _collect_written_regs_in_range(
@@ -2596,14 +2556,60 @@ def _build_memory_obligations(
                 )
             )
 
+        elif acc.kind == "smem_load":
+            assert acc.srsrc_regs is not None and acc.voffset is not None
+            _, r1, _, _ = acc.srsrc_regs
+            buf_match = _identify_buffer_for_srsrc(acc.srsrc_regs, ctx.buffers)
+            if buf_match is None:
+                raise UnsupportedError(f"pc:{acc.pc}", "smem_load from unbound pointer")
+            buf_name, bspec = buf_match
+            off_int = acc.voffset.exact if acc.voffset.exact is not None else (z3.IntVal(acc.voffset.const) if acc.voffset.const is not None else None)
+            if off_int is None or r1.ptr64_exact is None or not r1.ptr64_carry_valid:
+                raise UnsupportedError(f"pc:{acc.pc}", f"smem_load on '{buf_name}' missing exact offset/ptr64 model")
+            conds = list(r1.nowrap_int) + list(acc.voffset.nowrap_int) + [
+                off_int >= 0,
+                off_int < _U32_LIMIT,
+                r1.ptr64_exact >= bspec.base_int,
+                r1.ptr64_exact + off_int + acc.width <= bspec.base_int + bspec.capacity_int,
+                bspec.base_int + bspec.capacity_int <= _U64_LIMIT,
+            ]
+            int_obs.append(
+                ProofObligation(
+                    id=f"{tag}_{buf_name}_bounds",
+                    domain="address_bounds64",
+                    statement=f"pc {acc.pc}: s_load_dword on '{buf_name}' within declared allocation and <= 2^64",
+                    backend="z3-int",
+                    query_kind="int",
+                    expr=z3.And(*conds),
+                    extra_pre=list(acc.path_cond_int),
+                    batch_group=f"smem_{acc.phase}_{buf_name}",
+                )
+            )
+            bv_obs.append(
+                ProofObligation(
+                    id=f"{tag}_{buf_name}_align",
+                    domain="address_alignment",
+                    statement=f"pc {acc.pc}: s_load_dword offset on '{buf_name}' is 4-byte aligned",
+                    backend="z3-bitvec",
+                    query_kind="bv",
+                    expr=z3.Implies(acc.exec_mask_bv, (acc.voffset.bv & z3.BitVecVal(3, 32)) == z3.BitVecVal(0, 32)),
+                    extra_pre=list(acc.path_cond_bv),
+                )
+            )
+
         elif acc.kind == "ds_bpermute":
             assert acc.voffset is not None
             peer_bv = acc.voffset.bv
             target_lane = z3.LShR(peer_bv, z3.BitVecVal(2, 32))
             perm_conds = [
                 (peer_bv & z3.BitVecVal(3, 32)) == z3.BitVecVal(0, 32),
-                z3.ULT(target_lane, z3.BitVecVal(machine.wgsize, 32)),
-                z3.LShR(target_lane, z3.BitVecVal(6, 32)) == z3.LShR(ctx.tid_bv, z3.BitVecVal(6, 32)),
+                z3.Or(
+                    z3.ULT(target_lane, z3.BitVecVal(min(64, machine.wgsize), 32)),
+                    z3.And(
+                        z3.ULT(target_lane, z3.BitVecVal(machine.wgsize, 32)),
+                        z3.LShR(target_lane, z3.BitVecVal(6, 32)) == z3.LShR(ctx.tid_bv, z3.BitVecVal(6, 32)),
+                    ),
+                ),
             ]
             bv_obs.append(
                 ProofObligation(
@@ -2861,6 +2867,8 @@ def _execute_and_verify_program(
         tid_bv=ctx.tid_bv,
         wgsize=int(pp["wgsize"]),
         timeout_ms=timeout_ms,
+        buffers=ctx.buffers,
+        smem_value_bindings=ctx.smem_value_bindings,
     )
 
     loop_obligations_int: list[ProofObligation] = []
@@ -2873,46 +2881,61 @@ def _execute_and_verify_program(
             if old_v is None or old_v.opaque != cur_v.opaque or (not old_v.opaque and old_v.bv.sexpr() != cur_v.bv.sexpr()):
                 state.regs[rkey] = SymVal(bv=z3.BitVec(f"execz_join_{rkey[0]}{rkey[1]}_pc{pc_idx}", 32), exact=None, opaque=True)
 
-    try:
-        label_pos_all = {str(ins["label"]): idx for idx, ins in enumerate(instrs) if ins.get("label")}
-        loop_info = _find_single_counted_loop(instrs)
-        if loop_info is None:
-            # Straight-line kernel (may contain forward `s_cbranch_execz` lane-skip guards).
-            execz_joins: dict[int, list[dict[tuple[str, int], SymVal]]] = {}
-            for pc, ins in enumerate(instrs):
-                if pc in execz_joins:
-                    for saved in execz_joins.pop(pc):
-                        _join_execz_skip(machine, saved, pc)
-                target_lbl = machine.step(pc, ins, phase="main")
-                if target_lbl is not None:
-                    mn = str(ins.get("mnemonic", "")).lower()
-                    tgt_idx = label_pos_all.get(target_lbl)
-                    if mn == "s_cbranch_execz" and tgt_idx is not None and tgt_idx > pc:
-                        execz_joins.setdefault(tgt_idx, []).append(dict(machine.regs))
+    def _exec_straight(state: CDNASymbolicMachine, start: int, end: int, phase: str) -> None:
+        execz_joins: dict[int, list[dict[tuple[str, int], SymVal]]] = {}
+        for pc in range(start, end):
+            if pc in execz_joins:
+                for saved in execz_joins.pop(pc):
+                    _join_execz_skip(state, saved, pc)
+            target_lbl = state.step(pc, instrs[pc], phase=phase)
+            if target_lbl is not None:
+                mn = str(instrs[pc].get("mnemonic", "")).lower()
+                tgt_idx = label_pos_all.get(target_lbl)
+                if mn == "s_cbranch_execz" and tgt_idx is not None and pc < tgt_idx <= end:
+                    execz_joins.setdefault(tgt_idx, []).append(dict(state.regs))
+                    continue
+                raise UnsupportedError(f"pc:{pc}", f"unexpected branch to '{target_lbl}' in {phase}")
+
+    def _run_loop(
+        cur_state: CDNASymbolicMachine,
+        loop_info: dict[str, Any],
+        loop_idx: int,
+        loop_iters_expr: Any,
+        seg_start: int,
+        next_limit: int,
+    ) -> tuple[CDNASymbolicMachine, int]:
+        pfx = f"l{loop_idx}_" if loop_idx > 0 else ""
+        header_idx = loop_info["header_idx"]
+        backedge_idx = loop_info["backedge_idx"]
+        backedge_mn = loop_info["backedge_mn"]
+        exit_branches = loop_info["exit_branches"]
+        execz_branches = loop_info.get("execz_branches", {})
+        epilogue_idx = loop_info["epilogue_idx"]
+
+        zero_trip_exits: dict[int, list[tuple[CDNASymbolicMachine, list[Any], list[Any]]]] = {}
+        loop_entry_path_int: list[Any] = []
+        pro_execz: dict[int, list[dict[tuple[str, int], SymVal]]] = {}
+        for pc in range(seg_start, header_idx):
+            if pc in pro_execz:
+                for saved in pro_execz.pop(pc):
+                    _join_execz_skip(cur_state, saved, pc)
+            target_lbl = cur_state.step(pc, instrs[pc], phase="prologue")
+            if target_lbl is not None:
+                mn = str(instrs[pc].get("mnemonic", "")).lower()
+                tgt_idx = label_pos_all.get(target_lbl)
+                if mn == "s_cbranch_execz" and tgt_idx is not None and pc < tgt_idx <= header_idx:
+                    pro_execz.setdefault(tgt_idx, []).append(dict(cur_state.regs))
+                    continue
+                if tgt_idx is not None and tgt_idx >= backedge_idx + 1 and mn in ("s_cbranch_scc0", "s_cbranch_scc1") and cur_state.scc_int is not None:
+                    skip_cond = cur_state.scc_int if mn == "s_cbranch_scc1" else z3.Not(cur_state.scc_int)
+                    if ctx.allow_zero_trip_loop:
+                        zero_trip_exits.setdefault(tgt_idx, []).append((cur_state.clone(), [skip_cond], []))
+                        loop_entry_path_int.append(z3.Not(skip_cond))
                         continue
-                    raise UnsupportedError(f"pc:{pc}", f"unexpected branch to '{target_lbl}' in straight-line kernel")
-        else:
-            if ctx.total_iters_int is None:
-                raise UnsupportedError("loop", "counted loop encountered without declared total_iters bound")
-
-            header_idx = loop_info["header_idx"]
-            backedge_idx = loop_info["backedge_idx"]
-            backedge_mn = loop_info["backedge_mn"]
-            exit_branches = loop_info["exit_branches"]
-            execz_branches = loop_info.get("execz_branches", {})
-            epilogue_idx = loop_info["epilogue_idx"]
-
-            # Phase A: Execute actual prologue IR (0 .. header_idx - 1).
-            for pc in range(header_idx):
-                target_lbl = machine.step(pc, instrs[pc], phase="prologue")
-                if target_lbl is not None:
-                    mn = str(instrs[pc].get("mnemonic", "")).lower()
-                    tgt_idx = label_pos_all.get(target_lbl)
-                    if tgt_idx == epilogue_idx and mn in ("s_cbranch_scc0", "s_cbranch_scc1") and machine.scc_int is not None:
-                        skip_cond = machine.scc_int if mn == "s_cbranch_scc1" else z3.Not(machine.scc_int)
+                    if tgt_idx == epilogue_idx:
                         loop_obligations_int.append(
                             ProofObligation(
-                                id=f"loop_prologue_skip_unreachable_pc{pc}",
+                                id=f"{pfx}loop_prologue_skip_unreachable_pc{pc}",
                                 domain="loop_termination",
                                 statement=f"pc {pc}: prologue skip branch '{mn}' to epilogue is unreachable",
                                 backend="z3-int",
@@ -2921,283 +2944,284 @@ def _execute_and_verify_program(
                             )
                         )
                         continue
-                    raise UnsupportedError(f"pc:{pc}", f"unexpected branch '{target_lbl}' in prologue")
-            entry_state = machine.clone()
+                raise UnsupportedError(f"pc:{pc}", f"unexpected branch '{target_lbl}' in prologue")
+        entry_state = cur_state.clone()
 
-            # Phase B: Discover true loop-carried induction variables via upward-exposed live-in
-            # analysis plus one symbolic dry pass.
-            written_in_loop = _collect_written_regs_in_range(instrs, header_idx + 1, backedge_idx)
-            first_exit = min((pc for pc, _, _, _ in exit_branches), default=backedge_idx)
-            killed_before_exit = _collect_written_regs_in_range(instrs, header_idx + 1, first_exit)
-            epilogue_exposed = _upward_exposed_uses(instrs, epilogue_idx, len(instrs) - 1) - killed_before_exit
-            loop_live_in = _upward_exposed_uses(instrs, header_idx + 1, backedge_idx) | epilogue_exposed
-            loop_carried_candidates = sorted(written_in_loop & loop_live_in)
+        written_in_loop = _collect_written_regs_in_range(instrs, header_idx + 1, backedge_idx)
+        first_exit = min((pc for pc, _, _, _ in exit_branches), default=backedge_idx)
+        killed_before_exit = _collect_written_regs_in_range(instrs, header_idx + 1, first_exit)
+        epilogue_exposed = _upward_exposed_uses(instrs, epilogue_idx, len(instrs) - 1) - killed_before_exit
+        loop_live_in = _upward_exposed_uses(instrs, header_idx + 1, backedge_idx) | epilogue_exposed
+        loop_carried_candidates = sorted(written_in_loop & loop_live_in)
 
-            dry = entry_state.clone()
-            dry_execz: dict[int, list[dict[tuple[str, int], SymVal]]] = {}
-            for pc in range(header_idx + 1, backedge_idx):
-                if pc in dry_execz:
-                    for saved in dry_execz.pop(pc):
-                        _join_execz_skip(dry, saved, pc)
-                ins = instrs[pc]
-                mn = str(ins.get("mnemonic", "")).lower()
-                if pc in execz_branches:
-                    dry_execz.setdefault(execz_branches[pc], []).append(dict(dry.regs))
-                    continue
-                if "branch" in mn:
-                    continue  # dry-pass follows the full iteration path to backedge
-                dry.step(pc, ins, phase="dry_pass", record_mem=False)
+        dry = entry_state.clone()
+        dry_execz: dict[int, list[dict[tuple[str, int], SymVal]]] = {}
+        for pc in range(header_idx + 1, backedge_idx):
+            if pc in dry_execz:
+                for saved in dry_execz.pop(pc):
+                    _join_execz_skip(dry, saved, pc)
+            ins = instrs[pc]
+            mn = str(ins.get("mnemonic", "")).lower()
+            if pc in execz_branches:
+                dry_execz.setdefault(execz_branches[pc], []).append(dict(dry.regs))
+                continue
+            if "branch" in mn:
+                continue
+            dry.step(pc, ins, phase="dry_pass", record_mem=False)
 
-            iter_int = z3.Int("loop_iter")
-            iter_bv = z3.BitVec("loop_iter_bv", 32)
-            extra_witness_vars["loop_iter"] = iter_int
+        iter_int = z3.Int(f"{pfx}loop_iter")
+        iter_bv = z3.BitVec(f"{pfx}loop_iter_bv", 32)
+        extra_witness_vars[f"{pfx}loop_iter"] = iter_int
 
-            # Build affine induction invariant: reg(iter) = entry[reg] + iter * delta[reg]
-            # for every non-opaque loop-carried register whose exact delta is loop-invariant.
-            # Any loop-carried register overwritten by an opaque op MUST become opaque at header entry!
-            iv_map: dict[tuple[str, int], tuple[SymVal, Any, Any]] = {}
-            opaque_loop_carried: list[tuple[str, int]] = []
-            for rkey in loop_carried_candidates:
-                if rkey not in entry_state.regs:
-                    continue
-                pre_v = entry_state.regs[rkey]
-                post_v = dry.regs.get(rkey)
-                if pre_v.opaque or post_v is None or post_v.opaque:
-                    opaque_loop_carried.append(rkey)
-                    continue
-                if pre_v.exact is None or post_v.exact is None:
-                    raise UnsupportedError(
-                        f"loop_iv:{rkey[0]}{rkey[1]}",
-                        f"loop-carried register {rkey[0]}{rkey[1]} lacks exact affine model",
-                    )
-                delta_int = z3.simplify(post_v.exact - pre_v.exact)
-                delta_bv = z3.simplify(post_v.bv - pre_v.bv)
-                iv_map[rkey] = (pre_v, delta_int, delta_bv)
+        iv_map: dict[tuple[str, int], tuple[SymVal, Any, Any]] = {}
+        opaque_loop_carried: list[tuple[str, int]] = []
+        for rkey in loop_carried_candidates:
+            if rkey not in entry_state.regs:
+                continue
+            pre_v = entry_state.regs[rkey]
+            post_v = dry.regs.get(rkey)
+            if pre_v.opaque or post_v is None or post_v.opaque:
+                opaque_loop_carried.append(rkey)
+                continue
+            if pre_v.exact is None or post_v.exact is None:
+                raise UnsupportedError(f"loop_iv:{rkey[0]}{rkey[1]}", f"loop-carried register {rkey[0]}{rkey[1]} lacks exact affine model")
+            delta_int = z3.simplify(post_v.exact - pre_v.exact)
+            delta_bv = z3.simplify(post_v.bv - pre_v.bv)
+            iv_map[rkey] = (pre_v, delta_int, delta_bv)
 
-            if not iv_map:
-                raise UnsupportedError("loop", "no induction variables discovered for loop")
+        if not iv_map:
+            raise UnsupportedError("loop", "no induction variables discovered for loop")
 
-            # Phase C: Prove Base Case in Z3 (at iter = 0, entry_state satisfies invariant!).
-            for rkey, (pre_v, delta_int, _) in iv_map.items():
-                inv0 = pre_v.exact + z3.IntVal(0) * delta_int
-                loop_obligations_int.append(
-                    ProofObligation(
-                        id=f"loop_base_{rkey[0]}{rkey[1]}",
-                        domain="loop_invariant_base",
-                        statement=f"Loop base case: {rkey[0]}{rkey[1]} at iter=0 matches prologue exit state",
-                        backend="z3-int",
-                        query_kind="int",
-                        expr=(pre_v.exact == inv0),
-                    )
+        for rkey, (pre_v, delta_int, _) in iv_map.items():
+            inv0 = pre_v.exact + z3.IntVal(0) * delta_int
+            loop_obligations_int.append(
+                ProofObligation(
+                    id=f"{pfx}loop_base_{rkey[0]}{rkey[1]}",
+                    domain="loop_invariant_base",
+                    statement=f"Loop base case: {rkey[0]}{rkey[1]} at iter=0 matches prologue exit state",
+                    backend="z3-int",
+                    query_kind="int",
+                    expr=(pre_v.exact == inv0),
+                    extra_pre=list(loop_entry_path_int),
                 )
+            )
 
-            # Phase D: Execute actual loop body IR starting from symbolic `0 <= iter < total_iters`!
-            loop_state = entry_state.clone()
-            for rkey in opaque_loop_carried:
-                loop_state.regs[rkey] = SymVal(
-                    bv=z3.BitVec(f"loop_opaque_{rkey[0]}{rkey[1]}", 32),
-                    exact=None,
-                    opaque=True,
-                )
-            iter_bounds_int = [iter_int >= 0, iter_int < ctx.total_iters_int]
-            for rkey, (pre_v, delta_int, delta_bv) in iv_map.items():
-                inv_exact = pre_v.exact + iter_int * delta_int
-                inv_bv = pre_v.bv + iter_bv * delta_bv
-                # If this IV feeds memory addresses (not purely a decrementing counter),
-                # preserve alignment and nowrap invariants across iterations!
-                iv_align = pre_v.aligned_mod
-                # Check if delta_int is a constant multiple of 4/64/128/256 for aligned_hi!
-                delta_mod = 1
-                if z3.is_int_value(delta_int):
-                    dv = abs(int(delta_int.as_long()))
-                    delta_mod = (1 << ((dv & -dv).bit_length() - 1)) if dv else (1 << 30)
-                elif ctx.kernel_key == "gemm_v1" and "ldb_dw" in delta_int.sexpr():
-                    delta_mod = 4
-                loop_state.regs[rkey] = SymVal(
-                    bv=inv_bv,
-                    exact=inv_exact,
-                    tid_only=False,
-                    nowrap_int=list(pre_v.nowrap_int),
-                    nowrap_bv=list(pre_v.nowrap_bv),
-                    aligned_hi=inv_exact if pre_v.aligned_lo is None else None,
-                    aligned_mod=math.gcd(iv_align, delta_mod),
-                    aligned_lo=pre_v.aligned_lo,
-                )
+        loop_state = entry_state.clone()
+        for rkey in opaque_loop_carried:
+            loop_state.regs[rkey] = SymVal(bv=z3.BitVec(f"{pfx}loop_opaque_{rkey[0]}{rkey[1]}", 32), exact=None, opaque=True)
+        for rkey, (pre_v, delta_int, delta_bv) in iv_map.items():
+            inv_exact = pre_v.exact + iter_int * delta_int
+            inv_bv = pre_v.bv + iter_bv * delta_bv
+            iv_align = pre_v.aligned_mod
+            delta_mod = 1
+            if z3.is_int_value(delta_int):
+                dv = abs(int(delta_int.as_long()))
+                delta_mod = (1 << ((dv & -dv).bit_length() - 1)) if dv else (1 << 30)
+            elif ctx.kernel_key == "gemm_v1" and "ldb_dw" in delta_int.sexpr():
+                delta_mod = 4
+            loop_state.regs[rkey] = SymVal(
+                bv=inv_bv,
+                exact=inv_exact,
+                tid_only=False,
+                nowrap_int=list(pre_v.nowrap_int),
+                nowrap_bv=list(pre_v.nowrap_bv),
+                aligned_hi=inv_exact if pre_v.aligned_lo is None else None,
+                aligned_mod=math.gcd(iv_align, delta_mod),
+                aligned_lo=pre_v.aligned_lo,
+            )
 
-            # Track exact BitVec alignment of loop_iter_bv * delta_bv for `s_add_u32 offset, 64/128/256` & `ldb`!
-            # (delta_bv is already in the exact BitVec expression!)
-            path_int = list(iter_bounds_int)
-            path_bv: list[Any] = []
-            exit_branch_map = {pc: (mn, tgt_idx) for pc, mn, tgt_idx, _ in exit_branches}
-            exit_states: list[tuple[CDNASymbolicMachine, list[Any], list[Any]]] = []
-            body_execz: dict[int, list[dict[tuple[str, int], SymVal]]] = {}
+        path_int = list(loop_entry_path_int) + [iter_int >= 0, iter_int < loop_iters_expr]
+        path_bv: list[Any] = []
+        exit_branch_map = {pc: (mn, tgt_idx) for pc, mn, tgt_idx, _ in exit_branches}
+        exit_by_target: dict[int, list[tuple[CDNASymbolicMachine, list[Any], list[Any]]]] = dict(zero_trip_exits)
+        body_execz: dict[int, list[dict[tuple[str, int], SymVal]]] = {}
 
-            for pc in range(header_idx + 1, backedge_idx):
-                if pc in body_execz:
-                    for saved in body_execz.pop(pc):
-                        _join_execz_skip(loop_state, saved, pc)
-                if pc in exit_branch_map:
-                    bmn, _ = exit_branch_map[pc]
-                    if loop_state.scc_int is None:
-                        raise UnsupportedError(f"pc:{pc}", f"loop exit branch '{bmn}' reads non-exact SCC")
-                    if bmn == "s_cbranch_scc1":
-                        exit_cond_int = loop_state.scc_int
-                        cont_cond_int = z3.Not(loop_state.scc_int)
-                    elif bmn == "s_cbranch_scc0":
-                        exit_cond_int = z3.Not(loop_state.scc_int)
-                        cont_cond_int = loop_state.scc_int
-                    else:
-                        raise UnsupportedError(f"pc:{pc}", f"unsupported loop exit branch '{bmn}'")
-
-                    # Record taken exit state (reaching epilogue).
-                    exit_states.append(
-                        (
-                            loop_state.clone(),
-                            list(path_int) + [exit_cond_int],
-                            list(path_bv),
-                        )
-                    )
-                    # Narrow fall-through path condition to continuation!
-                    path_int.append(cont_cond_int)
-                    continue
-
-                target_lbl = loop_state.step(
-                    pc,
-                    instrs[pc],
-                    phase="loop_body",
-                    path_cond_int=path_int,
-                    path_cond_bv=path_bv,
-                )
-                if target_lbl is not None:
-                    if pc in execz_branches:
-                        body_execz.setdefault(execz_branches[pc], []).append(dict(loop_state.regs))
-                        continue
-                    raise UnsupportedError(f"pc:{pc}", f"unexpected internal branch to '{target_lbl}'")
-
-            # Handle the backedge instruction at `backedge_idx`!
-            if backedge_mn == "s_cbranch_scc0":
+        for pc in range(header_idx + 1, backedge_idx):
+            if pc in body_execz:
+                for saved in body_execz.pop(pc):
+                    _join_execz_skip(loop_state, saved, pc)
+            if pc in exit_branch_map:
+                bmn, tgt_idx = exit_branch_map[pc]
                 if loop_state.scc_int is None:
-                    raise UnsupportedError(f"pc:{backedge_idx}", "loop backedge 's_cbranch_scc0' reads non-exact SCC")
-                # Bottom-tested loop: taken when SCC == 0 (no borrow), exits when SCC == 1 (borrow).
-                cont_cond_int = z3.Not(loop_state.scc_int)
-                exit_cond_int = loop_state.scc_int
-                # Prove exact exit characterization: SCC == 1 <=> iter + 1 == total_iters!
+                    raise UnsupportedError(f"pc:{pc}", f"loop exit branch '{bmn}' reads non-exact SCC")
+                if bmn == "s_cbranch_scc1":
+                    exit_cond_int, cont_cond_int = loop_state.scc_int, z3.Not(loop_state.scc_int)
+                elif bmn == "s_cbranch_scc0":
+                    exit_cond_int, cont_cond_int = z3.Not(loop_state.scc_int), loop_state.scc_int
+                else:
+                    raise UnsupportedError(f"pc:{pc}", f"unsupported loop exit branch '{bmn}'")
+                exit_by_target.setdefault(tgt_idx, []).append((loop_state.clone(), list(path_int) + [exit_cond_int], list(path_bv)))
+                path_int.append(cont_cond_int)
+                continue
+            target_lbl = loop_state.step(pc, instrs[pc], phase="loop_body", path_cond_int=path_int, path_cond_bv=path_bv)
+            if target_lbl is not None:
+                if pc in execz_branches:
+                    body_execz.setdefault(execz_branches[pc], []).append(dict(loop_state.regs))
+                    continue
+                raise UnsupportedError(f"pc:{pc}", f"unexpected internal branch to '{target_lbl}'")
+
+        if backedge_mn == "s_cbranch_scc0":
+            if loop_state.scc_int is None:
+                raise UnsupportedError(f"pc:{backedge_idx}", "loop backedge 's_cbranch_scc0' reads non-exact SCC")
+            cont_cond_int = z3.Not(loop_state.scc_int)
+            exit_cond_int = loop_state.scc_int
+            has_multi_exit = bool(exit_branches)
+            exit_expr = (
+                z3.Implies(exit_cond_int, iter_int + 1 == loop_iters_expr)
+                if has_multi_exit
+                else (exit_cond_int == (iter_int + 1 == loop_iters_expr))
+            )
+            loop_obligations_int.append(
+                ProofObligation(
+                    id=f"{pfx}loop_exit_exact",
+                    domain="loop_termination",
+                    statement="Loop exit branch condition implies/equals iter + 1 == total_iters",
+                    backend="z3-int",
+                    query_kind="int",
+                    expr=exit_expr,
+                    extra_pre=list(path_int),
+                )
+            )
+            if has_multi_exit:
                 loop_obligations_int.append(
                     ProofObligation(
-                        id="loop_exit_exact",
+                        id=f"{pfx}loop_backedge_bound",
                         domain="loop_termination",
-                        statement="Loop exit branch condition (SCC == 1) holds iff iter + 1 == total_iters",
+                        statement="Continuing at loop backedge implies iter + 1 < total_iters",
                         backend="z3-int",
                         query_kind="int",
-                        expr=(exit_cond_int == (iter_int + 1 == ctx.total_iters_int)),
-                        extra_pre=list(path_int),
+                        expr=(iter_int + 1 < loop_iters_expr),
+                        extra_pre=list(path_int) + [cont_cond_int],
                     )
                 )
-                # Special decode_gemv post-load increment wrap characterization!
-                if ctx.kernel_key == "decode_gemv":
-                    # Find the vector address IV (written by v_add_u32 in loop).
-                    for rkey, (pre_v, delta_int, _) in iv_map.items():
-                        if rkey[0] == "V":
-                            post_addr = loop_state.regs[rkey].exact
-                            # When continuing (iter + 1 < total_iters), post_addr NEVER wraps 32 bits!
-                            loop_obligations_int.append(
-                                ProofObligation(
-                                    id="decode_gemv_post_load_addr_nowrap_on_continue",
-                                    domain="address_bounds32",
-                                    statement="Post-load v_add_u32 addr never wraps 32 bits when loop continues (wrap possible only after final load when cdiv(k,step)*step == 2^30)",
-                                    backend="z3-int",
-                                    query_kind="int",
-                                    expr=z3.Implies(cont_cond_int, post_addr < _U32_LIMIT),
-                                    extra_pre=list(path_int),
-                                )
+            if ctx.kernel_key == "decode_gemv":
+                for rkey, (pre_v, delta_int, _) in iv_map.items():
+                    if rkey[0] == "V":
+                        post_addr = loop_state.regs[rkey].exact
+                        loop_obligations_int.append(
+                            ProofObligation(
+                                id="decode_gemv_post_load_addr_nowrap_on_continue",
+                                domain="address_bounds32",
+                                statement="Post-load v_add_u32 addr never wraps 32 bits when loop continues",
+                                backend="z3-int",
+                                query_kind="int",
+                                expr=z3.Implies(cont_cond_int, post_addr < _U32_LIMIT),
+                                extra_pre=list(path_int),
                             )
-                exit_states.append((loop_state.clone(), list(path_int) + [exit_cond_int], list(path_bv)))
-                backedge_path_int = list(path_int) + [cont_cond_int]
-            elif backedge_mn == "s_branch":
-                # Mid-loop exit(s) already narrowed `path_int`; reaching `s_branch` MUST imply `iter + 1 < total_iters`!
-                loop_obligations_int.append(
-                    ProofObligation(
-                        id="loop_backedge_bound",
-                        domain="loop_termination",
-                        statement="Reaching loop backedge implies iter + 1 < total_iters",
-                        backend="z3-int",
-                        query_kind="int",
-                        expr=(iter_int + 1 < ctx.total_iters_int),
-                        extra_pre=list(path_int),
-                    )
+                        )
+            exit_by_target.setdefault(epilogue_idx, []).append((loop_state.clone(), list(path_int) + [exit_cond_int], list(path_bv)))
+            backedge_path_int = list(path_int) + [cont_cond_int]
+        elif backedge_mn == "s_branch":
+            loop_obligations_int.append(
+                ProofObligation(
+                    id=f"{pfx}loop_backedge_bound",
+                    domain="loop_termination",
+                    statement="Reaching loop backedge implies iter + 1 < total_iters",
+                    backend="z3-int",
+                    query_kind="int",
+                    expr=(iter_int + 1 < loop_iters_expr),
+                    extra_pre=list(path_int),
                 )
-                backedge_path_int = list(path_int)
-            else:
-                raise UnsupportedError(f"pc:{backedge_idx}", f"unsupported backedge '{backedge_mn}'")
+            )
+            backedge_path_int = list(path_int)
+        else:
+            raise UnsupportedError(f"pc:{backedge_idx}", f"unsupported backedge '{backedge_mn}'")
 
-            # Verify EXEC predicate is invariant across the loop backedge.
-            if loop_state.exec_bv.sexpr() != entry_state.exec_bv.sexpr():
-                raise UnsupportedError(
-                    "loop_backedge:exec",
-                    "EXEC mask changed across loop backedge without restoring entry value",
+        if loop_state.exec_bv.sexpr() != entry_state.exec_bv.sexpr():
+            raise UnsupportedError("loop_backedge:exec", "EXEC mask changed across loop backedge without restoring entry value")
+
+        for rkey, (pre_v, delta_int, _) in iv_map.items():
+            post_sym = loop_state.regs[rkey]
+            if post_sym.opaque or post_sym.exact is None:
+                raise UnsupportedError(f"loop_step:{rkey[0]}{rkey[1]}", f"induction variable {rkey[0]}{rkey[1]} became opaque or non-exact at backedge")
+            inv_next = pre_v.exact + (iter_int + 1) * delta_int
+            step_conds = [post_sym.exact == inv_next] + list(post_sym.nowrap_int)
+            loop_obligations_int.append(
+                ProofObligation(
+                    id=f"{pfx}loop_step_{rkey[0]}{rkey[1]}",
+                    domain="loop_invariant_step",
+                    statement=f"Loop inductive step: {rkey[0]}{rkey[1]} at backedge equals inv(iter + 1) with no intermediate wrap",
+                    backend="z3-int",
+                    query_kind="int",
+                    expr=z3.And(*step_conds) if len(step_conds) > 1 else step_conds[0],
+                    extra_pre=backedge_path_int,
                 )
+            )
 
-            # Phase E: Prove Inductive Step (value + ALL intermediate nowrap conditions) at the backedge!
-            for rkey, (pre_v, delta_int, _) in iv_map.items():
-                post_sym = loop_state.regs[rkey]
-                if post_sym.opaque or post_sym.exact is None:
-                    raise UnsupportedError(
-                        f"loop_step:{rkey[0]}{rkey[1]}",
-                        f"induction variable {rkey[0]}{rkey[1]} became opaque or non-exact at backedge",
-                    )
-                inv_next = pre_v.exact + (iter_int + 1) * delta_int
-                step_conds = [post_sym.exact == inv_next] + list(post_sym.nowrap_int)
-                loop_obligations_int.append(
-                    ProofObligation(
-                        id=f"loop_step_{rkey[0]}{rkey[1]}",
-                        domain="loop_invariant_step",
-                        statement=f"Loop inductive step: {rkey[0]}{rkey[1]} at backedge equals inv(iter + 1) with no intermediate wrap",
-                        backend="z3-int",
-                        query_kind="int",
-                        expr=z3.And(*step_conds) if len(step_conds) > 1 else step_conds[0],
-                        extra_pre=backedge_path_int,
-                    )
-                )
+        # Handle single exit target vs multiple drain arms reconverging at a post-loop label.
+        def _check_join(states: list[tuple[CDNASymbolicMachine, list[Any], list[Any]]], read_start: int) -> CDNASymbolicMachine:
+            reads = _upward_exposed_uses(instrs, read_start, len(instrs) - 1)
+            base_st = states[0][0]
+            for ex_idx, (other_st, _, _) in enumerate(states[1:], start=1):
+                if (base_st.m0 is None) != (other_st.m0 is None) or (
+                    base_st.m0 is not None and other_st.m0 is not None and base_st.m0.bv.sexpr() != other_st.m0.bv.sexpr()
+                ):
+                    raise UnsupportedError("epilogue_join:m0", f"exit #{ex_idx} disagrees on M0")
+                for rkey in sorted(reads):
+                    in0, in1 = rkey in base_st.regs, rkey in other_st.regs
+                    if in0 != in1:
+                        raise UnsupportedError(f"epilogue_join:{rkey[0]}{rkey[1]}", f"exit #{ex_idx} disagrees on initialization of {rkey[0]}{rkey[1]}")
+                    if in0 and in1:
+                        v0, v1 = base_st.regs[rkey], other_st.regs[rkey]
+                        if v0.opaque != v1.opaque or (not v0.opaque and v0.bv.sexpr() != v1.bv.sexpr()):
+                            raise UnsupportedError(f"epilogue_join:{rkey[0]}{rkey[1]}", f"exit #{ex_idx} disagrees on epilogue register {rkey[0]}{rkey[1]}")
+            return base_st
 
-            # Phase F: Execute actual epilogue IR (epilogue_idx .. end) from loop exit state!
-            epilogue_reads = _collect_read_regs_in_range(instrs, epilogue_idx, len(instrs) - 1)
-            epi_state, epi_path_int, epi_path_bv = exit_states[0]
-            if len(exit_states) > 1:
-                for ex_idx, (other_st, _, _) in enumerate(exit_states[1:], start=1):
-                    if (epi_state.m0 is None) != (other_st.m0 is None) or (
-                        epi_state.m0 is not None
-                        and other_st.m0 is not None
-                        and epi_state.m0.bv.sexpr() != other_st.m0.bv.sexpr()
-                    ):
-                        raise UnsupportedError(f"epilogue_join:m0", f"exit #{ex_idx} disagrees on M0")
-                    for rkey in sorted(epilogue_reads):
-                        in0, in1 = rkey in epi_state.regs, rkey in other_st.regs
-                        if in0 != in1:
-                            raise UnsupportedError(
-                                f"epilogue_join:{rkey[0]}{rkey[1]}",
-                                f"exit #{ex_idx} disagrees on initialization of {rkey[0]}{rkey[1]}",
-                            )
-                        if in0 and in1:
-                            v0, v1 = epi_state.regs[rkey], other_st.regs[rkey]
-                            if v0.opaque != v1.opaque or (not v0.opaque and v0.bv.sexpr() != v1.bv.sexpr()):
-                                raise UnsupportedError(
-                                    f"epilogue_join:{rkey[0]}{rkey[1]}",
-                                    f"exit #{ex_idx} disagrees on epilogue register {rkey[0]}{rkey[1]}",
-                                )
+        if len(exit_by_target) == 1:
+            tgt_idx, states = next(iter(exit_by_target.items()))
+            return _check_join(states, tgt_idx), tgt_idx
 
-            # Note: `epi_state` shares `machine.mem_accesses`!
-            # Epilogue does not depend on `loop_iter` unless an address reg does (none do);
-            # keep `epi_path_int = []` when all exit states agree so epilogue holds for ALL valid inputs!
-            for pc in range(epilogue_idx, len(instrs)):
-                target_lbl = epi_state.step(
-                    pc,
-                    instrs[pc],
-                    phase="epilogue",
-                    path_cond_int=[],
-                    path_cond_bv=[],
-                )
-                if target_lbl is not None:
-                    raise UnsupportedError(f"pc:{pc}", f"unexpected branch '{target_lbl}' in epilogue")
+        # Multiple drain arms (e.g. gemm_v5 `.L_v5_drain0` / `.L_v5_drain1` -> `.L_v5_epi`).
+        sorted_targets = sorted(exit_by_target)
+        branch_targets: set[int] = set()
+        for t_i, t_start in enumerate(sorted_targets):
+            fallback_end = sorted_targets[t_i + 1] if t_i + 1 < len(sorted_targets) else next_limit
+            for pc in range(t_start, fallback_end):
+                if str(instrs[pc].get("mnemonic", "")).lower() == "s_branch":
+                    lbl = str(instrs[pc]["srcs"][0]["Label"])
+                    branch_targets.add(label_pos_all[lbl])
+                    break
+        if len(branch_targets) > 1:
+            raise UnsupportedError("cfg", f"drain arms reconverge to multiple targets {sorted(branch_targets)}")
+        reconv_pc = next(iter(branch_targets)) if branch_targets else next_limit
+        arriving: list[tuple[CDNASymbolicMachine, list[Any], list[Any]]] = []
+        for t_i, t_start in enumerate(sorted_targets):
+            st = _check_join(exit_by_target[t_start], t_start)
+            arm_limit = sorted_targets[t_i + 1] if t_i + 1 < len(sorted_targets) else reconv_pc
+            for pc in range(t_start, arm_limit):
+                mn = str(instrs[pc].get("mnemonic", "")).lower()
+                if mn == "s_branch":
+                    break
+                tgt_lbl = st.step(pc, instrs[pc], phase=f"drain_{t_i}", path_cond_int=[], path_cond_bv=[])
+                if tgt_lbl is not None:
+                    raise UnsupportedError(f"pc:{pc}", f"unexpected branch '{tgt_lbl}' in drain arm")
+            arriving.append((st, [], []))
+        # At reconvergence after multi-exit drain arms, any register written differently across arms is opaque.
+        base_st = arriving[0][0]
+        epi_reads = _upward_exposed_uses(instrs, reconv_pc, len(instrs) - 1)
+        for other_st, _, _ in arriving[1:]:
+            for rkey in sorted(epi_reads):
+                if rkey in base_st.regs and rkey in other_st.regs:
+                    v0, v1 = base_st.regs[rkey], other_st.regs[rkey]
+                    if v0.opaque != v1.opaque or (not v0.opaque and v0.bv.sexpr() != v1.bv.sexpr()):
+                        base_st.regs[rkey] = SymVal(bv=z3.BitVec(f"drain_join_{rkey[0]}{rkey[1]}", 32), exact=None, opaque=True)
+        return base_st, reconv_pc
+
+    try:
+        label_pos_all = {str(ins["label"]): idx for idx, ins in enumerate(instrs) if ins.get("label")}
+        loops = _find_counted_loops(instrs)
+        if not loops:
+            _exec_straight(machine, 0, len(instrs), "main")
+        else:
+            iters_list = ctx.loop_iters_list if ctx.loop_iters_list is not None else [ctx.total_iters_int] * len(loops)
+            if len(iters_list) != len(loops) or any(it is None for it in iters_list):
+                raise UnsupportedError("loop", "counted loop encountered without declared total_iters bound")
+            cur_state = machine
+            seg_start = 0
+            for l_idx, loop_info in enumerate(loops):
+                next_lim = loops[l_idx + 1]["header_idx"] if l_idx + 1 < len(loops) else len(instrs)
+                cur_state, seg_start = _run_loop(cur_state, loop_info, l_idx, iters_list[l_idx], seg_start, next_lim)
+            _exec_straight(cur_state, seg_start, len(instrs), "epilogue")
 
     except UnsupportedError as exc:
         unsupported_entry = {"id": "unsupported_ir", "location": exc.location, "reason": exc.reason}

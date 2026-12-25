@@ -14,7 +14,10 @@
     "moe_topk_router",
     "gemm_v4",
     "flash_attention",
-    "rope"
+    "rope",
+    "rmsnorm",
+    "paged_attention",
+    "gemm_v5"
   ],
   "required_regalloc_kernels": [
     "vadd",
@@ -73,6 +76,7 @@
     "crates/mica-isa/src/table.rs",
     "crates/mica-passes/src/flow.rs",
     "crates/mica-passes/src/rewrite/equiv.rs",
+    "crates/mica-passes/src/rewrite/equiv_cross.rs",
     "crates/mica-passes/src/rewrite/equiv_indep.rs",
     "crates/mica-passes/src/rewrite/equiv_alias.rs",
     "crates/mica-passes/src/rewrite/dep.rs",
@@ -85,6 +89,7 @@
     "crates/mica-codegen/src/roundtrip.rs",
     "crates/mica-py/src/verifier.rs",
     "python/mica/verify_address.py",
+    "python/mica/verify_address_extra.py",
     "python/mica/verify_address_kernels.py",
     "python/mica/verify_artifact.py",
     "python/mica/verify_regalloc.py",

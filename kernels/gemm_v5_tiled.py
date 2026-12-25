@@ -163,7 +163,7 @@ def gemm_v5_grid(m: int, n: int, k: int, cfg: GemmV5Config) -> tuple[int, int, i
     c_bytes = m * n * out_elem * cfg.split_k
     if max(m * k * 2, n * k * 2, c_bytes) >= (1 << 32):
         raise ValueError("tensor size exceeds 32-bit buffer descriptor limit")
-    if max(k * 2, n) >= (1 << 23):
+    if max(k * 2, n * out_elem) >= (1 << 23):
         raise ValueError("stride exceeds signed 24-bit multiply range")
     return gx, gy, gz
 

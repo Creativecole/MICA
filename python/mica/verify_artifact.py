@@ -83,6 +83,7 @@ _SPEC_FILES_OPTIONAL: tuple[str, ...] = ()
 
 _VERIFIER_FILES: tuple[str, ...] = (
     "python/mica/verify_address.py",
+    "python/mica/verify_address_extra.py",
     "python/mica/verify_address_kernels.py",
     "python/mica/verify_artifact.py",
     "python/mica/verify_regalloc.py",
@@ -94,6 +95,7 @@ _VERIFIER_FILES: tuple[str, ...] = (
     "crates/mica-isa/src/table.rs",
     "crates/mica-passes/src/flow.rs",
     "crates/mica-passes/src/rewrite/equiv.rs",
+    "crates/mica-passes/src/rewrite/equiv_cross.rs",
     "crates/mica-passes/src/rewrite/equiv_indep.rs",
     "crates/mica-passes/src/rewrite/equiv_alias.rs",
     "crates/mica-passes/src/rewrite/dep.rs",

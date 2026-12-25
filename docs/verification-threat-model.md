@@ -54,6 +54,7 @@ Changes to any file below can weaken verification guarantees and must require hu
 - `crates/mica-isa/src/table.rs`
 - `crates/mica-passes/src/flow.rs`
 - `crates/mica-passes/src/rewrite/equiv.rs`
+- `crates/mica-passes/src/rewrite/equiv_cross.rs`
 - `crates/mica-passes/src/rewrite/equiv_indep.rs`
 - `crates/mica-passes/src/rewrite/equiv_alias.rs`
 - `crates/mica-passes/src/rewrite/repair.rs`
@@ -66,6 +67,7 @@ Changes to any file below can weaken verification guarantees and must require hu
 - `crates/mica-codegen/src/roundtrip.rs`
 - `crates/mica-py/src/verifier.rs`
 - `python/mica/verify_address.py`
+- `python/mica/verify_address_extra.py`
 - `python/mica/verify_address_kernels.py`
 - `python/mica/verify_artifact.py`
 - `python/mica/verify_regalloc.py`
