@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::{hazards::HazardModel, waitcnt::analyze_asm_queues};
 use mica_isa::{asm::ParsedOperand, OpClass};
 
 use super::*;
