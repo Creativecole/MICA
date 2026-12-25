@@ -154,7 +154,7 @@ Untrusted components checked by the TCB:
 ### Supported
 - Affine layouts of arbitrary finite rank with positive integer shapes.
 - Bitwise XOR swizzles over arbitrary non-negative `(bits, base, shift)` parameters.
-- All five MICA kernels (`vadd_f32`, `gemm_v1_naive`, `gemm_v2_lds_mfma`, `gemm_v3_swizzle_db`, `decode_gemv_stream`) on `gfx942` and `gfx950`, including both global MUBUF and LDS accesses.
+- All five Phase 1 formally verified MICA kernels (`vadd_f32`, `gemm_v1_naive`, `gemm_v2_lds_mfma`, `gemm_v3_swizzle_db`, `decode_gemv_stream`) on `gfx942` and `gfx950`, including both global MUBUF and LDS accesses.
 - Arbitrary MICA IR programs with structured labels/branches, `Virt`/`VirtSlice`/`Phys`/`Named` operands, V/S/A register files, pinned values, and async queues (`vmcnt`, `lgkmcnt`).
 
 ### Unsupported / Explicitly Out of Scope (Phase 1)

@@ -130,7 +130,7 @@ uv run mica roundtrip vadd.co --json -o vadd.rebuilt.co
 - `reencode` accepts only canonical MICA listings (including the target header) and outputs raw machine code.
 - `roundtrip` checks every byte of `.text` after native reassembly. With `-o`, it splices reassembled bytes back into the original ELF layout while preserving descriptors, symbols, and metadata verbatim.
 
-Constraints: standalone ELF or uncompressed Clang offload bundle, single nonempty uncompressed executable `.text` section, target inferred from `e_flags` (enforce with `--target gfx942|gfx950`). Rewrite commands (`optimize`, `compact_waits`) require a standalone single-entry ELF. Unsupported encodings, invalid branch targets, byte mismatches, or existing output paths exit with code `2`. There is no raw-byte fallback.
+Constraints: standalone ELF or uncompressed Clang offload bundle, single nonempty uncompressed executable `.text` section, target inferred from `e_flags` (enforce with `--target gfx942|gfx950`). Rewrite operations (`mica optimize`, `mica.compact_waits`) require a standalone single-entry ELF. Unsupported encodings, invalid branch targets, byte mismatches, or existing output paths exit with code `2`. There is no raw-byte fallback.
 
 ```python
 from pathlib import Path
