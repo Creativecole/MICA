@@ -111,11 +111,26 @@ pub fn analyze_asm_metrics(asm_text: &str, target: Target) -> Result<StaticMetri
                 lgkm_q.push_back((cycle + lat, 0));
             }
             Some(OpClass::Smem) => {
-                m.smem_loads += 1;
+                let mnem = ins.mnemonic.as_str();
+                if mnem.starts_with("s_store_")
+                    || mnem.starts_with("s_buffer_store_")
+                    || mnem.starts_with("s_scratch_store_")
+                    || mnem.starts_with("s_atomic_")
+                    || mnem.starts_with("s_buffer_atomic_")
+                {
+                    m.stores += 1;
+                } else if !mnem.starts_with("s_dcache_") && !mnem.starts_with("s_atc_probe") {
+                    m.smem_loads += 1;
+                }
                 lgkm_q.push_back((cycle + lat, 0));
             }
-            Some(OpClass::VmemStore | OpClass::DsWrite | OpClass::ScratchStore) => {
+            Some(OpClass::VmemStore | OpClass::ScratchStore) => {
                 m.stores += 1;
+                vm_q.push_back((cycle + lat, 0));
+            }
+            Some(OpClass::DsWrite) => {
+                m.stores += 1;
+                lgkm_q.push_back((cycle + lat, 0));
             }
             Some(OpClass::Mfma) => m.mfma_ops += 1,
             Some(OpClass::Valu) => m.valu_ops += 1,

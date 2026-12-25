@@ -62,7 +62,7 @@ impl RegMask {
     }
 
     #[inline]
-    fn intersects(&self, other: &Self) -> bool {
+    pub(crate) fn intersects(&self, other: &Self) -> bool {
         ((self.special & other.special) != 0)
             || ((self.s[0] & other.s[0]) | (self.s[1] & other.s[1])) != 0
             || ((self.v[0] & other.v[0])
@@ -710,7 +710,7 @@ fn add_ir_op(op: &Operand, out: &mut RegMask) {
     }
 }
 
-pub(super) fn asm_reg_sets(
+pub(crate) fn asm_reg_sets(
     ins: &ParsedInstruction,
     spec: Option<&OpSpec>,
 ) -> (RegMask, RegMask, RegMask, RegMask) {
@@ -724,10 +724,62 @@ pub(super) fn asm_reg_sets(
         .or_else(|| mnem.strip_suffix("_e32"))
         .unwrap_or(mnem);
 
+    if mnem.starts_with("s_cmp_")
+        || mnem.starts_with("s_cmpk_")
+        || mnem.starts_with("s_bitcmp")
+        || mnem.starts_with("s_setreg_")
+        || mnem.starts_with("s_sendmsg")
+        || matches!(
+            mnem,
+            "s_setprio" | "s_clause" | "s_sleep" | "s_trap" | "s_sethalt" | "s_setkill"
+        )
+    {
+        for op in &ins.operands {
+            add_asm_op(op, &mut reads);
+        }
+        return (reads, writes, mfma_ab, mfma_c);
+    }
+
+    let has_glc = ins
+        .mods
+        .iter()
+        .any(|m| matches!(m, mica_isa::asm::ParsedMod::Flag(f) if f == "glc"));
+
     match spec.map(|s| s.class) {
         Some(
             OpClass::VmemStore | OpClass::DsWrite | OpClass::ScratchStore | OpClass::VmemLdsDma,
         ) => {
+            let returning = mnem.contains("_rtn")
+                || matches!(mnem, "ds_append" | "ds_consume")
+                || ((mnem.contains("_atomic_")
+                    || mnem.starts_with("ds_add")
+                    || mnem.starts_with("ds_sub")
+                    || mnem.starts_with("ds_min")
+                    || mnem.starts_with("ds_max"))
+                    && has_glc);
+            if returning {
+                if let Some(op0) = ins.operands.first() {
+                    add_asm_op(op0, &mut writes);
+                }
+            }
+            for op in &ins.operands {
+                add_asm_op(op, &mut reads);
+            }
+        }
+        Some(OpClass::Smem)
+            if mnem.starts_with("s_store_")
+                || mnem.starts_with("s_buffer_store_")
+                || mnem.starts_with("s_scratch_store_")
+                || mnem.starts_with("s_atomic_")
+                || mnem.starts_with("s_buffer_atomic_")
+                || mnem.starts_with("s_dcache_")
+                || mnem.starts_with("s_atc_probe") =>
+        {
+            if has_glc && (mnem.starts_with("s_atomic_") || mnem.starts_with("s_buffer_atomic_")) {
+                if let Some(op0) = ins.operands.first() {
+                    add_asm_op(op0, &mut writes);
+                }
+            }
             for op in &ins.operands {
                 add_asm_op(op, &mut reads);
             }
@@ -822,130 +874,5 @@ fn add_asm_op(op: &ParsedOperand, out: &mut RegMask) {
             _ => {}
         },
         _ => {}
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn catches_missing_nop_after_m0_write_before_lds_dma() {
-        let bad = r#"
-            s_mov_b32 m0, s12
-            buffer_load_dwordx4 v4, s[8:11], 0 offen lds
-            s_endpgm
-        "#;
-        let diags = audit_asm_hazards(bad);
-        assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].kind, DiagKind::Hazard);
-        assert!(diags[0].message.contains("SALU_WRITE_M0_TO_LDS_DMA"));
-
-        let good = r#"
-            s_mov_b32 m0, s12
-            s_nop 0
-            buffer_load_dwordx4 v4, s[8:11], 0 offen lds
-            s_endpgm
-        "#;
-        assert!(audit_asm_hazards(good).is_empty());
-    }
-
-    #[test]
-    fn catches_dpp_two_wait_state_hazard() {
-        let bad = r#"
-            v_add_u32 v10, v1, v2
-            v_mov_b32_dpp v11, v10 row_newbcast:0
-            s_endpgm
-        "#;
-        let diags = audit_asm_hazards(bad);
-        assert_eq!(diags.len(), 1);
-        assert!(diags[0].message.contains("VALU_WRITE_VGPR_TO_DPP"));
-        let mut dynamic = DynamicHazards::default();
-        let path = crate::flow::flow(bad).unwrap();
-        assert_eq!(dynamic.issue(Target::Gfx942, &path.instrs[0]), None);
-        assert_eq!(
-            dynamic.issue(Target::Gfx942, &path.instrs[1]),
-            Some(("VALU_WRITE_VGPR_TO_DPP", 2))
-        );
-        assert!(crate::flow::flow("s_setpc_b64 vcc").is_err());
-    }
-
-    #[test]
-    fn catches_valu_to_mfma_two_wait_state_hazard() {
-        for (gap, expected_need) in [("", Some(2)), ("s_nop 0\n", Some(1)), ("s_nop 1\n", None)] {
-            let asm = format!(
-                "v_mov_b32 v1, v0\n{gap}v_mfma_f32_16x16x16_bf16 a[0:3], v[0:1], v[0:1], 0\ns_endpgm"
-            );
-            let diags = audit_asm_hazards_for_target(&asm, Target::Gfx942);
-            let path = crate::flow::flow(&asm).unwrap();
-            let mut dynamic = DynamicHazards::default();
-            let mut dyn_hit = None;
-            for ins in &path.instrs {
-                if let Some(hit) = dynamic.issue(Target::Gfx942, ins) {
-                    dyn_hit = Some(hit);
-                }
-            }
-            match expected_need {
-                Some(need) => {
-                    assert_eq!(diags.len(), 1, "{asm}");
-                    assert!(diags[0].message.contains("VALU_WRITE_VGPR_TO_MFMA"));
-                    assert_eq!(dyn_hit, Some(("VALU_WRITE_VGPR_TO_MFMA", need)));
-                }
-                None => {
-                    assert!(diags.is_empty(), "{diags:?}");
-                    assert_eq!(dyn_hit, None);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn enforces_cdna3_and_cdna4_mfma_raw_wait_states() {
-        for (target, valu4, ab4, c4, valu8) in [
-            (Target::Gfx942, 7u32, 7u32, 5u32, 11u32),
-            (Target::Gfx950, 8u32, 8u32, 6u32, 12u32),
-        ] {
-            let cases = [
-                (
-                    "v_mfma_f32_16x16x16_bf16 a[0:3], v[0:1], v[0:1], 0",
-                    "v_accvgpr_read v2, a0",
-                    valu4,
-                    "MFMA_RAW_TO_VALU",
-                ),
-                (
-                    "v_mfma_f32_16x16x16_bf16 v[4:7], v[0:1], v[0:1], 0",
-                    "v_mfma_f32_16x16x16_bf16 a[0:3], v[4:5], v[0:1], 0",
-                    ab4,
-                    "MFMA_RAW_TO_MFMA_AB",
-                ),
-                (
-                    "v_mfma_f32_16x16x16_bf16 a[0:3], v[0:1], v[0:1], 0",
-                    "v_mfma_f32_32x32x8_bf16 a[0:15], v[0:1], v[0:1], a[0:15]",
-                    c4,
-                    "MFMA_RAW_TO_MFMA_C",
-                ),
-                (
-                    "v_mfma_f32_32x32x8_bf16 a[0:15], v[0:1], v[0:1], 0",
-                    "v_accvgpr_read v2, a0",
-                    valu8,
-                    "MFMA_RAW_TO_VALU",
-                ),
-            ];
-            for (prod, cons, req, rule) in cases {
-                let tight = format!("{prod}\ns_nop {}\n{cons}\ns_endpgm", req - 2);
-                let diags = audit_asm_hazards_for_target(&tight, target);
-                assert_eq!(diags.len(), 1, "{target:?} {rule}: {diags:?}");
-                assert!(
-                    diags[0].message.contains(rule) && diags[0].message.contains("needs 1 more"),
-                    "{target:?} {rule}: {}",
-                    diags[0].message
-                );
-                let clean = format!("{prod}\ns_nop {}\n{cons}\ns_endpgm", req - 1);
-                assert!(
-                    audit_asm_hazards_for_target(&clean, target).is_empty(),
-                    "{target:?} {rule} should be clean with {req} states"
-                );
-            }
-        }
     }
 }

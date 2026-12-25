@@ -23,6 +23,8 @@ pub mod repair;
 mod schedule;
 
 #[cfg(test)]
+mod equiv_tests;
+#[cfg(test)]
 mod tests;
 mod waits;
 

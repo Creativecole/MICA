@@ -692,3 +692,80 @@ fn irreducible_loop_wait_hoist_stays_sound() {
     assert!(verify_asm_waits(&opt.assembly, Target::Gfx942).is_empty());
     equiv::verify_asm_equivalence(asm, &opt.assembly, Target::Gfx942).unwrap();
 }
+
+#[test]
+fn xor_swizzle_counterexample_must_may_alias() {
+    let parsed = parse_asm(
+        "v_xor_b32 v2, v0, 2048\n\
+         ds_write_b128 v0, v[4:7] offset:2048\n\
+         ds_read_b128 v[8:11], v2 offset:4096\n",
+    )
+    .unwrap();
+    let ins: Vec<_> = parsed
+        .iter()
+        .filter_map(|it| match it {
+            AsmItem::Instruction(i) => Some(i),
+            _ => None,
+        })
+        .collect();
+    let mems = alias::analyze_block_memory(&ins, true);
+    assert_eq!(
+        alias::may_alias(mems[1].as_ref().unwrap(), mems[2].as_ref().unwrap()),
+        alias::AliasResult::MayAlias
+    );
+}
+
+#[test]
+fn ds2_omitted_offsets_and_2st64_and_base_update_remain_sound() {
+    let parsed = parse_asm(
+        "ds_write_b64 v0, v[2:3]\n\
+         ds_read2_b64 v[4:7], v0 offset1:1\n\
+         ds_read2st64_b64 v[8:11], v0 offset0:0 offset1:1\n\
+         global_store_dword v0, v1, s[4:5] offset:64\n\
+         s_add_u32 s4, s4, 64\n\
+         global_load_dword v2, v0, s[4:5] offset:0\n\
+         flat_store_dword v[6:7], v1\n\
+         s_store_dword s0, s[2:3], 0x0\n\
+         ds_add_u32 v0, v1\n",
+    )
+    .unwrap();
+    let ins: Vec<_> = parsed
+        .iter()
+        .filter_map(|it| match it {
+            AsmItem::Instruction(i) => Some(i),
+            _ => None,
+        })
+        .collect();
+    let mems = alias::analyze_block_memory(&ins, false);
+    assert_eq!(
+        alias::may_alias(mems[0].as_ref().unwrap(), mems[1].as_ref().unwrap()),
+        alias::AliasResult::MayAlias
+    );
+    assert_eq!(mems[2].as_ref().unwrap().ranges, vec![(0, 8), (512, 8)]);
+    assert_eq!(
+        alias::may_alias(mems[3].as_ref().unwrap(), mems[5].as_ref().unwrap()),
+        alias::AliasResult::MayAlias
+    );
+    assert_eq!(
+        mems[6].as_ref().unwrap().space,
+        alias::AddressSpace::Unknown
+    );
+    assert_eq!(mems[7].as_ref().unwrap().kind, alias::MemKind::Store);
+    assert_eq!(mems[8].as_ref().unwrap().kind, alias::MemKind::Store);
+}
+
+#[test]
+fn metrics_splits_smem_stores_and_tracks_store_queues() {
+    let asm = "\
+        s_load_dword s4, s[0:1], 0x0\n\
+        s_store_dword s4, s[8:9], 0x0\n\
+        s_dcache_wb\n\
+        buffer_store_dword v1, v0, s[12:15], 0 offen\n\
+        ds_write_b32 v0, v1\n\
+        s_waitcnt vmcnt(0) lgkmcnt(0)\n\
+        s_endpgm\n";
+    let m = metrics::analyze_asm_metrics(asm, Target::Gfx942).unwrap();
+    assert_eq!(m.smem_loads, 1);
+    assert_eq!(m.stores, 3);
+    assert!(m.estimated_stall_cycles > 0);
+}

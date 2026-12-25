@@ -11,6 +11,9 @@ pub mod rewrite;
 pub mod schedule;
 pub mod waitcnt;
 
+#[cfg(test)]
+mod passes_tests;
+
 pub use checks::{audit_program, StaticAuditOptions};
 pub use hazards::{audit_hazards, insert_hazards};
 pub use regalloc::{allocate_registers, AllocationReport, FilePressure};
