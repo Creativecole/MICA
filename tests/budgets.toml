@@ -1,0 +1,24 @@
+# Architectural and hygiene ceilings enforced by tests/test_architecture.py.
+#
+# Rules live in tests, not prose:
+# - New or refactored files must stay under the default line ceiling.
+# - Legacy/TCB files listed in [file_lines.ratchet] may only shrink; once a file
+#   drops to or below the default ceiling, its ratchet entry must be removed.
+
+[import]
+# Cold `python -I -c "import mica"` ceiling in seconds.
+mica_seconds = 0.50
+# Heavy optional packages that top-level `import mica` must never eagerly load.
+forbidden_modules = ["numpy", "z3", "torch", "pytest", "scipy"]
+
+[file_lines]
+rust_default = 1000
+python_mica_default = 900
+
+[file_lines.ratchet]
+"crates/mica-emu/src/wave/alu_cdna.rs" = 1625
+"crates/mica-emu/src/wave/vector.rs" = 1363
+"crates/mica-passes/src/waitcnt.rs" = 1190
+"crates/mica-passes/src/hazards.rs" = 1067
+"crates/mica-verify/src/regalloc.rs" = 3463
+"python/mica/verify_address.py" = 4336

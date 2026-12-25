@@ -63,6 +63,7 @@ uv run --no-sync pytest -ra
 
 - `crates/mica-py` must pass `tools.check_binding` (`tools/binding-check`): flat layout, no business loops/branches, max 40 lines per function and 400 per file.
 - `crates/mica-verify` must keep zero dependency on `crates/mica-passes` (checked in CI via `cargo tree --locked -p mica-verify`).
+- Structural laws (crate DAG, zero `unsafe`, `mod.rs`-free layout, stdlib-only core, import latency/purity, shrink-only file-size ratchets in `tests/budgets.toml`) and executable docs are enforced by `tests/test_architecture.py` and `tests/test_docs.py`.
 - The default compiler path never reorders, fuses, or silently spills instructions; binary reordering lives exclusively under `crates/mica-passes/src/rewrite/` and is gated by `equiv.rs` and wait/hazard checks.
 - Changes under the protected surface listed in `docs/VERIFICATION_THREAT_MODEL.md` require human maintainer review; `tools.check_proof_policy --diff-base origin/main` flags them on PRs.
 - Keep CPU validation distinct from hardware validation. MI300X GPU correctness, `mica benchmark --gpu` timings, and hardware stall counts remain `NOT_RUN` / unverified until executed on physical hardware.
