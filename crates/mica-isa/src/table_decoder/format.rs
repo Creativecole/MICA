@@ -47,7 +47,7 @@ pub(super) fn fmt_dpp_mods(dpp: u32) -> String {
     s
 }
 
-pub(super) fn sdwa_sel_name(code: u32) -> &'static str {
+fn sdwa_sel_name(code: u32) -> &'static str {
     match code & 7 {
         0 => "BYTE_0",
         1 => "BYTE_1",
@@ -60,7 +60,7 @@ pub(super) fn sdwa_sel_name(code: u32) -> &'static str {
     }
 }
 
-pub(super) fn sdwa_unused_name(code: u32) -> &'static str {
+fn sdwa_unused_name(code: u32) -> &'static str {
     match code & 3 {
         0 => "UNUSED_PAD",
         1 => "UNUSED_SEXT",

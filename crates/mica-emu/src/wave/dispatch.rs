@@ -236,7 +236,6 @@ impl Wave {
         if self.step_scalar(op, i, args, buffers, report)? {
             return Ok(());
         }
-        let _ = S;
         match (op, i.operands.as_slice()) {
             ("v_readfirstlane_b32", [dst, src]) => {
                 let first = self.active().next().unwrap_or(0);

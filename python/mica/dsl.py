@@ -15,8 +15,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
 
-
-
 from mica import _dsl_values
 from mica._dsl_values import (
     Args,
@@ -26,21 +24,29 @@ from mica._dsl_values import (
     ScalarCond,
     Val,
     ValSlice,
-    _emit_binop,
-    _infer_cmp_dtype,
     _is_float_like,
     _is_inline_const,
-    _is_scalar_like,
     _is_sgpr_like,
     _is_signed_like,
     _is_vgpr_like,
     _legalize_vop3_srcs,
-    _make_cond,
     _materialize_v,
     _to_operand,
-    _vop2_order,
     cdiv,
 )
+
+__all__ = [
+    "ArgSpec",
+    "Args",
+    "Builder",
+    "KernelDef",
+    "LaneCond",
+    "LdsRegion",
+    "ScalarCond",
+    "Val",
+    "ValSlice",
+    "cdiv",
+]
 
 _DSL_INTERNAL_FILES = frozenset({__file__, _dsl_values.__file__})
 

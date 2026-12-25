@@ -562,7 +562,7 @@ pub fn lookup_op(raw_mnemonic: &str, has_lds_mod: bool) -> Option<&'static OpSpe
     // Fallback for any official CDNA 3 / CDNA 4 ISA instruction present in the embedded
     // AMD XML tables so full-binary decoding classifies every instruction accurately
     // while still refusing unknown/non-ISA mnemonics.
-    if crate::table_decoder::is_known_isa_mnemonic(norm) {
+    if crate::table::is_known_isa_mnemonic(norm) {
         return Some(classify_xml_mnemonic(norm, has_lds_mod));
     }
     None
@@ -595,7 +595,7 @@ fn classify_xml_mnemonic(norm: &str, has_lds_mod: bool) -> &'static OpSpec {
     static FALLBACK_VALU: OpSpec = valu("<valu>", false, false);
     static FALLBACK_VALU_TRUNC: OpSpec = valu("<valu_trunc>", false, true);
 
-    let is_950_only = crate::table_decoder::is_gfx950_only_mnemonic(norm);
+    let is_950_only = crate::table::is_gfx950_only_mnemonic(norm);
 
     if norm.starts_with("ds_write") {
         return &FALLBACK_DS_WRITE;

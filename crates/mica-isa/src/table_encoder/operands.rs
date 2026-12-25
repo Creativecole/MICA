@@ -84,7 +84,7 @@ pub(super) fn check_no_operand_mods(ins: &ParsedInstruction) -> Result<(), Codec
     Ok(())
 }
 
-pub(super) fn encode_inline_float(s: &str) -> Option<u8> {
+fn encode_inline_float(s: &str) -> Option<u8> {
     match s {
         "0.5" => Some(240),
         "-0.5" => Some(241),
@@ -99,7 +99,7 @@ pub(super) fn encode_inline_float(s: &str) -> Option<u8> {
     }
 }
 
-pub(super) fn encode_named_reg(name: &str, dwords: u32) -> Option<u8> {
+fn encode_named_reg(name: &str, dwords: u32) -> Option<u8> {
     match (name, dwords) {
         ("flat_scratch_lo", 1) => Some(102),
         ("flat_scratch_hi", 1) => Some(103),
@@ -119,7 +119,7 @@ pub(super) fn encode_named_reg(name: &str, dwords: u32) -> Option<u8> {
     }
 }
 
-pub(super) fn sgpr_align(dwords: u32) -> u16 {
+fn sgpr_align(dwords: u32) -> u16 {
     match dwords {
         0 | 1 => 1,
         2 => 2,

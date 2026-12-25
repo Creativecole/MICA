@@ -158,11 +158,7 @@ pub(super) fn is_rmw_mnemonic(mnemonic: &str) -> bool {
         || norm.contains("_d16")
 }
 
-pub(super) fn dataflow_diag(
-    instr_index: Option<usize>,
-    instr_text: String,
-    message: String,
-) -> Diag {
+fn dataflow_diag(instr_index: Option<usize>, instr_text: String, message: String) -> Diag {
     Diag {
         severity: Severity::Error,
         kind: DiagKind::DataflowError,

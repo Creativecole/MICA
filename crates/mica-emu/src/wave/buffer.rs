@@ -222,7 +222,7 @@ impl Wave {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn buffer_raw_ext(
+    fn buffer_raw_ext(
         &mut self,
         load: bool,
         width: u16,
@@ -246,7 +246,7 @@ impl Wave {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn buffer_raw_ext2(
+    fn buffer_raw_ext2(
         &mut self,
         load: bool,
         width: u16,

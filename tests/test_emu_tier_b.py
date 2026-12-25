@@ -129,7 +129,6 @@ def test_static_isa_table_100_percent_covered(target: str) -> None:
     emu_dir = REPO_ROOT / "crates" / "mica-emu" / "src"
     # Scan only execution dispatch files — exclude bytecode.rs, trace.rs, and tests.rs to avoid false positives.
     dispatch_files = [
-        emu_dir / "lib.rs",
         emu_dir / "program.rs",
         emu_dir / "wave.rs",
         *(p for p in sorted((emu_dir / "wave").glob("*.rs")) if p.name != "tests.rs"),
