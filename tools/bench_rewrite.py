@@ -4,11 +4,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+from collections import Counter
 from pathlib import Path
 from statistics import median
 from time import perf_counter_ns
 
-from mica import optimize_binary, verify_equivalence
+from mica import audit_code_object, optimize_binary, repair_waits, verify_equivalence
 
 
 def measure(image: bytes, repeat: int) -> dict:
@@ -32,10 +33,47 @@ def measure(image: bytes, repeat: int) -> dict:
                 before_instrs=opt.before_instrs, after_instrs=opt.after_instrs)
 
 
+def analyze_barriers(image: bytes, target: str, repeat: int) -> dict:
+    """Keep repair evidence separate from equivalence to the original input."""
+    errors = [
+        finding for kernel in audit_code_object(image, target_hint=target)
+        for finding in kernel["findings"] if finding["severity"] == "Error"
+    ]
+    if not any(f["instr_text"] == "s_barrier" for f in errors):
+        return {}
+    counts = Counter()
+    for finding in errors:
+        message = finding["message"]
+        if finding["kind"] == "Hazard":
+            counts[message.partition(":")[0]] += 1
+        elif finding["instr_text"] == "s_barrier":
+            counts[message.partition("`")[0].strip()] += 1
+        else:
+            counts[finding["kind"]] += 1
+    try:
+        fixed = repair_waits(image)
+    except ValueError as exc:
+        return dict(errors=counts, status="blocked", reason=str(exc))
+    if len(image) != len(fixed) or fixed == image or repair_waits(fixed) != fixed:
+        raise RuntimeError("invalid or unstable wait repair")
+    if any(f["severity"] == "Error" for r in audit_code_object(fixed, target_hint=target)
+           for f in r["findings"]):
+        raise RuntimeError("post-repair audit failed")
+    result = dict(errors=counts, status="repaired", sha256=hashlib.sha256(fixed).hexdigest(),
+                  changed_bytes=sum(a != b for a, b in zip(image, fixed, strict=True)))
+    try:
+        result["rewrite_from_repaired"] = measure(fixed, repeat)
+    except ValueError as exc:
+        result["rewrite_from_repaired"] = dict(status="rejected", reason=str(exc))
+    return result
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aiter-cache", type=Path, required=True)
     parser.add_argument("--filter", default="", help="substring of a manifest path")
+    parser.add_argument("--analyze-barriers", action="store_true",
+                        help="audit rejected inputs and try fixed-offset repairs in memory")
     parser.add_argument("--repeat", type=int, default=3, help="runs per image, report median")
     parser.add_argument("-o", "--output", type=Path, required=True)
     args = parser.parse_args(argv)
@@ -53,6 +91,10 @@ def main(argv=None) -> int:
             result = measure(image, args.repeat)
         except ValueError as exc:
             result = dict(status="rejected", reason=str(exc))
+            if args.analyze_barriers:
+                target = name.split("/")[1]
+                if repair := analyze_barriers(image, target, args.repeat):
+                    result["barrier_repair"] = repair
         rows.append(dict(file=name, sha256=sha, **result))
     if not rows:
         parser.error("no matching samples")

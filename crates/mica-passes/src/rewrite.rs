@@ -19,6 +19,7 @@ pub mod latency;
 pub mod lds;
 pub mod metrics;
 pub mod pressure;
+pub mod repair;
 mod schedule;
 
 #[cfg(test)]

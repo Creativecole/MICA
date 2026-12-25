@@ -61,6 +61,12 @@ fn optimize_waits<'py>(py: Python<'py>, image: &[u8]) -> PyResult<(Bound<'py, Py
 }
 
 #[pyfunction]
+fn repair_waits<'py>(py: Python<'py>, image: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+    let repaired = mica_codegen::roundtrip::repair_waits(image).map_err(to_py_err)?;
+    Ok(PyBytes::new(py, &repaired))
+}
+
+#[pyfunction]
 fn optimize_binary<'py>(py: Python<'py>, image: &[u8]) -> PyResult<(Bound<'py, PyBytes>, String)> {
     let art = mica_codegen::roundtrip::optimize_binary(image).map_err(to_py_err)?;
     Ok((PyBytes::new(py, &art.image), to_json(&art.stats)?))
@@ -119,6 +125,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(instruction_coverage, m)?)?;
     m.add_function(wrap_pyfunction!(compact_waits, m)?)?;
     m.add_function(wrap_pyfunction!(optimize_waits, m)?)?;
+    m.add_function(wrap_pyfunction!(repair_waits, m)?)?;
     m.add_function(wrap_pyfunction!(optimize_binary, m)?)?;
     m.add_function(wrap_pyfunction!(analyze_binary, m)?)?;
     m.add_function(wrap_pyfunction!(verify_binary_equivalence, m)?)?;

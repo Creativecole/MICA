@@ -13,7 +13,7 @@ uv run python -m tools.optimize_waits_eval --aiter-cache target/aiter -o target/
 uv run python -m tools.optimize_waits_eval --binary --aiter-cache target/aiter -o target/emu-reports/optimize-binary.json
 ```
 
-Python entry points: `mica.compact_waits(image)`, `mica.optimize_waits(image)`, `mica.optimize_binary(image)`, `mica.analyze_binary(image)`, and `mica.verify_equivalence(original, candidate)`.
+Python entry points: `mica.compact_waits(image)`, `mica.optimize_waits(image)`, `mica.optimize_binary(image)`, `mica.analyze_binary(image)`, `mica.verify_equivalence(original, candidate)`, and opt-in `mica.repair_waits(image)` (strengthens explicit `vmcnt`/`lgkmcnt` counters or `s_nop 0` slots at fixed offsets on rejected baselines; separate from equivalence-preserving optimization and makes no equivalence claim about racy original inputs).
 
 ## Pipeline and Invariants
 
@@ -39,7 +39,7 @@ Preconditions: one full-text kernel without relocations or indirect control flow
 4. Preservation of register, special-register, fence, and alias dependency edges.
 5. Zero errors from wait and hazard audits.
 
-Boundaries: `equiv.rs` shares `dep.rs`/`alias.rs` definitions and checks basic-block multiset preservation. It does not prove cross-block instruction motion, dead-code elimination, or silicon timing.
+Boundaries: `equiv.rs` derives register and memory dependencies independently via `equiv_indep.rs` (backed by embedded AMD XML ISA operand directions) and `equiv_alias.rs`, without sharing `dep.rs`/`alias.rs` code. It checks basic-block multiset preservation and does not prove cross-block non-sync instruction motion, dead-code elimination, or silicon timing.
 
 ## Fuzzing and Negative Mutations
 

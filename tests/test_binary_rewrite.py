@@ -645,3 +645,80 @@ def test_benchmark_rejects_identically_unwritten_results():
     empty = _splice_text(tpl, "s_nop 0\ns_endpgm", "gfx942")
     with pytest.raises(ValueError, match="reference"):
         benchmark_binary(empty, empty, case="vadd")
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_repair_waits_strengthens_counters_at_fixed_offsets(target):
+    from mica import repair_waits
+
+    body = """buffer_load_dword v0, s[4:7], 0 offen lds
+        ds_write_b32 v1, v2
+        s_waitcnt vmcnt(17) lgkmcnt(2)
+        s_barrier
+        ds_read_b32 v5, v6
+        s_nop 0
+        v_add_u32 v7, v5, v6
+        s_endpgm"""
+    template = _template(target)
+    image = _splice_text(template, body, target)
+    with pytest.raises(ValueError, match="baseline wait"):
+        optimize_waits(image)
+    fixed = repair_waits(image)
+    expected = body.replace("vmcnt(17) lgkmcnt(2)", "vmcnt(0) lgkmcnt(0)")
+    expected = expected.replace("s_nop 0", "s_waitcnt lgkmcnt(0)")
+    assert fixed == _splice_text(template, expected, target)
+    assert repair_waits(fixed) == fixed
+
+
+@pytest.mark.parametrize("slot", ["s_nop 1", "s_waitcnt expcnt(0)", "s_nop 2"])
+def test_repair_preserves_protected_slots_and_rejects_partial_results(slot):
+    from mica import repair_waits
+
+    body = f"""ds_write_b32 v0, v1
+        s_nop 0
+        s_barrier
+        ds_write_b32 v2, v3
+        {slot}
+        s_barrier
+        s_endpgm"""
+    with pytest.raises(ValueError, match="insufficient wait slots"):
+        repair_waits(_splice_text(_template("gfx942"), body, "gfx942"))
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_counter_repair_cannot_cover_m0_issue_hazard(target):
+    from mica import repair_waits
+
+    body = """s_add_u32 m0, 0, s8
+        buffer_load_dword v0, s[4:7], 0 offen lds
+        s_waitcnt vmcnt(1)
+        s_barrier
+        s_endpgm"""
+    with pytest.raises(ValueError, match="SALU_WRITE_M0_TO_LDS_DMA"):
+        repair_waits(_splice_text(_template(target), body, target))
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_repair_restores_gemm_dma_and_async_replay(target):
+    from mica import repair_waits
+
+    kernel = build_gemm_v2_lds_mfma(target=target)
+    image = compile(kernel).emit_co()
+    rt = roundtrip_co(image)
+    lines = rt.assembly.splitlines()
+    barrier = next(i for i, line in enumerate(lines) if "s_barrier" in line)
+    assert "vmcnt(0)" in lines[barrier - 1]
+    lines[barrier - 1] = lines[barrier - 1].replace("vmcnt(0)", "vmcnt(1)")
+    damaged = image[:rt.offset] + reencode_text("\n".join(lines)) + image[rt.offset + len(rt.text):]
+    with pytest.raises(ValueError, match="LDS DMA"):
+        optimize_waits(damaged)
+    fixed = repair_waits(damaged)
+    assert fixed == image
+    m, n, k = 128, 128, 64
+    rng = np.random.default_rng(42)
+    a = rng.integers(-4, 5, (m, k)).astype(np.float32)
+    b = rng.integers(-4, 5, (n, k)).astype(np.float32)
+    out = np.full((m, n), np.nan, dtype=np.float32)
+    emulate_co(fixed, symbol=kernel.name, grid=gemm_v2_grid(m, n, k), check_async=True,
+               args=(bf16_bits(a), bf16_bits(b), out, m, n, k // 32, 2 * k))
+    np.testing.assert_array_equal(out, a @ b.T)

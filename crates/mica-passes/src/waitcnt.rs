@@ -499,15 +499,37 @@ pub(crate) fn verify_flow_waits(flow: &crate::flow::Flow, target: Target) -> Vec
 
         // Check 1: s_barrier with unwaited VMEM-to-LDS DMA or DS write still in flight.
         if matches!(spec.map(|s| s.class), Some(OpClass::Barrier)) {
-            for pending in &st.vm {
-                if pending.class == OpClass::VmemLdsDma {
+            // Queue order is not issue order after a CFG join. The smallest age
+            // covers every outstanding writer, including those on alternate paths.
+            for (queue, class, name, kind, counter, limit) in [
+                (
+                    &st.vm,
+                    OpClass::VmemLdsDma,
+                    "LDS DMA",
+                    "VMEM",
+                    "vmcnt",
+                    target.spec().max_vmcnt,
+                ),
+                (
+                    &st.lgkm,
+                    OpClass::DsWrite,
+                    "DS write",
+                    "LGKM",
+                    "lgkmcnt",
+                    target.spec().max_lgkmcnt,
+                ),
+            ] {
+                if let Some(pending) = queue
+                    .iter()
+                    .filter(|p| p.class == class)
+                    .min_by_key(|p| p.younger)
+                {
                     let younger = pending.younger;
-                    let wait_n =
-                        if st.vm_saturated && younger >= usize::from(target.spec().max_vmcnt) {
-                            0
-                        } else {
-                            younger
-                        };
+                    let wait_n = if younger >= usize::from(limit) {
+                        0
+                    } else {
+                        younger
+                    };
                     diags.push(Diag {
                         severity: Severity::Error,
                         kind: DiagKind::WaitCount,
@@ -516,37 +538,11 @@ pub(crate) fn verify_flow_waits(flow: &crate::flow::Flow, target: Target) -> Vec
                         line: Some(ins.line),
                         instr_text: ins.text.clone(),
                         message: format!(
-                            "s_barrier executes while LDS DMA `{}` (line {}) is still in flight \
-                             ({younger} younger VMEM op(s)); insert `s_waitcnt vmcnt({wait_n})` before barrier",
+                            "s_barrier executes while {name} `{}` (line {}) is still in flight \
+                             ({younger} younger {kind} op(s)); insert `s_waitcnt {counter}({wait_n})` before barrier",
                             pending.producer_text, pending.producer_line
                         ),
                     });
-                    break;
-                }
-            }
-            for pending in &st.lgkm {
-                if pending.class == OpClass::DsWrite {
-                    let younger = pending.younger;
-                    let wait_n =
-                        if st.lgkm_saturated && younger >= usize::from(target.spec().max_lgkmcnt) {
-                            0
-                        } else {
-                            younger
-                        };
-                    diags.push(Diag {
-                        severity: Severity::Error,
-                        kind: DiagKind::WaitCount,
-                        instr_index: Some(i),
-                        byte_offset: ins.byte_offset,
-                        line: Some(ins.line),
-                        instr_text: ins.text.clone(),
-                        message: format!(
-                            "s_barrier executes while DS write `{}` (line {}) is still in flight \
-                             ({younger} younger LGKM op(s)); insert `s_waitcnt lgkmcnt({wait_n})` before barrier",
-                            pending.producer_text, pending.producer_line
-                        ),
-                    });
-                    break;
                 }
             }
             continue;
@@ -891,6 +887,27 @@ pub fn fold_waits(run: &[Instr]) -> Option<Instr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn barrier_advice_covers_all_writers_across_a_join() {
+        let asm = "
+            buffer_load_dword v0, s[4:7], 0 offen lds
+            ds_write_b32 v1, v2
+            s_cbranch_scc0 .Ljoin
+            buffer_load_dword v3, s[4:7], 0 offen lds
+            ds_write_b32 v4, v5
+            .Ljoin:
+            s_barrier
+            s_endpgm";
+        for target in [Target::Gfx942, Target::Gfx950] {
+            let errors = verify_asm_waits(asm, target);
+            assert_eq!(errors.len(), 2);
+            assert!(errors[0].message.contains("vmcnt(0)"));
+            assert!(errors[1].message.contains("lgkmcnt(0)"));
+            let fixed = asm.replace("s_barrier", "s_waitcnt vmcnt(0) lgkmcnt(0)\ns_barrier");
+            assert!(verify_asm_waits(&fixed, target).is_empty());
+        }
+    }
 
     #[test]
     fn independent_verifier_catches_off_by_one_lgkmcnt() {

@@ -97,6 +97,7 @@ _VERIFIER_FILES: tuple[str, ...] = (
     "crates/mica-passes/src/rewrite/equiv_alias.rs",
     "crates/mica-passes/src/rewrite/dep.rs",
     "crates/mica-passes/src/rewrite/alias.rs",
+    "crates/mica-passes/src/rewrite/repair.rs",
     "crates/mica-passes/src/waitcnt.rs",
     "crates/mica-passes/src/waitcnt/fast.rs",
     "crates/mica-passes/src/hazards.rs",

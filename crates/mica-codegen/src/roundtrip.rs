@@ -291,6 +291,48 @@ pub fn optimize_binary(image: &[u8]) -> Result<WaitOptArtifact, String> {
     rewrite_image(image, mica_passes::rewrite::optimize_binary_asm)
 }
 
+/// Strengthen explicit counters or replace one-state NOPs at fixed offsets.
+/// This repairs a rejected baseline and makes no equivalence claim about its original races.
+pub fn repair_waits(image: &[u8]) -> Result<Vec<u8>, String> {
+    let mut result = image.to_vec();
+    for slice in mica_audit::elf::rewritable_kernel_slices(image).map_err(|e| e.0)? {
+        let start = slice.file_offset;
+        let bytes = &image[start..start + slice.len];
+        let target = slice.target;
+        let original = verify(bytes, target, start)?;
+        let plan = mica_passes::rewrite::repair::plan(&original.assembly, target)?;
+        let words = decode_text_section(bytes, target).map_err(|e| e.to_string())?;
+        for (idx, wait) in plan {
+            let word = words.get(idx).ok_or("invalid wait repair index")?;
+            let patch = assemble_text_body_for_target(&wait, target)?;
+            if word.size != 4 || patch.len() != 4 || !wait.starts_with("s_waitcnt ") {
+                return Err("invalid wait repair instruction".into());
+            }
+            let pos = start + word.offset;
+            if word.text != "s_nop 0" {
+                // Only VM and LGKM bits may be cleared. Preserve EXP and reserved fields.
+                let before = u32::from_le_bytes(image[pos..pos + 4].try_into().unwrap());
+                let after = u32::from_le_bytes(patch[..].try_into().unwrap());
+                if !word.text.starts_with("s_waitcnt ")
+                    || after & !before != 0
+                    || (before ^ after) & !0xcf0f != 0
+                {
+                    return Err("wait repair would change a protected field".into());
+                }
+            }
+            result[pos..pos + 4].copy_from_slice(&patch);
+        }
+        let checked = verify(&result[start..start + slice.len], target, start)?;
+        if !mica_passes::verify_asm_waits(&checked.assembly, target).is_empty()
+            || !mica_passes::hazards::audit_asm_hazards_for_target(&checked.assembly, target)
+                .is_empty()
+        {
+            return Err("post-repair wait or hazard diagnostic".into());
+        }
+    }
+    Ok(result)
+}
+
 fn add_stats(
     total: &mut mica_passes::rewrite::WaitOptStats,
     part: &mica_passes::rewrite::WaitOptStats,

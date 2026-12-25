@@ -107,6 +107,11 @@ def main(argv: list[str]) -> int:
     return 0
 
 
+def repair_waits(image: bytes) -> bytes:
+    """Strengthen waits at fixed offsets. This cannot prove equivalence to a racy input."""
+    return _native.repair_waits(bytes(image))
+
+
 def compact_waits(image: bytes) -> bytes:
     """Fold consecutive explicit waits in a single-entry ELF and verify the result."""
     return _native.compact_waits(image)

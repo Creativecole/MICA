@@ -32,7 +32,7 @@ If every component below is sound, then a passing verification run guarantees th
 | **`crates/mica-ir` & `crates/mica-isa` op tables** | Defines IR schema, target register limits (`gfx942`/`gfx950`), and canonical op classes/queues. | Shared read-only schema; ISA tables generated from AMD machine-readable XML specs and cross-checked with LLVM 22 tests. |
 | **SHA-256 (`sha2` / `hashlib`)** | Binds Proof-Carrying Artifacts to exact canonical inputs. | Standard cryptographic hash; prevents stale certificate reuse, never substitutes for live checking. |
 | **CDNA Hardware Model** | Models MUBUF bounds suppression, LDS bank striping, 24-bit multiply semantics, and AMDHSA ABI registers. | Documented assumption; confirmed by LLVM 22 tests and opt-in ROCm GPU tests, not formally proved against silicon microarchitecture. |
-| **`crates/mica-passes/src/rewrite/equiv.rs`** | Independently verifies binary rewrites (`mica verify --equivalence`) over ELF non-`.text` byte equality, CFG blocks/edges/terminators, FIFO non-sync instruction multisets, register/special/fence/alias dependency edges, and wait/hazard audits. | Shares `dep.rs`/`alias.rs` definitions and checks basic-block multiset preservation only; does not prove cross-block instruction motion, dead-code elimination, or silicon timing. |
+| **`crates/mica-passes/src/rewrite/equiv.rs`** | Independently verifies binary rewrites (`mica verify --equivalence`) over ELF non-kernel byte equality, CFG blocks/edges/terminators, FIFO non-sync instruction multisets, register/special/fence/alias dependency edges via `equiv_indep.rs` and `equiv_alias.rs`, and wait/hazard audits. | Uses XML ISA operand directions (`equiv_indep.rs`) and a separate conservative alias checker (`equiv_alias.rs`) with zero shared dependency/alias code from the optimizer. Checks basic-block multiset preservation only; does not prove cross-block non-sync instruction motion, dead-code elimination, or silicon timing. |
 
 ## Untrusted Components (Explicitly Checked)
 
@@ -49,11 +49,20 @@ Changes to any file below can weaken verification guarantees and must require hu
 - `formal/lean/Mica/`
 - `formal/lean/lean-toolchain`
 - `crates/mica-verify/`
+- `crates/mica-audit/src/elf.rs`
+- `crates/mica-audit/src/bundle.rs`
+- `crates/mica-isa/src/table.rs`
+- `crates/mica-passes/src/flow.rs`
 - `crates/mica-passes/src/rewrite/equiv.rs`
+- `crates/mica-passes/src/rewrite/equiv_indep.rs`
+- `crates/mica-passes/src/rewrite/equiv_alias.rs`
+- `crates/mica-passes/src/rewrite/repair.rs`
 - `crates/mica-passes/src/rewrite/dep.rs`
 - `crates/mica-passes/src/rewrite/alias.rs`
 - `crates/mica-passes/src/waitcnt.rs`
+- `crates/mica-passes/src/waitcnt/fast.rs`
 - `crates/mica-passes/src/hazards.rs`
+- `crates/mica-passes/src/hazards/incremental.rs`
 - `crates/mica-codegen/src/roundtrip.rs`
 - `crates/mica-py/src/verifier.rs`
 - `python/mica/verify_address.py`

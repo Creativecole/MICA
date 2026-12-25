@@ -142,3 +142,30 @@ def test_sparse_fmha_binary_rewrite(dtype):
         if finding["severity"] == "Error"
     ]
     assert not errors, errors
+
+
+@pytest.mark.parametrize("path", [
+    "hsa/gfx950/fmoe/swiglu_oai/fmoe_bf16_pertokenMXfp4_g1u1_flat_novs_swiglu_oai_16x128.co",
+    "hsa/gfx950/mla/mla_a8w8_qh16_qseqlen1_gqaratio16_msk0.co",
+    "hsa/gfx950/mla/mla_a8w8_qh16_qseqlen1_gqaratio16_msk0_lse_ps.co",
+    "hsa/gfx950/mla_opus/opus_mla_decode_a16w16_32mx1_16nx4.co",
+])
+def test_aiter_fixed_offset_wait_repair(path):
+    from mica import audit_code_object, optimize_binary, repair_waits, roundtrip_co, verify_equivalence
+
+    cache, online = _require_aiter_source()
+    image = run_aiter_kernels._load_image(path, cache_dir=cache, download=online)
+    with pytest.raises(ValueError, match="baseline wait diagnostic"):
+        optimize_binary(image)
+    fixed = repair_waits(image)
+    assert fixed != image and repair_waits(fixed) == fixed
+    before, after = map(roundtrip_co, (image, fixed))
+    assert (before.offset, len(before.text)) == (after.offset, len(after.text))
+    assert image[:before.offset] + after.text + image[before.offset + len(before.text):] == fixed
+    for old, new in zip(before.assembly.splitlines(), after.assembly.splitlines(), strict=True):
+        if old != new:
+            assert old.strip().startswith(("s_waitcnt ", "s_nop 0 "))
+            assert new.strip().startswith("s_waitcnt ")
+            assert old.split("//")[-1] == new.split("//")[-1]
+    assert not [f for r in audit_code_object(fixed, target_hint="gfx950") for f in r["findings"] if f["severity"] == "Error"]
+    assert verify_equivalence(fixed, optimize_binary(fixed).rebuilt)["verified"]
