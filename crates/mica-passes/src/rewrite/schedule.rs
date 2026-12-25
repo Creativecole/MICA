@@ -29,14 +29,14 @@ fn reg_slot(r: PhysReg) -> Option<usize> {
     }
 }
 
-fn is_load_class(class: Option<OpClass>) -> bool {
+pub(super) fn is_load_class(class: Option<OpClass>) -> bool {
     matches!(
         class,
         Some(OpClass::VmemLoad | OpClass::Smem | OpClass::DsRead | OpClass::ScratchLoad)
     )
 }
 
-fn has_gpr_idx(items: &[Item]) -> bool {
+pub(super) fn has_gpr_idx(items: &[Item]) -> bool {
     items.iter().any(|it| {
         matches!(
             it,
@@ -63,7 +63,7 @@ fn collect_blocks(items: &[Item]) -> Vec<std::ops::Range<usize>> {
     blocks
 }
 
-fn build_item_to_instr(items: &[Item]) -> Vec<Option<usize>> {
+pub(super) fn build_item_to_instr(items: &[Item]) -> Vec<Option<usize>> {
     let mut out = vec![None; items.len()];
     let mut idx = 0usize;
     for (pos, it) in items.iter().enumerate() {
@@ -75,7 +75,7 @@ fn build_item_to_instr(items: &[Item]) -> Vec<Option<usize>> {
     out
 }
 
-fn schedule_region(
+pub(super) fn schedule_region(
     region: &[mica_isa::asm::ParsedInstruction],
     rws: &[dep::FullRw],
     target: Target,

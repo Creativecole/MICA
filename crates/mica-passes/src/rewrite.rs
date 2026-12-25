@@ -11,9 +11,11 @@
 
 pub mod alias;
 mod binary;
+mod crossblock;
 mod dep;
 pub mod equiv;
 mod equiv_alias;
+mod equiv_cross;
 mod equiv_indep;
 pub mod latency;
 pub mod lds;
@@ -68,6 +70,10 @@ pub struct WaitOptStats {
     pub load_slots_hoisted: usize,
     /// Total instructions whose relative slot changed during DAG scheduling.
     pub scheduled_ops_moved: usize,
+    /// Pure/linear instructions moved across basic-block boundaries.
+    pub cross_block_ops_moved: usize,
+    /// Pure loop-invariant instructions hoisted from loop headers into preheaders.
+    pub licm_ops_hoisted: usize,
     /// Independent instructions moved into `s_nop` hazard windows to remove or shrink them.
     pub hazard_slots_filled: usize,
     /// Explicit `vmcnt`/`lgkmcnt` waits relaxed to a larger safe threshold.
@@ -396,7 +402,10 @@ fn rewrite(asm_text: &str, target: Target, schedule: bool) -> Result<WaitRewrite
         // Clear dead waits and NOPs first so they do not fragment basic-block DAG windows.
         eliminate_redundant_waits(&mut items, target, &mut stats)?;
         binary::eliminate_and_shrink_nops(&mut items, target, &mut stats)?;
+        crossblock::hoist_loop_invariant_ops(&mut items, target, &mut stats)?;
+        crossblock::sink_pure_ops_into_single_pred_arm(&mut items, target, &mut stats)?;
         schedule::schedule_blocks(&mut items, target, kernarg_ok, &mut stats)?;
+        crossblock::schedule_linear_superblocks(&mut items, target, kernarg_ok, &mut stats)?;
     }
 
     for _round in 0..4 {
@@ -430,7 +439,10 @@ fn rewrite(asm_text: &str, target: Target, schedule: bool) -> Result<WaitRewrite
         }
 
         // Re-schedule after wait sinking and NOP removal widened fence-free regions.
+        crossblock::hoist_loop_invariant_ops(&mut items, target, &mut stats)?;
+        crossblock::sink_pure_ops_into_single_pred_arm(&mut items, target, &mut stats)?;
         schedule::schedule_blocks(&mut items, target, kernarg_ok, &mut stats)?;
+        crossblock::schedule_linear_superblocks(&mut items, target, kernarg_ok, &mut stats)?;
         binary::eliminate_and_shrink_nops(&mut items, target, &mut stats)?;
     }
 

@@ -40,6 +40,9 @@ pub struct EquivalenceReport {
     pub dep_edges_checked: usize,
     /// Non-sync instructions whose relative slot changed within their basic block.
     pub reordered_ops: usize,
+    /// Pure/linear instructions moved across basic-block boundaries (LICM, superblock, sink).
+    #[serde(default)]
+    pub cross_block_moves: usize,
     /// Wait instructions before rewriting.
     pub waits_before: usize,
     /// Wait instructions after rewriting.
@@ -51,7 +54,7 @@ pub struct EquivalenceReport {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct PendingMemBits(u16);
+pub(super) struct PendingMemBits(u16);
 
 impl PendingMemBits {
     const DS_WRITE: u16 = 1 << 0;
@@ -170,11 +173,11 @@ fn is_kernarg_sload(ins: &ParsedInstruction) -> bool {
 }
 
 #[derive(Clone, Debug)]
-struct NormBlock {
-    ops: Vec<ParsedInstruction>,
-    norm_text: Vec<String>,
-    succs: Vec<usize>,
-    pending: Vec<PendingMemBits>,
+pub(super) struct NormBlock {
+    pub(super) ops: Vec<ParsedInstruction>,
+    pub(super) norm_text: Vec<String>,
+    pub(super) succs: Vec<usize>,
+    pub(super) pending: Vec<PendingMemBits>,
 }
 
 fn is_sync(ins: &ParsedInstruction) -> bool {
@@ -440,6 +443,245 @@ fn parse_normalized_cfg(
     Ok((blocks, all_instrs, waits, nops))
 }
 
+pub(super) fn verify_block_pair(
+    bid: usize,
+    ob: &NormBlock,
+    cb: &NormBlock,
+    target: Target,
+    kernarg_ok: bool,
+    has_gpr_idx: bool,
+) -> Result<(usize, usize, usize), String> {
+    if ob.ops.len() != cb.ops.len() {
+        return Err(format!(
+            "block {bid} op count mismatch: {} vs {}",
+            ob.ops.len(),
+            cb.ops.len()
+        ));
+    }
+    if ob.ops.last().is_some_and(is_terminator) && ob.norm_text.last() != cb.norm_text.last() {
+        return Err(format!(
+            "block {bid} terminator mismatch: {:?} vs {:?}",
+            ob.norm_text.last(),
+            cb.norm_text.last()
+        ));
+    }
+
+    let mut reordered_ops = 0usize;
+    let mut dep_edges_checked = 0usize;
+    let mut buckets: HashMap<&str, VecDeque<usize>> = HashMap::new();
+    for (cpos, text) in cb.norm_text.iter().enumerate() {
+        buckets.entry(text.as_str()).or_default().push_back(cpos);
+    }
+    let mut orig_to_cand = Vec::with_capacity(ob.ops.len());
+    for (opos, text) in ob.norm_text.iter().enumerate() {
+        let Some(cpos) = buckets.get_mut(text.as_str()).and_then(VecDeque::pop_front) else {
+            return Err(format!(
+                "block {bid} instruction mismatch at op {opos}: `{text}`"
+            ));
+        };
+        if cpos != opos {
+            if has_gpr_idx {
+                return Err(format!(
+                    "block {bid} reordered op `{text}` while s_set_gpr_idx is active"
+                ));
+            }
+            reordered_ops += 1;
+        }
+        orig_to_cand.push(cpos);
+    }
+
+    for (opos, ins) in ob.ops.iter().enumerate() {
+        let cls = lookup_op(&ins.mnemonic, ins.has_lds_mod()).map(|o| o.class);
+        let cpos = orig_to_cand[opos];
+        let opend = ob.pending[opos];
+        let cpend = cb.pending[cpos];
+        let mnem = ins.mnemonic.as_str();
+        let dropped = |mask: u16| PendingMemBits::dropped(opend, cpend, mask);
+        let err = |msg: &str| Err::<(usize, usize, usize), String>(msg.to_owned());
+        if cls == Some(OpClass::Barrier) || is_mem_fence(ins) {
+            if dropped(PendingMemBits::ALL_LGKM | PendingMemBits::ALL_VM) {
+                return err("candidate crosses barrier or fence before memory drain");
+            }
+            continue;
+        }
+        if mnem.starts_with("flat_") {
+            match cls {
+                Some(OpClass::VmemLoad)
+                    if dropped(
+                        PendingMemBits::DS_WRITE
+                            | PendingMemBits::DMA
+                            | PendingMemBits::VMEM_STORE
+                            | PendingMemBits::SMEM_STORE,
+                    ) =>
+                {
+                    return err("candidate executes flat_load before prior write/DMA drains");
+                }
+                Some(OpClass::VmemStore)
+                    if dropped(
+                        PendingMemBits::DS_READ
+                            | PendingMemBits::DS_WRITE
+                            | PendingMemBits::DMA
+                            | PendingMemBits::VMEM_LOAD
+                            | PendingMemBits::VMEM_STORE
+                            | PendingMemBits::SMEM_READ
+                            | PendingMemBits::SMEM_STORE,
+                    ) =>
+                {
+                    return err(
+                        "candidate executes flat store/atomic before prior memory op drains",
+                    );
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match cls {
+            Some(OpClass::DsRead) if !is_ds_meta(mnem) => {
+                if dropped(PendingMemBits::DS_WRITE) {
+                    return err("candidate executes ds_read before prior ds_write drains");
+                }
+                if dropped(PendingMemBits::DMA) {
+                    return err("candidate executes ds_read before VMEM-to-LDS DMA drains");
+                }
+            }
+            Some(OpClass::DsWrite) => {
+                if dropped(PendingMemBits::DS_READ) {
+                    return err("candidate overwrites LDS before prior ds_read drains");
+                }
+                if dropped(PendingMemBits::DMA) {
+                    return err("candidate executes ds_write before VMEM-to-LDS DMA drains");
+                }
+            }
+            Some(OpClass::VmemLdsDma) => {
+                if dropped(PendingMemBits::DS_READ) {
+                    return err("candidate issues VMEM-to-LDS DMA before ds_read drains");
+                }
+                if dropped(PendingMemBits::DS_WRITE) {
+                    return err("candidate issues VMEM-to-LDS DMA before ds_write drains");
+                }
+                if dropped(PendingMemBits::VMEM_STORE | PendingMemBits::SMEM_STORE) {
+                    return err("candidate issues VMEM-to-LDS DMA before prior store drains");
+                }
+            }
+            Some(OpClass::VmemLoad)
+                if dropped(PendingMemBits::VMEM_STORE | PendingMemBits::SMEM_STORE) =>
+            {
+                return err("candidate executes global load before prior store drains");
+            }
+            Some(OpClass::VmemStore) => {
+                if dropped(PendingMemBits::VMEM_LOAD) {
+                    return err("candidate executes global store before prior load drains");
+                }
+                if dropped(PendingMemBits::SMEM_READ) {
+                    return err("candidate overwrites global memory before scalar read drains");
+                }
+                if dropped(PendingMemBits::DMA | PendingMemBits::SMEM_STORE) {
+                    return err(
+                        "candidate executes global store before DMA or scalar store drains",
+                    );
+                }
+            }
+            Some(OpClass::ScratchLoad)
+                if dropped(PendingMemBits::SCRATCH_STORE | PendingMemBits::SMEM_SCRATCH_STORE) =>
+            {
+                return err("candidate executes scratch load before prior store drains");
+            }
+            Some(OpClass::ScratchStore)
+                if dropped(
+                    PendingMemBits::SCRATCH_LOAD
+                        | PendingMemBits::SMEM_SCRATCH_READ
+                        | PendingMemBits::SMEM_SCRATCH_STORE,
+                ) =>
+            {
+                return err("candidate executes scratch store before prior load/scalar drains");
+            }
+            Some(OpClass::Smem)
+                if mnem.starts_with("s_scratch_load_")
+                    && dropped(
+                        PendingMemBits::SCRATCH_STORE | PendingMemBits::SMEM_SCRATCH_STORE,
+                    ) =>
+            {
+                return err("candidate executes scalar scratch load before store drains");
+            }
+            Some(OpClass::Smem)
+                if mnem.starts_with("s_scratch_store_")
+                    && dropped(
+                        PendingMemBits::SCRATCH_LOAD
+                            | PendingMemBits::SCRATCH_STORE
+                            | PendingMemBits::SMEM_SCRATCH_READ
+                            | PendingMemBits::SMEM_SCRATCH_STORE,
+                    ) =>
+            {
+                return err("candidate executes scalar scratch store before prior op drains");
+            }
+            Some(OpClass::Smem)
+                if is_smem_store(mnem)
+                    && dropped(
+                        PendingMemBits::VMEM_LOAD
+                            | PendingMemBits::VMEM_STORE
+                            | PendingMemBits::DMA
+                            | PendingMemBits::SMEM_READ
+                            | PendingMemBits::SMEM_STORE,
+                    ) =>
+            {
+                return err("candidate executes scalar store before prior memory op drains");
+            }
+            Some(OpClass::Smem)
+                if is_smem_load(mnem)
+                    && !(kernarg_ok && is_kernarg_sload(ins))
+                    && dropped(PendingMemBits::VMEM_STORE | PendingMemBits::SMEM_STORE) =>
+            {
+                return err("candidate executes scalar load before prior store drains");
+            }
+            _ => {}
+        }
+    }
+
+    let rws: Vec<_> = ob.ops.iter().map(|ins| indep_rw(ins, target)).collect();
+    let mems = indep_block_memory(&ob.ops, &rws, kernarg_ok);
+    for i in 0..ob.ops.len() {
+        for j in (i + 1)..ob.ops.len() {
+            let mut required = rws[i].is_fence || rws[j].is_fence || rws[i].conflicts_with(&rws[j]);
+            if !required {
+                if let (Some(ma), Some(mb)) = (&mems[i], &mems[j]) {
+                    if indep_may_alias(ma, mb) {
+                        required = true;
+                    }
+                }
+            }
+            if required {
+                dep_edges_checked += 1;
+                if orig_to_cand[i] >= orig_to_cand[j] {
+                    return Err(format!(
+                        "block {bid} violates dependency edge `{}` -> `{}`",
+                        ob.norm_text[i], ob.norm_text[j]
+                    ));
+                }
+            }
+        }
+    }
+    Ok((ob.ops.len(), dep_edges_checked, reordered_ops))
+}
+
+fn global_multiset_eq(oblocks: &[NormBlock], cblocks: &[NormBlock]) -> bool {
+    let mut counts: HashMap<&str, isize> = HashMap::new();
+    for b in oblocks {
+        for t in &b.norm_text {
+            *counts.entry(t.as_str()).or_insert(0) += 1;
+        }
+    }
+    for b in cblocks {
+        for t in &b.norm_text {
+            let e = counts.entry(t.as_str()).or_insert(0);
+            *e -= 1;
+            if *e < 0 {
+                return false;
+            }
+        }
+    }
+    counts.values().all(|&v| v == 0)
+}
+
 /// Independently verifies that `candidate_asm` preserves the CFG, non-sync instruction
 /// multiset, and sound register/memory dependency order of `original_asm`, and passes both
 /// wait-count and pipeline hazard audits.
@@ -500,22 +742,11 @@ pub fn verify_asm_equivalence(
     let kernarg_ok =
         indep_kernarg_unmodified(&oinstrs, target) && indep_kernarg_unmodified(&cinstrs, target);
 
-    let mut ops_checked = 0usize;
-    let mut dep_edges_checked = 0usize;
-    let mut reordered_ops = 0usize;
-
     for (bid, (ob, cb)) in oblocks.iter().zip(&cblocks).enumerate() {
         if ob.succs != cb.succs {
             return Err(format!(
                 "block {bid} CFG successors mismatch: {:?} vs {:?}",
                 ob.succs, cb.succs
-            ));
-        }
-        if ob.ops.len() != cb.ops.len() {
-            return Err(format!(
-                "block {bid} op count mismatch: {} vs {}",
-                ob.ops.len(),
-                cb.ops.len()
             ));
         }
         if ob.ops.last().is_some_and(is_terminator) && ob.norm_text.last() != cb.norm_text.last() {
@@ -525,217 +756,60 @@ pub fn verify_asm_equivalence(
                 cb.norm_text.last()
             ));
         }
+    }
 
-        let mut buckets: HashMap<&str, VecDeque<usize>> = HashMap::new();
-        for (cpos, text) in cb.norm_text.iter().enumerate() {
-            buckets.entry(text.as_str()).or_default().push_back(cpos);
-        }
-        let mut orig_to_cand = Vec::with_capacity(ob.ops.len());
-        for (opos, text) in ob.norm_text.iter().enumerate() {
-            let Some(cpos) = buckets.get_mut(text.as_str()).and_then(VecDeque::pop_front) else {
-                return Err(format!(
-                    "block {bid} instruction mismatch at op {opos}: `{text}`"
-                ));
-            };
-            if cpos != opos {
-                if has_gpr_idx {
-                    return Err(format!(
-                        "block {bid} reordered op `{text}` while s_set_gpr_idx is active"
-                    ));
-                }
-                reordered_ops += 1;
+    let mut ops_checked = 0usize;
+    let mut dep_edges_checked = 0usize;
+    let mut reordered_ops = 0usize;
+    let mut cross_block_moves = 0usize;
+    let mut first_err: Option<String> = None;
+    for (bid, (ob, cb)) in oblocks.iter().zip(&cblocks).enumerate() {
+        match verify_block_pair(bid, ob, cb, target, kernarg_ok, has_gpr_idx) {
+            Ok((oc, dc, ro)) => {
+                ops_checked += oc;
+                dep_edges_checked += dc;
+                reordered_ops += ro;
             }
-            orig_to_cand.push(cpos);
-        }
-        ops_checked += ob.ops.len();
-
-        // Reject candidates that drop or sink a draining wait across a previously protected
-        // RAW, WAR, or cross-queue WAW memory operation or barrier.
-        for (opos, ins) in ob.ops.iter().enumerate() {
-            let cls = lookup_op(&ins.mnemonic, ins.has_lds_mod()).map(|o| o.class);
-            let cpos = orig_to_cand[opos];
-            let opend = ob.pending[opos];
-            let cpend = cb.pending[cpos];
-            let mnem = ins.mnemonic.as_str();
-            let dropped = |mask: u16| PendingMemBits::dropped(opend, cpend, mask);
-            let err = |msg: &str| Err::<EquivalenceReport, String>(msg.to_owned());
-            if cls == Some(OpClass::Barrier) || is_mem_fence(ins) {
-                if dropped(PendingMemBits::ALL_LGKM | PendingMemBits::ALL_VM) {
-                    return err("candidate crosses barrier or fence before memory drain");
-                }
-                continue;
-            }
-            if mnem.starts_with("flat_") {
-                match cls {
-                    Some(OpClass::VmemLoad)
-                        if dropped(
-                            PendingMemBits::DS_WRITE
-                                | PendingMemBits::DMA
-                                | PendingMemBits::VMEM_STORE
-                                | PendingMemBits::SMEM_STORE,
-                        ) =>
-                    {
-                        return err("candidate executes flat_load before prior write/DMA drains");
-                    }
-                    Some(OpClass::VmemStore)
-                        if dropped(
-                            PendingMemBits::DS_READ
-                                | PendingMemBits::DS_WRITE
-                                | PendingMemBits::DMA
-                                | PendingMemBits::VMEM_LOAD
-                                | PendingMemBits::VMEM_STORE
-                                | PendingMemBits::SMEM_READ
-                                | PendingMemBits::SMEM_STORE,
-                        ) =>
-                    {
-                        return err(
-                            "candidate executes flat store/atomic before prior memory op drains",
-                        );
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-            match cls {
-                Some(OpClass::DsRead) if !is_ds_meta(mnem) => {
-                    if dropped(PendingMemBits::DS_WRITE) {
-                        return err("candidate executes ds_read before prior ds_write drains");
-                    }
-                    if dropped(PendingMemBits::DMA) {
-                        return err("candidate executes ds_read before VMEM-to-LDS DMA drains");
-                    }
-                }
-                Some(OpClass::DsWrite) => {
-                    if dropped(PendingMemBits::DS_READ) {
-                        return err("candidate overwrites LDS before prior ds_read drains");
-                    }
-                    if dropped(PendingMemBits::DMA) {
-                        return err("candidate executes ds_write before VMEM-to-LDS DMA drains");
-                    }
-                }
-                Some(OpClass::VmemLdsDma) => {
-                    if dropped(PendingMemBits::DS_READ) {
-                        return err("candidate issues VMEM-to-LDS DMA before ds_read drains");
-                    }
-                    if dropped(PendingMemBits::DS_WRITE) {
-                        return err("candidate issues VMEM-to-LDS DMA before ds_write drains");
-                    }
-                    if dropped(PendingMemBits::VMEM_STORE | PendingMemBits::SMEM_STORE) {
-                        return err("candidate issues VMEM-to-LDS DMA before prior store drains");
-                    }
-                }
-                Some(OpClass::VmemLoad)
-                    if dropped(PendingMemBits::VMEM_STORE | PendingMemBits::SMEM_STORE) =>
-                {
-                    return err("candidate executes global load before prior store drains");
-                }
-                Some(OpClass::VmemStore) => {
-                    if dropped(PendingMemBits::VMEM_LOAD) {
-                        return err("candidate executes global store before prior load drains");
-                    }
-                    if dropped(PendingMemBits::SMEM_READ) {
-                        return err("candidate overwrites global memory before scalar read drains");
-                    }
-                    if dropped(PendingMemBits::DMA | PendingMemBits::SMEM_STORE) {
-                        return err(
-                            "candidate executes global store before DMA or scalar store drains",
-                        );
-                    }
-                }
-                Some(OpClass::ScratchLoad)
-                    if dropped(
-                        PendingMemBits::SCRATCH_STORE | PendingMemBits::SMEM_SCRATCH_STORE,
-                    ) =>
-                {
-                    return err("candidate executes scratch load before prior store drains");
-                }
-                Some(OpClass::ScratchStore)
-                    if dropped(
-                        PendingMemBits::SCRATCH_LOAD
-                            | PendingMemBits::SMEM_SCRATCH_READ
-                            | PendingMemBits::SMEM_SCRATCH_STORE,
-                    ) =>
-                {
-                    return err("candidate executes scratch store before prior load/scalar drains");
-                }
-                Some(OpClass::Smem)
-                    if mnem.starts_with("s_scratch_load_")
-                        && dropped(
-                            PendingMemBits::SCRATCH_STORE | PendingMemBits::SMEM_SCRATCH_STORE,
-                        ) =>
-                {
-                    return err("candidate executes scalar scratch load before store drains");
-                }
-                Some(OpClass::Smem)
-                    if mnem.starts_with("s_scratch_store_")
-                        && dropped(
-                            PendingMemBits::SCRATCH_LOAD
-                                | PendingMemBits::SCRATCH_STORE
-                                | PendingMemBits::SMEM_SCRATCH_READ
-                                | PendingMemBits::SMEM_SCRATCH_STORE,
-                        ) =>
-                {
-                    return err("candidate executes scalar scratch store before prior op drains");
-                }
-                Some(OpClass::Smem)
-                    if is_smem_store(mnem)
-                        && dropped(
-                            PendingMemBits::VMEM_LOAD
-                                | PendingMemBits::VMEM_STORE
-                                | PendingMemBits::DMA
-                                | PendingMemBits::SMEM_READ
-                                | PendingMemBits::SMEM_STORE,
-                        ) =>
-                {
-                    return err("candidate executes scalar store before prior memory op drains");
-                }
-                Some(OpClass::Smem)
-                    if is_smem_load(mnem)
-                        && !(kernarg_ok && is_kernarg_sload(ins))
-                        && dropped(PendingMemBits::VMEM_STORE | PendingMemBits::SMEM_STORE) =>
-                {
-                    return err("candidate executes scalar load before prior store drains");
-                }
-                _ => {}
-            }
-        }
-
-        // Independently verify every sound register, special-reg, fence, and memory alias edge.
-        let rws: Vec<_> = ob.ops.iter().map(|ins| indep_rw(ins, target)).collect();
-        let mems = indep_block_memory(&ob.ops, &rws, kernarg_ok);
-        for i in 0..ob.ops.len() {
-            for j in (i + 1)..ob.ops.len() {
-                let mut required =
-                    rws[i].is_fence || rws[j].is_fence || rws[i].conflicts_with(&rws[j]);
-                if !required {
-                    if let (Some(ma), Some(mb)) = (&mems[i], &mems[j]) {
-                        if indep_may_alias(ma, mb) {
-                            required = true;
-                        }
-                    }
-                }
-                if required {
-                    dep_edges_checked += 1;
-                    if orig_to_cand[i] >= orig_to_cand[j] {
-                        return Err(format!(
-                            "block {bid} violates dependency edge `{}` -> `{}`",
-                            ob.norm_text[i], ob.norm_text[j]
-                        ));
-                    }
-                }
+            Err(e) => {
+                first_err = Some(e);
+                break;
             }
         }
     }
+
+    if let Some(err) = first_err {
+        if oblocks.len() <= 1 || !global_multiset_eq(&oblocks, &cblocks) {
+            return Err(err);
+        }
+        let (oc, dc, ro, xm) = super::equiv_cross::verify_cross_block_blocks(
+            &oblocks,
+            &cblocks,
+            target,
+            kernarg_ok,
+            has_gpr_idx,
+        )?;
+        ops_checked = oc;
+        dep_edges_checked = dc;
+        reordered_ops = ro;
+        cross_block_moves = xm;
+    }
+
+    let scope = if cross_block_moves > 0 {
+        "cfg+dependency-dag+cross-block+audit"
+    } else {
+        "cfg+dependency-dag+audit"
+    };
 
     Ok(EquivalenceReport {
         verified: true,
         target: target.name().to_owned(),
         kernels_checked: 1,
-        scope: "cfg+dependency-dag+audit".to_owned(),
+        scope: scope.to_owned(),
         blocks_checked: oblocks.len(),
         ops_checked,
         dep_edges_checked,
         reordered_ops,
+        cross_block_moves,
         waits_before,
         waits_after,
         nops_before,

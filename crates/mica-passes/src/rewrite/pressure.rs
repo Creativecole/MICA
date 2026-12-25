@@ -13,7 +13,7 @@ pub(crate) struct RegBits {
 }
 
 impl RegBits {
-    fn set(&mut self, file: AsmRegFile, idx: u16) {
+    pub(crate) fn set(&mut self, file: AsmRegFile, idx: u16) {
         let i = usize::from(idx);
         match file {
             AsmRegFile::S if i < 128 => self.s[i / 64] |= 1u64 << (i % 64),
@@ -23,7 +23,17 @@ impl RegBits {
         }
     }
 
-    fn union_with(&mut self, other: &Self) -> bool {
+    pub(crate) fn has(self, file: AsmRegFile, idx: u16) -> bool {
+        let i = usize::from(idx);
+        match file {
+            AsmRegFile::S if i < 128 => (self.s[i / 64] & (1u64 << (i % 64))) != 0,
+            AsmRegFile::V if i < 256 => (self.v[i / 64] & (1u64 << (i % 64))) != 0,
+            AsmRegFile::A if i < 256 => (self.a[i / 64] & (1u64 << (i % 64))) != 0,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn union_with(&mut self, other: &Self) -> bool {
         let mut changed = false;
         for (a, b) in self.s.iter_mut().zip(&other.s) {
             let next = *a | *b;
@@ -43,7 +53,7 @@ impl RegBits {
         changed
     }
 
-    fn transfer(def: &Self, use_: &Self, live_out: &Self) -> Self {
+    pub(crate) fn transfer(def: &Self, use_: &Self, live_out: &Self) -> Self {
         let mut out = *use_;
         for i in 0..2 {
             out.s[i] |= live_out.s[i] & !def.s[i];

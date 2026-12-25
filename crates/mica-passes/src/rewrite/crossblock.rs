@@ -1,0 +1,509 @@
+//! Phase 7 cross-block binary rewrite passes: LICM, linear superblock scheduling, and branch sinking.
+//!
+//! Every transformation preserves wait/hazard validity via full CFG `is_verified_clean` checks
+//! and avoids `s_clause` bundles and `s_set_gpr_idx_*` regions.
+
+use mica_isa::{asm::ParsedInstruction, lookup_op, OpClass, Target};
+
+use super::{
+    clause_protected, dep, is_verified_clean, items_to_flow,
+    pressure::{self, RegBits},
+    schedule, Item, WaitOptStats,
+};
+
+fn is_pure_movable_op(ins: &ParsedInstruction, rw: &dep::FullRw) -> bool {
+    if rw.is_fence || rw.writes.is_empty() || rw.spec_writes != 0 {
+        return false;
+    }
+    if (rw.spec_reads & !dep::SPEC_EXEC) != 0 {
+        return false;
+    }
+    let class = lookup_op(&ins.mnemonic, ins.has_lds_mod()).map(|s| s.class);
+    if !matches!(class, Some(OpClass::Valu | OpClass::Salu)) {
+        return false;
+    }
+    let m = ins.mnemonic.as_str();
+    if m.ends_with("_dpp") || m.ends_with("_sdwa") || m.contains("_dpp_") || m.contains("_sdwa_") {
+        return false;
+    }
+    !(m.starts_with("v_readfirstlane")
+        || m.starts_with("v_readlane")
+        || m.starts_with("v_writelane")
+        || m.starts_with("v_accvgpr")
+        || m.starts_with("v_cmp")
+        || m.starts_with("s_cmp")
+        || m.starts_with("s_cselect")
+        || m.starts_with("v_cndmask")
+        || m.starts_with("v_add_co")
+        || m.starts_with("v_sub_co")
+        || m.starts_with("v_addc_co")
+        || m.starts_with("v_subb_co")
+        || m.starts_with("s_addc")
+        || m.starts_with("s_subb")
+        || m.starts_with("s_getpc")
+        || m.starts_with("s_setpc")
+        || m.starts_with("s_swappc"))
+}
+
+fn is_valu(ins: &ParsedInstruction) -> bool {
+    lookup_op(&ins.mnemonic, ins.has_lds_mod()).is_some_and(|s| s.class == OpClass::Valu)
+}
+
+fn compute_instr_live_in(f: &crate::flow::Flow, rws: &[dep::FullRw]) -> Vec<RegBits> {
+    let n = f.instrs.len();
+    let mut defs = vec![RegBits::default(); n];
+    let mut uses = vec![RegBits::default(); n];
+    for (i, rw) in rws.iter().enumerate() {
+        for r in &rw.writes {
+            defs[i].set(r.file, r.idx);
+        }
+        for r in &rw.reads {
+            uses[i].set(r.file, r.idx);
+        }
+    }
+    let mut live_in = vec![RegBits::default(); n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in (0..n).rev() {
+            if !f.reachable[i] {
+                continue;
+            }
+            let mut live_out = RegBits::default();
+            for &s in &f.succs[i] {
+                if f.reachable[s] {
+                    live_out.union_with(&live_in[s]);
+                }
+            }
+            let next = RegBits::transfer(&defs[i], &uses[i], &live_out);
+            if next != live_in[i] {
+                live_in[i] = next;
+                changed = true;
+            }
+        }
+    }
+    live_in
+}
+
+fn instr_positions(items: &[Item]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (pos, it) in items.iter().enumerate() {
+        if matches!(it, Item::Instr(_)) {
+            out.push(pos);
+        }
+    }
+    out
+}
+
+fn move_item(items: &[Item], from: usize, insert_before: usize) -> Vec<Item> {
+    let moved = items[from].clone();
+    let mut out = Vec::with_capacity(items.len());
+    for (pos, it) in items.iter().enumerate() {
+        if pos == insert_before {
+            out.push(moved.clone());
+        }
+        if pos != from {
+            out.push(it.clone());
+        }
+    }
+    if insert_before == items.len() {
+        out.push(moved);
+    }
+    out
+}
+
+/// Hoists pure loop-invariant VALU/SALU ops from single-entry loop headers into unique preheaders.
+pub(super) fn hoist_loop_invariant_ops(
+    items: &mut Vec<Item>,
+    target: Target,
+    stats: &mut WaitOptStats,
+) -> Result<bool, String> {
+    if schedule::has_gpr_idx(items) {
+        return Ok(false);
+    }
+    let mut any_changed = false;
+    for _round in 0..8 {
+        let cfg = items_to_flow(items)?;
+        let n = cfg.instrs.len();
+        let rws: Vec<dep::FullRw> = cfg.instrs.iter().map(dep::full_rw).collect();
+        let live_in = compute_instr_live_in(&cfg, &rws);
+        let positions = instr_positions(items);
+        let protected = clause_protected(items);
+        let mut hoisted = false;
+
+        'loops: for latch in 0..n {
+            if !cfg.reachable[latch] {
+                continue;
+            }
+            for &header in &cfg.succs[latch] {
+                if header > latch || !cfg.reachable[header] || header == 0 {
+                    continue;
+                }
+                let mut in_loop = vec![false; n];
+                in_loop[header] = true;
+                let mut stack = Vec::new();
+                if !in_loop[latch] {
+                    in_loop[latch] = true;
+                    stack.push(latch);
+                }
+                while let Some(u) = stack.pop() {
+                    for &p in &cfg.preds[u] {
+                        if cfg.reachable[p] && !in_loop[p] {
+                            in_loop[p] = true;
+                            stack.push(p);
+                        }
+                    }
+                }
+                if in_loop[0] {
+                    continue;
+                }
+                let single_entry = (0..n).all(|u| {
+                    !in_loop[u]
+                        || u == header
+                        || cfg.preds[u]
+                            .iter()
+                            .all(|&p| !cfg.reachable[p] || in_loop[p])
+                });
+                if !single_entry {
+                    continue;
+                }
+                let outside_preds: Vec<usize> = cfg.preds[header]
+                    .iter()
+                    .copied()
+                    .filter(|&p| cfg.reachable[p] && !in_loop[p])
+                    .collect();
+                let &[pre] = outside_preds.as_slice() else {
+                    continue;
+                };
+                if cfg.succs[pre] != [header] {
+                    continue;
+                }
+                let pre_cls = lookup_op(&cfg.instrs[pre].mnemonic, cfg.instrs[pre].has_lds_mod())
+                    .map(|s| s.class);
+                let pre_is_branch = cfg.instrs[pre].mnemonic == "s_branch";
+                if !pre_is_branch
+                    && (rws[pre].is_fence
+                        || matches!(
+                            pre_cls,
+                            Some(OpClass::Branch | OpClass::Barrier | OpClass::Endpgm)
+                        ))
+                {
+                    continue;
+                }
+                let pre_pos = positions[pre];
+                let insert_pos = if pre_is_branch { pre_pos } else { pre_pos + 1 };
+                if protected.contains(&pre_pos) || protected.contains(&insert_pos) {
+                    continue;
+                }
+
+                // Collect loop write summary and EXEC clobber bit.
+                let mut loop_writes = RegBits::default();
+                let mut loop_writes_exec = false;
+                for (u, rw) in rws.iter().enumerate() {
+                    if !in_loop[u] {
+                        continue;
+                    }
+                    for r in &rw.writes {
+                        loop_writes.set(r.file, r.idx);
+                    }
+                    if (rw.spec_writes & dep::SPEC_EXEC) != 0 {
+                        loop_writes_exec = true;
+                    }
+                }
+
+                // Scan only the leading basic block of `header`.
+                let mut cur = header;
+                loop {
+                    if !in_loop[cur] {
+                        break;
+                    }
+                    let ins = &cfg.instrs[cur];
+                    let rw = &rws[cur];
+                    let cur_pos = positions[cur];
+                    let cls = lookup_op(&ins.mnemonic, ins.has_lds_mod()).map(|s| s.class);
+                    if rw.is_fence
+                        || matches!(
+                            cls,
+                            Some(OpClass::Branch | OpClass::Barrier | OpClass::Endpgm)
+                        )
+                    {
+                        break;
+                    }
+                    if !protected.contains(&cur_pos)
+                        && is_pure_movable_op(ins, rw)
+                        && cur_pos > insert_pos
+                    {
+                        let reads_inv = rw.reads.iter().all(|r| !loop_writes.has(r.file, r.idx));
+                        let unique_def = (0..n).all(|u| {
+                            !in_loop[u] || u == cur || !rws[u].write_mask.intersects(&rw.write_mask)
+                        });
+                        let not_live_in = rw
+                            .writes
+                            .iter()
+                            .all(|r| !live_in[header].has(r.file, r.idx));
+                        let exec_ok = !is_valu(ins) || !loop_writes_exec;
+                        let no_prior_conflict = (header..cur)
+                            .all(|p| !rws[p].is_fence && !dep::regs_conflict(&rws[p], rw));
+                        if reads_inv && unique_def && not_live_in && exec_ok && no_prior_conflict {
+                            let trial = move_item(items, cur_pos, insert_pos);
+                            if is_verified_clean(&trial, target) {
+                                *items = trial;
+                                stats.licm_ops_hoisted += 1;
+                                stats.cross_block_ops_moved += 1;
+                                hoisted = true;
+                                any_changed = true;
+                                break 'loops;
+                            }
+                        }
+                    }
+                    if cur + 1 >= n || cfg.preds[cur + 1] != [cur] || cfg.succs[cur] != [cur + 1] {
+                        break;
+                    }
+                    if positions[cur + 1] != cur_pos + 1 {
+                        break;
+                    }
+                    cur += 1;
+                }
+            }
+        }
+        if !hoisted {
+            break;
+        }
+    }
+    Ok(any_changed)
+}
+
+/// Schedules dependency-DAG regions across contiguous single-predecessor fallthrough labels.
+pub(super) fn schedule_linear_superblocks(
+    items: &mut [Item],
+    target: Target,
+    kernarg_ok: bool,
+    stats: &mut WaitOptStats,
+) -> Result<(), String> {
+    if schedule::has_gpr_idx(items) {
+        return Ok(());
+    }
+    let cfg = items_to_flow(items)?;
+    let protected = clause_protected(items);
+    let item_to_instr = schedule::build_item_to_instr(items);
+    let all_rws: Vec<dep::FullRw> = cfg.instrs.iter().map(dep::full_rw).collect();
+    let liveness = pressure::analyze_flow_liveness(&cfg, target);
+    let max_v = liveness.report.peak_live_vgprs;
+    let max_s = liveness.report.peak_live_sgprs;
+
+    let mut pos = 0usize;
+    while pos < items.len() {
+        // Collect a maximal wait/nop-free run of instructions + single-pred fallthrough labels.
+        let mut instr_positions: Vec<usize> = Vec::new();
+        let mut instr_indices: Vec<usize> = Vec::new();
+        let mut saw_label = false;
+        let mut scan = pos;
+        let mut prev_instr: Option<usize> = None;
+
+        while scan < items.len() {
+            if protected.contains(&scan) {
+                break;
+            }
+            match &items[scan] {
+                Item::Label(_) => {
+                    let Some(pi) = prev_instr else {
+                        break;
+                    };
+                    let next_i = pi + 1;
+                    if next_i >= cfg.instrs.len()
+                        || cfg.succs[pi] != [next_i]
+                        || cfg.preds[next_i] != [pi]
+                    {
+                        break;
+                    }
+                    saw_label = true;
+                    scan += 1;
+                }
+                Item::Instr(ins) => {
+                    let idx = item_to_instr[scan].unwrap();
+                    let cls = lookup_op(&ins.mnemonic, ins.has_lds_mod()).map(|s| s.class);
+                    if all_rws[idx].is_fence
+                        || matches!(
+                            ins.mnemonic.as_str(),
+                            "s_waitcnt" | "s_nop" | "s_code_end" | "s_clause"
+                        )
+                        || matches!(
+                            cls,
+                            Some(OpClass::Branch | OpClass::Barrier | OpClass::Endpgm)
+                        )
+                    {
+                        break;
+                    }
+                    if let Some(pi) = prev_instr {
+                        if idx != pi + 1 {
+                            break;
+                        }
+                    }
+                    instr_positions.push(scan);
+                    instr_indices.push(idx);
+                    prev_instr = Some(idx);
+                    scan += 1;
+                }
+            }
+        }
+
+        if saw_label && instr_indices.len() >= 2 {
+            let i_start = instr_indices[0];
+            let i_end = *instr_indices.last().unwrap() + 1;
+            let region_instrs = &cfg.instrs[i_start..i_end];
+            let region_rws = &all_rws[i_start..i_end];
+            let saved_stats = stats.clone();
+            if let Some(order) =
+                schedule::schedule_region(region_instrs, region_rws, target, kernarg_ok, stats)
+            {
+                if pressure::region_peak_within(
+                    liveness.instr_live_out[i_end - 1],
+                    region_rws,
+                    &order,
+                    max_v,
+                    max_s,
+                ) {
+                    let mut trial = items.to_vec();
+                    let mut moved = 0usize;
+                    let mut crossed_label = 0usize;
+                    let mut load_hoist = 0usize;
+                    for (new_i, &old_i) in order.iter().enumerate() {
+                        let dst_pos = instr_positions[new_i];
+                        let src_pos = instr_positions[old_i];
+                        trial[dst_pos] = Item::Instr(cfg.instrs[i_start + old_i].clone());
+                        if new_i != old_i {
+                            moved += 1;
+                            let (lo, hi) = if dst_pos < src_pos {
+                                (dst_pos, src_pos)
+                            } else {
+                                (src_pos, dst_pos)
+                            };
+                            if items[lo..=hi].iter().any(|it| matches!(it, Item::Label(_))) {
+                                crossed_label += 1;
+                            }
+                        }
+                        if old_i > new_i {
+                            let cls = lookup_op(
+                                &cfg.instrs[i_start + old_i].mnemonic,
+                                cfg.instrs[i_start + old_i].has_lds_mod(),
+                            )
+                            .map(|s| s.class);
+                            if schedule::is_load_class(cls) {
+                                load_hoist += old_i - new_i;
+                            }
+                        }
+                    }
+                    if crossed_label > 0 && is_verified_clean(&trial, target) {
+                        items.clone_from_slice(&trial);
+                        stats.scheduled_ops_moved += moved;
+                        stats.load_slots_hoisted += load_hoist;
+                        stats.cross_block_ops_moved += crossed_label;
+                    } else {
+                        *stats = saved_stats;
+                    }
+                } else {
+                    *stats = saved_stats;
+                }
+            }
+        }
+        pos = if scan > pos { scan } else { pos + 1 };
+    }
+    Ok(())
+}
+
+/// Sinks pure VALU/SALU ops before a conditional branch into the single-predecessor arm
+/// where their destination register is live when dead on the sibling arm.
+pub(super) fn sink_pure_ops_into_single_pred_arm(
+    items: &mut Vec<Item>,
+    target: Target,
+    stats: &mut WaitOptStats,
+) -> Result<bool, String> {
+    if schedule::has_gpr_idx(items) {
+        return Ok(false);
+    }
+    let mut any_changed = false;
+    for _round in 0..8 {
+        let cfg = items_to_flow(items)?;
+        let n = cfg.instrs.len();
+        let rws: Vec<dep::FullRw> = cfg.instrs.iter().map(dep::full_rw).collect();
+        let live_in = compute_instr_live_in(&cfg, &rws);
+        let positions = instr_positions(items);
+        let protected = clause_protected(items);
+        let mut sunk = false;
+
+        'branches: for br in 1..n {
+            if !cfg.reachable[br]
+                || !cfg.instrs[br].mnemonic.starts_with("s_cbranch_")
+                || cfg.succs[br].len() != 2
+            {
+                continue;
+            }
+            let s0 = cfg.succs[br][0];
+            let s1 = cfg.succs[br][1];
+            if s0 == s1 || s0 == br || s1 == br {
+                continue;
+            }
+
+            // Walk backward within `br`'s basic block.
+            let mut cur = br;
+            let mut later_writes_exec = false;
+            while cur > 0 {
+                let prev = cur - 1;
+                if positions[prev] + 1 != positions[cur] || protected.contains(&positions[prev]) {
+                    break;
+                }
+                if cfg.succs[prev] != [cur] || cfg.preds[cur] != [prev] {
+                    break;
+                }
+                let ins = &cfg.instrs[prev];
+                let rw = &rws[prev];
+                let cls = lookup_op(&ins.mnemonic, ins.has_lds_mod()).map(|s| s.class);
+                if rw.is_fence
+                    || matches!(
+                        cls,
+                        Some(OpClass::Branch | OpClass::Barrier | OpClass::Endpgm)
+                    )
+                {
+                    break;
+                }
+                if is_pure_movable_op(ins, rw) && (!is_valu(ins) || !later_writes_exec) {
+                    let no_later_conflict =
+                        ((prev + 1)..=br).all(|k| !dep::regs_conflict(rw, &rws[k]));
+                    if no_later_conflict {
+                        let dead_s0 = rw.writes.iter().all(|r| !live_in[s0].has(r.file, r.idx));
+                        let dead_s1 = rw.writes.iter().all(|r| !live_in[s1].has(r.file, r.idx));
+                        let target_arm = if dead_s0 && !dead_s1 && cfg.preds[s1] == [br] {
+                            Some(s1)
+                        } else if dead_s1 && !dead_s0 && cfg.preds[s0] == [br] {
+                            Some(s0)
+                        } else {
+                            None
+                        };
+                        if let Some(arm) = target_arm {
+                            let dst_pos = positions[arm];
+                            let src_pos = positions[prev];
+                            if !protected.contains(&dst_pos) {
+                                let trial = move_item(items, src_pos, dst_pos);
+                                if is_verified_clean(&trial, target) {
+                                    *items = trial;
+                                    stats.cross_block_ops_moved += 1;
+                                    sunk = true;
+                                    any_changed = true;
+                                    break 'branches;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (rw.spec_writes & dep::SPEC_EXEC) != 0 {
+                    later_writes_exec = true;
+                }
+                cur = prev;
+            }
+        }
+        if !sunk {
+            break;
+        }
+    }
+    Ok(any_changed)
+}

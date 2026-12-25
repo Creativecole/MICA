@@ -511,6 +511,7 @@ pub fn verify_binary_equivalence(
         ops_checked: 0,
         dep_edges_checked: 0,
         reordered_ops: 0,
+        cross_block_moves: 0,
         waits_before: 0,
         waits_after: 0,
         nops_before: 0,
@@ -531,10 +532,14 @@ pub fn verify_binary_equivalence(
         agg.ops_checked += rep.ops_checked;
         agg.dep_edges_checked += rep.dep_edges_checked;
         agg.reordered_ops += rep.reordered_ops;
+        agg.cross_block_moves += rep.cross_block_moves;
         agg.waits_before += rep.waits_before;
         agg.waits_after += rep.waits_after;
         agg.nops_before += rep.nops_before;
         agg.nops_after += rep.nops_after;
+    }
+    if agg.cross_block_moves > 0 {
+        agg.scope = "cfg+dependency-dag+cross-block+audit".to_owned();
     }
     Ok(agg)
 }

@@ -63,6 +63,55 @@ impl IndepRegMask {
             | (self.s[1] & other.s[1]))
             != 0
     }
+
+    #[inline]
+    pub(super) fn union_with(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        for (a, b) in self.v.iter_mut().zip(&other.v) {
+            let next = *a | *b;
+            changed |= next != *a;
+            *a = next;
+        }
+        for (a, b) in self.a.iter_mut().zip(&other.a) {
+            let next = *a | *b;
+            changed |= next != *a;
+            *a = next;
+        }
+        for (a, b) in self.s.iter_mut().zip(&other.s) {
+            let next = *a | *b;
+            changed |= next != *a;
+            *a = next;
+        }
+        changed
+    }
+
+    #[inline]
+    pub(super) fn subtract(&mut self, other: &Self) {
+        for (a, b) in self.v.iter_mut().zip(&other.v) {
+            *a &= !*b;
+        }
+        for (a, b) in self.a.iter_mut().zip(&other.a) {
+            *a &= !*b;
+        }
+        for (a, b) in self.s.iter_mut().zip(&other.s) {
+            *a &= !*b;
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        (self.v[0]
+            | self.v[1]
+            | self.v[2]
+            | self.v[3]
+            | self.a[0]
+            | self.a[1]
+            | self.a[2]
+            | self.a[3]
+            | self.s[0]
+            | self.s[1])
+            == 0
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

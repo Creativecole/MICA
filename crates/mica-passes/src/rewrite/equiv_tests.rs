@@ -209,3 +209,335 @@ fn validates_sunk_wait_after_conditional_branch() {
         "moving wait into the non-consuming arm must fail wait verification"
     );
 }
+
+#[test]
+fn cross_block_licm_superblock_and_branch_sink_roundtrip() {
+    let licm_orig = r#"
+        s_mov_b32 s8, 4
+        s_mov_b32 s9, 100
+        .Lloop:
+        v_lshlrev_b32 v5, 2, v0
+        v_add_u32 v6, s9, v5
+        buffer_load_dword v7, v6, s[4:7], 0 offen
+        s_waitcnt vmcnt(0)
+        s_sub_u32 s8, s8, 1
+        s_cmp_lg_u32 s8, 0
+        s_cbranch_scc1 .Lloop
+        s_endpgm
+    "#;
+    let opt = crate::rewrite::optimize_binary_asm(licm_orig, Target::Gfx942).unwrap();
+    assert!(
+        opt.stats.licm_ops_hoisted >= 2,
+        "expected chained LICM hoist, got {:?}",
+        opt.stats
+    );
+    let rep = verify_asm_equivalence(licm_orig, &opt.assembly, Target::Gfx942)
+        .expect("chained LICM rewrite must verify independently");
+    assert!(rep.cross_block_moves >= 2);
+    assert_eq!(rep.scope, "cfg+dependency-dag+cross-block+audit");
+
+    let superblock_orig = r#"
+        v_add_u32 v1, v0, 1
+        .Lfall:
+        buffer_load_dword v2, v0, s[4:7], 0 offen
+        s_waitcnt vmcnt(0)
+        v_add_u32 v3, v2, v1
+        s_endpgm
+    "#;
+    let sb_opt = crate::rewrite::optimize_binary_asm(superblock_orig, Target::Gfx942).unwrap();
+    verify_asm_equivalence(superblock_orig, &sb_opt.assembly, Target::Gfx942)
+        .expect("linear superblock schedule across fallthrough label must verify");
+
+    let sink_orig = r#"
+        v_add_u32 v3, v0, 7
+        s_cmp_eq_u32 s4, 0
+        s_cbranch_scc1 .Lcold
+        v_add_u32 v4, v3, 1
+        s_branch .Ldone
+        .Lcold:
+        v_mov_b32 v4, v0
+        .Ldone:
+        s_endpgm
+    "#;
+    let sink_opt = crate::rewrite::optimize_binary_asm(sink_orig, Target::Gfx942).unwrap();
+    assert!(sink_opt.stats.cross_block_ops_moved >= 1);
+    let srep = verify_asm_equivalence(sink_orig, &sink_opt.assembly, Target::Gfx942)
+        .expect("branch sink into sole consuming arm must verify");
+    assert!(srep.cross_block_moves >= 1);
+}
+
+#[test]
+fn cross_block_verifier_rejects_illegal_moves() {
+    // 1. Hoisting a loop-variant op (reads s8 modified inside loop).
+    let loop_var_orig = r#"
+        s_mov_b32 s8, 4
+        .Lloop:
+        v_add_u32 v5, s8, v0
+        s_sub_u32 s8, s8, 1
+        s_cmp_lg_u32 s8, 0
+        s_cbranch_scc1 .Lloop
+        s_endpgm
+    "#;
+    let loop_var_bad = r#"
+        s_mov_b32 s8, 4
+        v_add_u32 v5, s8, v0
+        .Lloop:
+        s_sub_u32 s8, s8, 1
+        s_cmp_lg_u32 s8, 0
+        s_cbranch_scc1 .Lloop
+        s_endpgm
+    "#;
+    assert!(verify_asm_equivalence(loop_var_orig, loop_var_bad, Target::Gfx942).is_err());
+
+    // 2. Hoisting a memory load out of a loop.
+    let mem_orig = r#"
+        s_mov_b32 s8, 4
+        .Lloop:
+        buffer_load_dword v5, v0, s[4:7], 0 offen
+        s_waitcnt vmcnt(0)
+        s_sub_u32 s8, s8, 1
+        s_cmp_lg_u32 s8, 0
+        s_cbranch_scc1 .Lloop
+        s_endpgm
+    "#;
+    let mem_bad = r#"
+        s_mov_b32 s8, 4
+        buffer_load_dword v5, v0, s[4:7], 0 offen
+        .Lloop:
+        s_waitcnt vmcnt(0)
+        s_sub_u32 s8, s8, 1
+        s_cmp_lg_u32 s8, 0
+        s_cbranch_scc1 .Lloop
+        s_endpgm
+    "#;
+    assert!(verify_asm_equivalence(mem_orig, mem_bad, Target::Gfx942).is_err());
+
+    // 3. Hoisting an op whose dst is live-in / read before def in the loop.
+    let livein_orig = r#"
+        s_mov_b32 s8, 4
+        v_mov_b32 v5, 1
+        .Lloop:
+        v_add_u32 v6, v5, v0
+        v_mov_b32 v5, 2
+        s_sub_u32 s8, s8, 1
+        s_cmp_lg_u32 s8, 0
+        s_cbranch_scc1 .Lloop
+        s_endpgm
+    "#;
+    let livein_bad = r#"
+        s_mov_b32 s8, 4
+        v_mov_b32 v5, 1
+        v_mov_b32 v5, 2
+        .Lloop:
+        v_add_u32 v6, v5, v0
+        s_sub_u32 s8, s8, 1
+        s_cmp_lg_u32 s8, 0
+        s_cbranch_scc1 .Lloop
+        s_endpgm
+    "#;
+    assert!(verify_asm_equivalence(livein_orig, livein_bad, Target::Gfx942).is_err());
+
+    // 4. Sinking an op whose dst IS live on the sibling arm.
+    let sink_orig = r#"
+        v_add_u32 v3, v0, 7
+        s_cmp_eq_u32 s4, 0
+        s_cbranch_scc1 .Lcold
+        v_add_u32 v4, v3, 1
+        s_branch .Ldone
+        .Lcold:
+        v_add_u32 v4, v3, 2
+        .Ldone:
+        s_endpgm
+    "#;
+    let sink_bad = r#"
+        s_cmp_eq_u32 s4, 0
+        s_cbranch_scc1 .Lcold
+        v_add_u32 v3, v0, 7
+        v_add_u32 v4, v3, 1
+        s_branch .Ldone
+        .Lcold:
+        v_add_u32 v4, v3, 2
+        .Ldone:
+        s_endpgm
+    "#;
+    assert!(verify_asm_equivalence(sink_orig, sink_bad, Target::Gfx942).is_err());
+
+    // 5. Moving an op across a barrier.
+    let bar_orig = r#"
+        v_add_u32 v3, v0, 7
+        s_barrier
+        v_add_u32 v4, v3, 1
+        s_endpgm
+    "#;
+    let bar_bad = r#"
+        s_barrier
+        v_add_u32 v3, v0, 7
+        v_add_u32 v4, v3, 1
+        s_endpgm
+    "#;
+    assert!(verify_asm_equivalence(bar_orig, bar_bad, Target::Gfx942).is_err());
+
+    // 6. Hoisting across an opaque s_waitcnt expcnt(0) fence.
+    let fence_orig = r#"
+        s_mov_b32 s8, 4
+        .Lloop:
+        s_waitcnt expcnt(0)
+        v_add_u32 v5, v0, 3
+        v_add_u32 v6, v5, 1
+        s_sub_u32 s8, s8, 1
+        s_cmp_lg_u32 s8, 0
+        s_cbranch_scc1 .Lloop
+        s_endpgm
+    "#;
+    let fence_bad = r#"
+        s_mov_b32 s8, 4
+        v_add_u32 v5, v0, 3
+        .Lloop:
+        s_waitcnt expcnt(0)
+        v_add_u32 v6, v5, 1
+        s_sub_u32 s8, s8, 1
+        s_cmp_lg_u32 s8, 0
+        s_cbranch_scc1 .Lloop
+        s_endpgm
+    "#;
+    assert!(verify_asm_equivalence(fence_orig, fence_bad, Target::Gfx942).is_err());
+
+    // 7. Hoisting into a barrier-ending preheader.
+    let bar_pre_orig = r#"
+        s_mov_b32 s8, 4
+        s_barrier
+        .Lloop:
+        v_add_u32 v5, v0, 3
+        v_add_u32 v6, v5, 1
+        s_sub_u32 s8, s8, 1
+        s_cmp_lg_u32 s8, 0
+        s_cbranch_scc1 .Lloop
+        s_endpgm
+    "#;
+    let bar_pre_bad = r#"
+        s_mov_b32 s8, 4
+        v_add_u32 v5, v0, 3
+        s_barrier
+        .Lloop:
+        v_add_u32 v6, v5, 1
+        s_sub_u32 s8, s8, 1
+        s_cmp_lg_u32 s8, 0
+        s_cbranch_scc1 .Lloop
+        s_endpgm
+    "#;
+    assert!(verify_asm_equivalence(bar_pre_orig, bar_pre_bad, Target::Gfx942).is_err());
+}
+
+#[test]
+fn cross_block_verifier_tracks_sink_and_move_in_same_block() {
+    // `.Larm` receives sunk `v3` at index 0 and sinks its own pure op `v9` into `.Ldeep`,
+    // exercising `adj_orig` insertion and removal across the same block.
+    let orig = r#"
+        v_add_u32 v3, v0, 7
+        s_cmp_eq_u32 s4, 0
+        s_cbranch_scc1 .Lskip
+        .Larm:
+        v_add_u32 v9, v1, 2
+        v_add_u32 v4, v3, 1
+        s_cmp_eq_u32 s5, 0
+        s_cbranch_scc1 .Ldeep
+        s_branch .Ldone
+        .Ldeep:
+        v_add_u32 v10, v9, 4
+        s_branch .Ldone
+        .Lskip:
+        v_mov_b32 v4, 0
+        .Ldone:
+        s_endpgm
+    "#;
+    let cand = r#"
+        s_cmp_eq_u32 s4, 0
+        s_cbranch_scc1 .Lskip
+        .Larm:
+        v_add_u32 v3, v0, 7
+        v_add_u32 v4, v3, 1
+        s_cmp_eq_u32 s5, 0
+        s_cbranch_scc1 .Ldeep
+        s_branch .Ldone
+        .Ldeep:
+        v_add_u32 v9, v1, 2
+        v_add_u32 v10, v9, 4
+        s_branch .Ldone
+        .Lskip:
+        v_mov_b32 v4, 0
+        .Ldone:
+        s_endpgm
+    "#;
+    let rep = verify_asm_equivalence(orig, cand, Target::Gfx942).expect("sink+sink in same block");
+    assert!(rep.verified);
+    assert_eq!(rep.cross_block_moves, 2);
+    assert_eq!(rep.scope, "cfg+dependency-dag+cross-block+audit");
+}
+
+#[test]
+fn cross_block_verifier_handles_multi_hop_branch_sink() {
+    let orig = r#"
+        v_mul_f32 v3, v0, s4
+        s_cmp_eq_u32 s5, 0
+        s_cbranch_scc1 .Lexit
+        s_cmp_eq_u32 s6, 0
+        s_cbranch_scc1 .Lexit
+        v_add_f32 v7, v3, v1
+        s_branch .Ldone
+        .Lexit:
+        v_mov_b32 v7, 0
+        .Ldone:
+        s_endpgm
+    "#;
+    let cand_ok = r#"
+        s_cmp_eq_u32 s5, 0
+        s_cbranch_scc1 .Lexit
+        s_cmp_eq_u32 s6, 0
+        s_cbranch_scc1 .Lexit
+        v_mul_f32 v3, v0, s4
+        v_add_f32 v7, v3, v1
+        s_branch .Ldone
+        .Lexit:
+        v_mov_b32 v7, 0
+        .Ldone:
+        s_endpgm
+    "#;
+    let rep = verify_asm_equivalence(orig, cand_ok, Target::Gfx942).expect("2-hop sink");
+    assert!(rep.verified);
+    assert_eq!(rep.cross_block_moves, 1);
+
+    // Negative: v3 is live on the intermediate branch's sibling exit.
+    let orig_live = r#"
+        v_mul_f32 v3, v0, s4
+        s_cmp_eq_u32 s5, 0
+        s_cbranch_scc1 .Lexit1
+        s_cmp_eq_u32 s6, 0
+        s_cbranch_scc1 .Lexit2
+        v_add_f32 v7, v3, v1
+        s_branch .Ldone
+        .Lexit1:
+        v_mov_b32 v7, 0
+        s_branch .Ldone
+        .Lexit2:
+        v_mov_b32 v7, v3
+        .Ldone:
+        s_endpgm
+    "#;
+    let cand_bad = r#"
+        s_cmp_eq_u32 s5, 0
+        s_cbranch_scc1 .Lexit1
+        s_cmp_eq_u32 s6, 0
+        s_cbranch_scc1 .Lexit2
+        v_mul_f32 v3, v0, s4
+        v_add_f32 v7, v3, v1
+        s_branch .Ldone
+        .Lexit1:
+        v_mov_b32 v7, 0
+        s_branch .Ldone
+        .Lexit2:
+        v_mov_b32 v7, v3
+        .Ldone:
+        s_endpgm
+    "#;
+    assert!(verify_asm_equivalence(orig_live, cand_bad, Target::Gfx942).is_err());
+}

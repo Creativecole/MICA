@@ -152,6 +152,8 @@ class BinaryOptResult(WaitOptResult):
     branch_waits_moved: int
     load_slots_hoisted: int
     scheduled_ops_moved: int
+    cross_block_ops_moved: int
+    licm_ops_hoisted: int
     hazard_slots_filled: int
     waits_relaxed: int
     alias_queries: int
