@@ -1,4 +1,5 @@
 use super::*;
+use crate::{hazards::audit_asm_hazards_for_target, waitcnt::verify_asm_waits};
 
 #[test]
 fn sinks_waitcnt_past_independent_alu_and_cross_queue_ops() {
@@ -170,7 +171,7 @@ fn alias_analysis_proves_kernarg_scratch_and_disjoint_offsets() {
     );
     assert!(res.stats.no_alias_proven >= 1);
 
-    // Disjoint LDS offsets on same base register prove NoAlias; overlapping offsets MayAlias.
+    // Distinct offsets can still overlap across lanes.
     let parsed = parse_asm(
         "ds_read_b32 v1, v0 offset:0\n\
          ds_write_b32 v0, v2 offset:64\n\
@@ -187,7 +188,7 @@ fn alias_analysis_proves_kernarg_scratch_and_disjoint_offsets() {
     let mems = alias::analyze_block_memory(&instrs, true);
     assert_eq!(
         alias::may_alias(mems[0].as_ref().unwrap(), mems[1].as_ref().unwrap()),
-        alias::AliasResult::NoAlias
+        alias::AliasResult::MayAlias
     );
     assert_eq!(
         alias::may_alias(mems[1].as_ref().unwrap(), mems[2].as_ref().unwrap()),
@@ -336,4 +337,70 @@ fn s_clause_bundle_is_preserved_while_surrounding_code_optimizes() {
     assert_eq!(lines[idx + 2], "buffer_load_dword v2, v0, s[8:11], 0 offen");
     assert!(res.stats.nops_removed >= 1, "{:?}", res.stats);
     equiv::verify_asm_equivalence(asm, &res.assembly, Target::Gfx942).unwrap();
+}
+
+#[test]
+fn fallthrough_and_loop_edges_preserve_war_drains() {
+    for (issue, counter, write) in [
+        ("ds_read_b32 v1, v0", "lgkmcnt", "ds_write_b32 v0, v2"),
+        (
+            "buffer_load_dword v1, v0, s[4:7], 0 offen",
+            "vmcnt",
+            "buffer_store_dword v2, v0, s[4:7], 0 offen",
+        ),
+    ] {
+        let second = issue.replace("v1", "v3");
+        let asm = format!("{issue}\n{second}\ns_waitcnt {counter}(0)\n.Lnext:\n{write}\ns_waitcnt {counter}(0)\ns_cbranch_scc1 .Lnext\ns_endpgm");
+        for target in [Target::Gfx942, Target::Gfx950] {
+            let opt = optimize_binary_asm(&asm, target).unwrap();
+            assert!(opt
+                .assembly
+                .split_once(write)
+                .unwrap()
+                .0
+                .contains(&format!("{counter}(0)")));
+            equiv::verify_asm_equivalence(&asm, &opt.assembly, target).unwrap();
+            let bad = asm.replacen(&format!("s_waitcnt {counter}(0)"), "", 1);
+            assert!(equiv::verify_asm_equivalence(&asm, &bad, target).is_err());
+        }
+    }
+}
+
+#[test]
+fn capped_age_requires_an_explicit_non_maximal_wait() {
+    let prefix = format!(
+        "buffer_load_dword v38, s[12:15], 0 offen lds\n{}",
+        "buffer_load_dword v2, v0, s[4:7], 0 offen\n".repeat(65)
+    );
+    for count in [63, 16, 0] {
+        let asm = format!("{prefix}s_waitcnt vmcnt({count})\ns_barrier\ns_endpgm");
+        let flow = flow::flow(&asm).unwrap();
+        let target = Target::Gfx942;
+        assert_eq!(verify_flow_waits(&flow, target).is_empty(), count != 63);
+        assert_eq!(verify_flow_waits_clean(&flow, target), count != 63);
+    }
+}
+
+#[test]
+fn loop_waits_move_only_across_producer_free_paths() {
+    let load = "buffer_load_dword v1, v0, s[4:7], 0 offen";
+    let use_value = "v_add_f32 v2, v1, v3";
+    let wait = "s_waitcnt vmcnt(0)";
+    let invariant = format!("{load}\n.Lhead:\ns_add_u32 s9, s9, 1\n{wait}\n{use_value}\ns_cbranch_scc1 .Lhead\ns_endpgm");
+    let exit = format!("s_mov_b32 s9, 0\n.Lhead:\n{load}\ns_add_u32 s9, s9, 1\n{wait}\ns_cbranch_scc1 .Lhead\n{use_value}\ns_endpgm");
+    for target in [Target::Gfx942, Target::Gfx950] {
+        for (body, hoist) in [(&invariant, true), (&exit, false)] {
+            let out = optimize_binary_asm(body, target).unwrap();
+            equiv::verify_asm_equivalence(body, &out.assembly, target).unwrap();
+            let position = out.assembly.find(wait).unwrap();
+            let boundary = if hoist { ".Lhead:" } else { "s_cbranch_scc1" };
+            assert_eq!(
+                position < out.assembly.find(boundary).unwrap(),
+                hoist,
+                "{}",
+                out.assembly
+            );
+            assert!(position < out.assembly.find(use_value).unwrap());
+        }
+    }
 }

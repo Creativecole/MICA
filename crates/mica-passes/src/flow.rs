@@ -11,6 +11,117 @@ pub(crate) struct Flow {
     pub reachable: Vec<bool>,
 }
 
+/// Maximal straight-line basic block inside a `Flow` (`start..end` with linear interior edges).
+#[derive(Clone, Debug)]
+pub(crate) struct BasicBlock {
+    pub start: usize,
+    pub end: usize,
+    pub preds: Vec<usize>,
+    pub succs: Vec<usize>,
+    pub reachable: bool,
+}
+
+/// Compressed basic-block CFG and reverse-postorder traversal derived from a `Flow`.
+pub(crate) struct BlockCfg {
+    pub blocks: Vec<BasicBlock>,
+    pub rpo: Vec<usize>,
+}
+
+impl Flow {
+    /// Compresses instruction-level `Flow` edges into basic blocks and computes RPO order.
+    pub(crate) fn block_cfg(&self) -> BlockCfg {
+        let n = self.instrs.len();
+        if n == 0 {
+            return BlockCfg {
+                blocks: Vec::new(),
+                rpo: Vec::new(),
+            };
+        }
+
+        let mut starts = Vec::with_capacity((n / 8).max(4));
+        starts.push(0usize);
+        for i in 1..n {
+            let linear_from_prev = self.preds[i].len() == 1
+                && self.preds[i][0] == i - 1
+                && self.succs[i - 1].len() == 1
+                && self.succs[i - 1][0] == i;
+            if !linear_from_prev {
+                starts.push(i);
+            }
+        }
+
+        let nb = starts.len();
+        let mut instr_to_block = vec![0usize; n];
+        let mut blocks = Vec::with_capacity(nb);
+        for (bid, &start) in starts.iter().enumerate() {
+            let end = starts.get(bid + 1).copied().unwrap_or(n);
+            for slot in &mut instr_to_block[start..end] {
+                *slot = bid;
+            }
+            blocks.push(BasicBlock {
+                start,
+                end,
+                preds: Vec::new(),
+                succs: Vec::new(),
+                reachable: self.reachable[start],
+            });
+        }
+
+        for block in &mut blocks {
+            let start = block.start;
+            let last = block.end - 1;
+            let mut bpreds = Vec::with_capacity(self.preds[start].len());
+            for &p in &self.preds[start] {
+                if self.reachable[p] {
+                    let pb = instr_to_block[p];
+                    if !bpreds.contains(&pb) {
+                        bpreds.push(pb);
+                    }
+                }
+            }
+            let mut bsuccs = Vec::with_capacity(self.succs[last].len());
+            for &s in &self.succs[last] {
+                if self.reachable[s] {
+                    let sb = instr_to_block[s];
+                    if !bsuccs.contains(&sb) {
+                        bsuccs.push(sb);
+                    }
+                }
+            }
+            block.preds = bpreds;
+            block.succs = bsuccs;
+        }
+
+        // Iterative DFS from entry block 0 to compute reverse postorder (RPO).
+        let mut visited = vec![false; nb];
+        let mut postorder = Vec::with_capacity(nb);
+        if blocks[0].reachable {
+            let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+            visited[0] = true;
+            while let Some((b, next_idx)) = stack.last_mut() {
+                let bid = *b;
+                if *next_idx < blocks[bid].succs.len() {
+                    let succ = blocks[bid].succs[*next_idx];
+                    *next_idx += 1;
+                    if !visited[succ] {
+                        visited[succ] = true;
+                        stack.push((succ, 0));
+                    }
+                } else {
+                    postorder.push(bid);
+                    stack.pop();
+                }
+            }
+        }
+        postorder.reverse();
+
+        BlockCfg {
+            blocks,
+            rpo: postorder,
+        }
+    }
+}
+
 pub(crate) fn flow(text: &str) -> Result<Flow, String> {
     let parsed = parse_asm(text).map_err(|e| e.to_string())?;
     flow_from_items(&parsed)
@@ -30,6 +141,13 @@ pub(crate) fn flow_from_items(items: &[AsmItem]) -> Result<Flow, String> {
             _ => {}
         }
     }
+    flow_from_instructions(instrs, labels)
+}
+
+pub(crate) fn flow_from_instructions(
+    instrs: Vec<ParsedInstruction>,
+    labels: HashMap<String, usize>,
+) -> Result<Flow, String> {
     let n = instrs.len();
     let mut preds = vec![vec![]; n];
     let mut succs = vec![vec![]; n];

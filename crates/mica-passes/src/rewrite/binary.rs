@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 
-use crate::{hazards::HazardModel, waitcnt::analyze_asm_queues};
+use crate::{
+    hazards::HazardModel,
+    waitcnt::{analyze_asm_queues_fast, verify_flow_waits_clean_with_cfg},
+};
 use mica_isa::{asm::ParsedOperand, OpClass};
 
 use super::*;
@@ -36,11 +39,88 @@ fn wait_has_pending_side_effect(
         return true;
     }
     if lgkm.is_some()
-        && (st.lgkm_saturated || st.lgkm.iter().any(|op| op.class == OpClass::DsWrite))
+        && (st.lgkm_saturated
+            || st
+                .lgkm
+                .iter()
+                .any(|op| matches!(op.class, OpClass::DsWrite | OpClass::Smem)))
     {
         return true;
     }
     false
+}
+
+/// Computes backward CFG reachability of LDS WAR hazards (`DsWrite | VmemLdsDma | Barrier`
+/// before `lgkmcnt(0)`) and VMEM WAR hazards (`VmemStore | ScratchStore | Barrier` before
+/// `vmcnt(0)`) starting at each instruction, or just after it for wait relaxation.
+fn compute_war_reachability(
+    f: &crate::flow::Flow,
+    include_current: bool,
+) -> (Vec<bool>, Vec<bool>) {
+    let n = f.instrs.len();
+    let mut lds_gen = vec![false; n];
+    let mut lds_kill = vec![false; n];
+    let mut vm_gen = vec![false; n];
+    let mut vm_kill = vec![false; n];
+
+    for (i, ins) in f.instrs.iter().enumerate() {
+        if ins.mnemonic == "s_waitcnt" {
+            let (w_vm, w_lgkm, _) = ins.wait_counts();
+            if w_lgkm == Some(0) {
+                lds_kill[i] = true;
+            }
+            if w_vm == Some(0) {
+                vm_kill[i] = true;
+            }
+            continue;
+        }
+        match lookup_op(&ins.mnemonic, ins.has_lds_mod()).map(|s| s.class) {
+            Some(OpClass::Barrier) => {
+                lds_gen[i] = true;
+                vm_gen[i] = true;
+            }
+            Some(OpClass::DsWrite | OpClass::VmemLdsDma) => {
+                lds_gen[i] = true;
+            }
+            Some(OpClass::VmemStore | OpClass::ScratchStore) => {
+                vm_gen[i] = true;
+            }
+            _ => {}
+        }
+    }
+
+    // `after[i]` = hazard reachable along some path starting from a successor of `i`.
+    // `at[i]` = hazard reachable starting at `i` itself.
+    let mut lds_after = vec![false; n];
+    let mut lds_at = lds_gen.clone();
+    let mut vm_after = vec![false; n];
+    let mut vm_at = vm_gen.clone();
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in (0..n).rev() {
+            if !f.reachable[i] {
+                continue;
+            }
+            let la = f.succs[i].iter().any(|&s| f.reachable[s] && lds_at[s]);
+            let lat = lds_gen[i] || (!lds_kill[i] && la);
+            let va = f.succs[i].iter().any(|&s| f.reachable[s] && vm_at[s]);
+            let vat = vm_gen[i] || (!vm_kill[i] && va);
+            if la != lds_after[i] || lat != lds_at[i] || va != vm_after[i] || vat != vm_at[i] {
+                lds_after[i] = la;
+                lds_at[i] = lat;
+                vm_after[i] = va;
+                vm_at[i] = vat;
+                changed = true;
+            }
+        }
+    }
+    if include_current {
+        (lds_at, vm_at)
+    } else {
+        (lds_after, vm_after)
+    }
 }
 
 /// Relaxes over-conservative explicit `vmcnt(v)` / `lgkmcnt(l)` waits to the largest count
@@ -51,7 +131,9 @@ pub(super) fn relax_waits_in_blocks(
     stats: &mut WaitOptStats,
 ) -> Result<bool, String> {
     let f = items_to_flow(items)?;
-    let in_q = analyze_asm_queues(&f, target)?;
+    let bcfg = f.block_cfg();
+    let in_q = analyze_asm_queues_fast(&f, target)?;
+    let (lds_war_after, vm_war_after) = compute_war_reachability(&f, false);
     let mut fast_meta = crate::waitcnt::precompute_fast_wait_meta(&f);
     let protected = clause_protected(items);
     let max_vm = target.spec().max_vmcnt.min(14);
@@ -66,40 +148,6 @@ pub(super) fn relax_waits_in_blocks(
             instr_idx += 1;
         }
     }
-    let has_later_lds_hazard = |slice: &[Item]| -> bool {
-        for it in slice {
-            let Item::Instr(next) = it else { break };
-            if next.mnemonic == "s_waitcnt" {
-                if let Some((_, Some(0))) = explicit_vm_lgkm_wait(next) {
-                    return false;
-                }
-            }
-            let spec = lookup_op(&next.mnemonic, next.has_lds_mod());
-            match spec.map(|s| s.class) {
-                Some(OpClass::Barrier | OpClass::Branch | OpClass::Endpgm) => return true,
-                Some(OpClass::DsWrite | OpClass::VmemLdsDma) => return true,
-                _ => {}
-            }
-        }
-        false
-    };
-    let has_later_vm_store = |slice: &[Item]| -> bool {
-        for it in slice {
-            let Item::Instr(next) = it else { break };
-            if next.mnemonic == "s_waitcnt" {
-                if let Some((Some(0), _)) = explicit_vm_lgkm_wait(next) {
-                    return false;
-                }
-            }
-            let spec = lookup_op(&next.mnemonic, next.has_lds_mod());
-            match spec.map(|s| s.class) {
-                Some(OpClass::Barrier | OpClass::Branch | OpClass::Endpgm) => return true,
-                Some(OpClass::VmemStore | OpClass::ScratchStore) => return true,
-                _ => {}
-            }
-        }
-        false
-    };
 
     for pos in 0..items.len() {
         let Some(cur) = item_to_instr[pos] else {
@@ -118,7 +166,8 @@ pub(super) fn relax_waits_in_blocks(
         let mut best_vm = vm;
         let mut best_lgkm = lgkm;
 
-        // Only relax `vmcnt` when no store or LDS DMA is in flight and no store follows a pending load.
+        // Only relax `vmcnt` when no store or LDS DMA is in flight and no store/barrier is
+        // reachable along any CFG path before the next `vmcnt(0)` drain.
         if let Some(v) = vm {
             let side_fx = st.vm.iter().any(|op| {
                 matches!(
@@ -126,8 +175,11 @@ pub(super) fn relax_waits_in_blocks(
                     OpClass::VmemLdsDma | OpClass::VmemStore | OpClass::ScratchStore
                 )
             });
-            let war_risk = st.vm.iter().any(|op| op.class == OpClass::VmemLoad)
-                && has_later_vm_store(&items[pos + 1..]);
+            let war_risk = st
+                .vm
+                .iter()
+                .any(|op| matches!(op.class, OpClass::VmemLoad | OpClass::ScratchLoad))
+                && vm_war_after[cur];
             if !st.vm_saturated && !side_fx && !war_risk && st.vm.len() > usize::from(v) + 1 {
                 let top = (st.vm.len() - 1).min(usize::from(max_vm)) as u8;
                 let mut lo = v;
@@ -136,7 +188,7 @@ pub(super) fn relax_waits_in_blocks(
                     let mid = lo + (hi - lo).div_ceil(2);
                     fast_meta[cur].wait_vm = Some(mid);
                     fast_meta[cur].wait_lgkm = best_lgkm;
-                    if crate::waitcnt::verify_flow_waits_clean_with_meta(&f, &fast_meta, target) {
+                    if verify_flow_waits_clean_with_cfg(&bcfg, &fast_meta, target) {
                         lo = mid;
                     } else {
                         hi = mid - 1;
@@ -152,14 +204,14 @@ pub(super) fn relax_waits_in_blocks(
         }
 
         // Only relax `lgkmcnt` when no unordered SMEM/Clock or DsWrite is in flight, and no
-        // barrier/DsWrite/LDS DMA can overwrite LDS before an in-flight DsRead completes (WAR).
+        // barrier/DsWrite/LDS DMA is reachable before the next `lgkmcnt(0)` drain.
         if let Some(l) = lgkm {
             let side_fx = st
                 .lgkm
                 .iter()
                 .any(|op| matches!(op.class, OpClass::Smem | OpClass::Clock | OpClass::DsWrite));
-            let war_risk = st.lgkm.iter().any(|op| op.class == OpClass::DsRead)
-                && has_later_lds_hazard(&items[pos + 1..]);
+            let war_risk =
+                st.lgkm.iter().any(|op| op.class == OpClass::DsRead) && lds_war_after[cur];
             if !st.lgkm_saturated && !side_fx && !war_risk && st.lgkm.len() > usize::from(l) + 1 {
                 let top = (st.lgkm.len() - 1).min(usize::from(max_lgkm)) as u8;
                 let mut lo = l;
@@ -168,7 +220,7 @@ pub(super) fn relax_waits_in_blocks(
                     let mid = lo + (hi - lo).div_ceil(2);
                     fast_meta[cur].wait_vm = best_vm;
                     fast_meta[cur].wait_lgkm = Some(mid);
-                    if crate::waitcnt::verify_flow_waits_clean_with_meta(&f, &fast_meta, target) {
+                    if verify_flow_waits_clean_with_cfg(&bcfg, &fast_meta, target) {
                         lo = mid;
                     } else {
                         hi = mid - 1;
@@ -199,7 +251,7 @@ pub(super) fn move_across_branches(
     stats: &mut WaitOptStats,
 ) -> Result<bool, String> {
     let cfg = items_to_flow(items)?;
-    let in_q = analyze_asm_queues(&cfg, target)?;
+    let in_q = analyze_asm_queues_fast(&cfg, target)?;
     let protected = clause_protected(items);
 
     let mut positions = Vec::with_capacity(cfg.instrs.len());
@@ -310,8 +362,10 @@ pub(super) fn move_across_branches(
         return Ok(false);
     }
 
-    // Pass 3: conditional s_cbranch_* where neither arm starts with a covering wait or s_endpgm,
-    // yet only one arm actually consumes the awaited register(s) (verified by full CFG wait+hazard check).
+    // Pass 3: conditional s_cbranch_* (including loop-latch backedges!) where one single-pred arm
+    // consumes the awaited register(s) while the alternate arm (e.g. loop backedge or cold path)
+    // does not need the wait, verified by full CFG wait+hazard check.
+    let (lds_at, vm_at) = compute_war_reachability(&cfg, true);
     let build_single_arm_trial = |remove_pos: usize, insert_before: usize| -> Vec<Item> {
         let wait_item = items[remove_pos].clone();
         let mut trial = Vec::with_capacity(items.len());
@@ -345,21 +399,35 @@ pub(super) fn move_across_branches(
         };
         let s0 = cfg.succs[src][0];
         let s1 = cfg.succs[src][1];
-        if s0 <= src || s1 <= src || cfg.preds[s0] != [src] || cfg.preds[s1] != [src] {
+        if s0 == src || s1 == src {
             continue;
         }
-        if wait_has_pending_side_effect(&in_q[src - 1], wait_spec.0, wait_spec.1) {
+        let st_before = &in_q[src - 1];
+        if wait_has_pending_side_effect(st_before, wait_spec.0, wait_spec.1) {
             continue;
         }
+        // The chosen arm still starts with the wait. Only the bypass must
+        // be free of conflicting writes, including those after reconvergence.
+        let needs_vm = wait_spec.0.is_some()
+            && st_before
+                .vm
+                .iter()
+                .any(|op| matches!(op.class, OpClass::VmemLoad | OpClass::ScratchLoad));
+        let needs_lds =
+            wait_spec.1.is_some() && st_before.lgkm.iter().any(|op| op.class == OpClass::DsRead);
+        let safe_bypass = |arm: usize| !(needs_vm && vm_at[arm] || needs_lds && lds_at[arm]);
+
         let p0 = positions[s0];
         let p1 = positions[s1];
-        let t0 = if !protected.contains(&p0) {
+        let s0_single = cfg.preds[s0] == [src] && !protected.contains(&p0);
+        let s1_single = cfg.preds[s1] == [src] && !protected.contains(&p1);
+        let t0 = if s0_single && s0 != src - 1 && safe_bypass(s1) {
             let trial = build_single_arm_trial(i - 1, p0);
             is_verified_clean(&trial, target).then_some(trial)
         } else {
             None
         };
-        let t1 = if !protected.contains(&p1) {
+        let t1 = if s1_single && s1 != src - 1 && safe_bypass(s0) {
             let trial = build_single_arm_trial(i - 1, p1);
             is_verified_clean(&trial, target).then_some(trial)
         } else {
@@ -372,6 +440,127 @@ pub(super) fn move_across_branches(
                 return Ok(true);
             }
             _ => {}
+        }
+    }
+
+    // Pass 4: single-predecessor fallthrough label crossing (`s_waitcnt ...; .Lnext: op` where
+    // `.Lnext` has only the wait as predecessor -> move wait after `.Lnext:` so sinking can cross).
+    for (src, ins) in cfg.instrs.iter().enumerate() {
+        if !cfg.reachable[src] || explicit_vm_lgkm_wait(ins).is_none() {
+            continue;
+        }
+        let &[dst] = cfg.succs[src].as_slice() else {
+            continue;
+        };
+        if dst != src + 1 || cfg.preds[dst] != [src] {
+            continue;
+        }
+        let pos = positions[src];
+        let dst_pos = positions[dst];
+        if dst_pos <= pos + 1 || protected.contains(&pos) || protected.contains(&dst_pos) {
+            continue;
+        }
+        // Only cross when strictly labels sit between `pos` and `dst_pos`.
+        if !items[(pos + 1)..dst_pos]
+            .iter()
+            .all(|it| matches!(it, Item::Label(_)))
+        {
+            continue;
+        }
+        let trial = build_single_arm_trial(pos, dst_pos);
+        if is_verified_clean(&trial, target) {
+            *items = trial;
+            stats.branch_waits_moved += 1;
+            return Ok(true);
+        }
+    }
+
+    // Pass 5: loop-invariant wait hoisting to a single unconditional preheader when the loop body
+    // issues zero producers on the wait's counter queue(s).
+    for latch in 0..cfg.instrs.len() {
+        if !cfg.reachable[latch] {
+            continue;
+        }
+        for &header in &cfg.succs[latch] {
+            if header > latch || !cfg.reachable[header] {
+                continue;
+            }
+            // Collect natural loop body by backward reachability from `latch` stopping at `header`.
+            let mut in_loop = vec![false; cfg.instrs.len()];
+            in_loop[header] = true;
+            let mut stack = Vec::new();
+            if !in_loop[latch] {
+                in_loop[latch] = true;
+                stack.push(latch);
+            }
+            while let Some(u) = stack.pop() {
+                for &p in &cfg.preds[u] {
+                    if cfg.reachable[p] && !in_loop[p] {
+                        in_loop[p] = true;
+                        stack.push(p);
+                    }
+                }
+            }
+            // Require a single outside entry predecessor (preheader) whose sole successor is `header`.
+            let outside_preds: Vec<usize> = cfg.preds[header]
+                .iter()
+                .copied()
+                .filter(|&p| cfg.reachable[p] && !in_loop[p])
+                .collect();
+            let &[pre] = outside_preds.as_slice() else {
+                continue;
+            };
+            if cfg.succs[pre] != [header] {
+                continue;
+            }
+            let pre_pos = positions[pre];
+            let insert_pos = if cfg.instrs[pre].mnemonic == "s_branch" {
+                pre_pos
+            } else {
+                pre_pos + 1
+            };
+            if protected.contains(&pre_pos) || protected.contains(&insert_pos) {
+                continue;
+            }
+
+            let mut loop_has_vm = false;
+            let mut loop_has_lgkm = false;
+            for (idx, ins) in cfg.instrs.iter().enumerate() {
+                if !in_loop[idx] {
+                    continue;
+                }
+                if let Some(spec) = lookup_op(&ins.mnemonic, ins.has_lds_mod()) {
+                    match spec.queue {
+                        mica_isa::WaitQueue::Vmcnt => loop_has_vm = true,
+                        mica_isa::WaitQueue::Lgkmcnt => loop_has_lgkm = true,
+                        _ => {}
+                    }
+                }
+            }
+
+            for (idx, ins) in cfg.instrs.iter().enumerate() {
+                if !in_loop[idx] {
+                    continue;
+                }
+                let Some((vm, lgkm)) = explicit_vm_lgkm_wait(ins) else {
+                    continue;
+                };
+                let vm_inv = vm.is_none() || !loop_has_vm;
+                let lgkm_inv = lgkm.is_none() || !loop_has_lgkm;
+                if !vm_inv || !lgkm_inv {
+                    continue;
+                }
+                let wait_pos = positions[idx];
+                if protected.contains(&wait_pos) || insert_pos >= wait_pos {
+                    continue;
+                }
+                let trial = build_single_arm_trial(wait_pos, insert_pos);
+                if is_verified_clean(&trial, target) {
+                    *items = trial;
+                    stats.branch_waits_moved += 1;
+                    return Ok(true);
+                }
+            }
         }
     }
     Ok(false)

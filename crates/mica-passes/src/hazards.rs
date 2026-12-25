@@ -10,6 +10,10 @@
 //!
 //! Insertion never reorders instructions; it inserts minimal `s_nop N` padding only where needed.
 
+mod incremental;
+pub use incremental::DynamicHazards;
+pub(crate) use incremental::HazardModel;
+
 use mica_ir::{Diag, DiagKind, Instr, Operand, Program, RegFile, Severity, Snapshot};
 use mica_isa::{
     asm::{ParsedInstruction, ParsedOperand, RegFile as AsmRegFile},
@@ -19,7 +23,7 @@ use mica_isa::{
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct RegMask {
+pub(super) struct RegMask {
     s: [u64; 2],
     v: [u64; 4],
     a: [u64; 4],
@@ -84,16 +88,16 @@ impl RegMask {
 }
 
 #[derive(Clone, Debug)]
-struct ProducerEvent {
-    kind: ProducerKind,
-    written: RegMask,
-    states_elapsed: u32,
-    producer_text: String,
-    producer_line: Option<usize>,
+pub(super) struct ProducerEvent {
+    pub(super) kind: ProducerKind,
+    pub(super) written: RegMask,
+    pub(super) states_elapsed: u32,
+    pub(super) producer_text: String,
+    pub(super) producer_line: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ProducerKind {
+pub(super) enum ProducerKind {
     SaluM0,
     ValuVgpr,
     ValuVcc,
@@ -408,128 +412,8 @@ pub(crate) fn audit_flow_hazards(flow: &crate::flow::Flow, target: Target) -> Ve
     diags
 }
 
-/// Incremental wait-state hazard model for fast local `s_nop` deletion/shrinking checks.
-pub(crate) struct HazardModel<'a> {
-    flow: &'a crate::flow::Flow,
-    sites: Vec<Site>,
-    consumers: Vec<(RegMask, RegMask, RegMask)>,
-    specs: Vec<Option<&'static OpSpec>>,
-}
-
-impl<'a> HazardModel<'a> {
-    pub(crate) fn new(flow: &'a crate::flow::Flow) -> Self {
-        let mut sites = Vec::with_capacity(flow.instrs.len());
-        let mut consumers = Vec::with_capacity(flow.instrs.len());
-        let mut specs = Vec::with_capacity(flow.instrs.len());
-        for ins in &flow.instrs {
-            let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
-            let (reads, writes, ab, c) = asm_reg_sets(ins, spec);
-            let mut events = Vec::new();
-            record_producer(&mut events, Some(ins.line), spec, &writes, &ins.text);
-            sites.push(Site {
-                events,
-                step: asm_wait_states(ins, spec),
-                barrier: spec.is_some_and(|s| s.class == OpClass::Barrier),
-                padding: 0,
-            });
-            consumers.push((reads, ab, c));
-            specs.push(spec);
-        }
-        Self {
-            flow,
-            sites,
-            consumers,
-            specs,
-        }
-    }
-
-    pub(crate) fn set_step(&mut self, idx: usize, step: u32) {
-        self.sites[idx].step = step;
-    }
-
-    /// Returns true if all reachable consumers within 16 wait states after `idx` remain clean.
-    pub(crate) fn check_local_window(&self, idx: usize, target: Target) -> bool {
-        if !self.flow.reachable[idx] {
-            return true;
-        }
-        let mut work = vec![(idx, 0u32)];
-        let mut best = std::collections::HashMap::<usize, u32>::new();
-        while let Some((at, elapsed)) = work.pop() {
-            if self.sites[at].barrier {
-                continue;
-            }
-            let next_elapsed = elapsed + self.sites[at].step + self.sites[at].padding;
-            if next_elapsed > 16 {
-                continue;
-            }
-            for &succ in &self.flow.succs[at] {
-                if !self.flow.reachable[succ] || best.get(&succ).is_some_and(|&v| v <= next_elapsed)
-                {
-                    continue;
-                }
-                best.insert(succ, next_elapsed);
-                work.push((succ, next_elapsed));
-            }
-        }
-        for consumer in best.into_keys() {
-            if self.sites[consumer].barrier {
-                continue;
-            }
-            let hist = history(
-                &self.sites,
-                &self.flow.preds,
-                &self.flow.reachable,
-                consumer,
-            );
-            let (reads, ab, c) = &self.consumers[consumer];
-            if check_consumer_need(
-                &hist,
-                &self.flow.instrs[consumer].mnemonic,
-                self.specs[consumer],
-                target,
-                reads,
-                ab,
-                c,
-            )
-            .is_some()
-            {
-                return false;
-            }
-        }
-        true
-    }
-}
-
-/// Manual wait-state rules evaluated along one executed wave path.
-#[derive(Default)]
-pub struct DynamicHazards(Vec<ProducerEvent>);
-
-impl DynamicHazards {
-    /// Return the most restrictive dependency and missing wait states.
-    pub fn issue(
-        &mut self,
-        target: Target,
-        ins: &ParsedInstruction,
-    ) -> Option<(&'static str, u32)> {
-        let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
-        if spec.is_some_and(|s| s.class == OpClass::Barrier) {
-            self.0.clear();
-            return None;
-        }
-        let (reads, writes, ab, c) = asm_reg_sets(ins, spec);
-        let hazard = check_consumer_need(&self.0, &ins.mnemonic, spec, target, &reads, &ab, &c);
-        let step = asm_wait_states(ins, spec);
-        self.0.retain_mut(|e| {
-            e.states_elapsed += step;
-            e.states_elapsed <= 16
-        });
-        record_producer(&mut self.0, Some(ins.line), spec, &writes, &ins.text);
-        hazard.map(|(n, rule, _)| (rule, n))
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
-fn producer_deficits(
+pub(super) fn producer_deficits(
     kind: ProducerKind,
     written: &RegMask,
     states_elapsed: u32,
@@ -608,7 +492,7 @@ fn producer_deficits(
     None
 }
 
-fn check_consumer_need(
+pub(super) fn check_consumer_need(
     history: &[ProducerEvent],
     mnemonic: &str,
     spec: Option<&OpSpec>,
@@ -665,7 +549,7 @@ fn instruction_wait_states(ins: &Instr, spec: Option<&OpSpec>) -> u32 {
     1
 }
 
-fn asm_wait_states(ins: &ParsedInstruction, spec: Option<&OpSpec>) -> u32 {
+pub(super) fn asm_wait_states(ins: &ParsedInstruction, spec: Option<&OpSpec>) -> u32 {
     if ins.mnemonic == "s_clause" {
         return 0;
     }
@@ -688,7 +572,7 @@ fn asm_wait_states(ins: &ParsedInstruction, spec: Option<&OpSpec>) -> u32 {
     1
 }
 
-fn record_producer_compact(
+pub(super) fn record_producer_compact(
     out: &mut Vec<(ProducerKind, RegMask)>,
     spec: Option<&OpSpec>,
     writes: RegMask,
@@ -714,7 +598,7 @@ fn record_producer_compact(
     }
 }
 
-fn record_producer(
+pub(super) fn record_producer(
     history: &mut Vec<ProducerEvent>,
     line: Option<usize>,
     spec: Option<&OpSpec>,
@@ -826,7 +710,7 @@ fn add_ir_op(op: &Operand, out: &mut RegMask) {
     }
 }
 
-fn asm_reg_sets(
+pub(super) fn asm_reg_sets(
     ins: &ParsedInstruction,
     spec: Option<&OpSpec>,
 ) -> (RegMask, RegMask, RegMask, RegMask) {

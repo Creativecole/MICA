@@ -150,7 +150,8 @@ def test_static_lds_conflict_matches_gemm_v2_emulator(target: str):
 
 
 @pytest.mark.parametrize("target", ["gfx942", "gfx950"])
-def test_cross_block_wait_sinks_into_only_consuming_branch_arm(target: str):
+@pytest.mark.parametrize("shared_store", [False, True])
+def test_cross_block_wait_sinks_into_only_consuming_branch_arm(target: str, shared_store: bool):
     # Neither arm begins with a wait or s_endpgm; only the fallthrough arm reads v5.
     template = compile(build_vadd(target=target), verify_waits=True).emit_co()
     body = """s_load_dwordx2 s[8:9], s[0:1], 0x0
@@ -179,16 +180,22 @@ def test_cross_block_wait_sinks_into_only_consuming_branch_arm(target: str):
         buffer_store_dword v6, v1, s[16:19], 0 offen
         s_waitcnt vmcnt(0)
         s_endpgm"""
+    if not shared_store:
+        # Only the consuming arm stores. A common store could alias the input
+        # on the bypass, even when the launch below uses disjoint arrays.
+        store = "buffer_store_dword v6, v1, s[16:19], 0 offen"
+        body = body.replace(store + "\n        s_waitcnt vmcnt(0)", "")
+        body = body.replace("s_branch .L30", f"{store}\n        s_waitcnt vmcnt(0)\n        s_branch .L30")
     # Use a template with enough .text space (gemm_v2 has 7 kernel args).
     big_template = compile(build_gemm_v2_lds_mfma(target=target), verify_waits=True).emit_co()
     del template
     orig = _splice_text(big_template, body, target)
     opt = optimize_binary(orig)
-    assert opt.branch_waits_moved >= 1, opt
+    assert (opt.branch_waits_moved >= 1) == (not shared_store), opt
     assert verify_equivalence(orig, opt.rebuilt)["verified"] is True
 
     opt_asm = roundtrip_co(opt.rebuilt).assembly
-    assert opt_asm.index("s_cbranch_scc1") < opt_asm.index("s_waitcnt vmcnt(0)")
+    assert (opt_asm.index("s_cbranch_scc1") < opt_asm.index("s_waitcnt vmcnt(0)")) == (not shared_store)
 
     rng = np.random.default_rng(13)
     src = rng.normal(size=64).astype(np.float32)

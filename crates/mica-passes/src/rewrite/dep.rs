@@ -5,7 +5,7 @@ use mica_isa::{
     lookup_op, OpClass,
 };
 
-use crate::waitcnt::{physical_rw_sets, PhysReg};
+use crate::waitcnt::{physical_rw_sets, PhysReg, PhysRegMask};
 
 pub(crate) const SPEC_SCC: u8 = 1 << 0;
 pub(crate) const SPEC_VCC: u8 = 1 << 1;
@@ -16,6 +16,8 @@ pub(crate) const SPEC_M0: u8 = 1 << 3;
 pub(crate) struct FullRw {
     pub(crate) reads: Vec<PhysReg>,
     pub(crate) writes: Vec<PhysReg>,
+    pub(crate) read_mask: PhysRegMask,
+    pub(crate) write_mask: PhysRegMask,
     pub(crate) spec_reads: u8,
     pub(crate) spec_writes: u8,
     pub(crate) is_fence: bool,
@@ -260,16 +262,27 @@ pub(crate) fn full_rw(ins: &ParsedInstruction) -> FullRw {
         || mnem.starts_with("s_call")
         || mnem.starts_with("s_rfe");
 
+    let read_mask = PhysRegMask::from_slice(&reads);
+    let write_mask = PhysRegMask::from_slice(&writes);
     FullRw {
         reads,
         writes,
+        read_mask,
+        write_mask,
         spec_reads,
         spec_writes,
         is_fence,
     }
 }
 
+/// Returns true if `src` writes any physical register read by `dst`.
+#[inline]
+pub(crate) fn has_raw_dep(src: &FullRw, dst: &FullRw) -> bool {
+    src.write_mask.intersects(&dst.read_mask)
+}
+
 /// Returns true if reordering `a` and `b` would violate any register RAW/WAR/WAW hazard.
+#[inline]
 pub(crate) fn regs_conflict(a: &FullRw, b: &FullRw) -> bool {
     if ((a.spec_writes & b.spec_reads)
         | (a.spec_reads & b.spec_writes)
@@ -278,8 +291,7 @@ pub(crate) fn regs_conflict(a: &FullRw, b: &FullRw) -> bool {
     {
         return true;
     }
-    a.writes
-        .iter()
-        .any(|r| b.reads.contains(r) || b.writes.contains(r))
-        || a.reads.iter().any(|r| b.writes.contains(r))
+    a.write_mask.intersects(&b.read_mask)
+        || a.write_mask.intersects(&b.write_mask)
+        || a.read_mask.intersects(&b.write_mask)
 }

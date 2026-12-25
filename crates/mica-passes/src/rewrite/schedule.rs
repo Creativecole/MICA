@@ -1,14 +1,33 @@
 //! Dependency-DAG basic-block list scheduler and hazard-slot filler.
 
-use mica_isa::{asm::ParsedOperand, lookup_op, OpClass, Target, WaitQueue};
+use mica_isa::{
+    asm::{ParsedOperand, RegFile as AsmRegFile},
+    lookup_op, OpClass, Target, WaitQueue,
+};
 
 use super::{
     alias::{self, AliasResult},
-    clause_protected, dep, is_block_boundary, is_flow_verified_clean, is_verified_clean,
-    items_to_flow,
+    clause_protected, dep, is_block_boundary, items_to_flow,
     latency::{op_profile, ExecPipe, OpProfile},
     make_nop_instr, pressure, Item, WaitOptStats,
 };
+use crate::{
+    hazards::HazardModel,
+    waitcnt::{precompute_fast_wait_meta, verify_flow_waits_clean_with_cfg, PhysReg},
+};
+
+const REG_SLOTS: usize = 256 + 256 + 128;
+
+#[inline]
+fn reg_slot(r: PhysReg) -> Option<usize> {
+    let idx = usize::from(r.idx);
+    match r.file {
+        AsmRegFile::V if idx < 256 => Some(idx),
+        AsmRegFile::A if idx < 256 => Some(256 + idx),
+        AsmRegFile::S if idx < 128 => Some(512 + idx),
+        _ => None,
+    }
+}
 
 fn is_load_class(class: Option<OpClass>) -> bool {
     matches!(
@@ -44,12 +63,21 @@ fn collect_blocks(items: &[Item]) -> Vec<std::ops::Range<usize>> {
     blocks
 }
 
-fn has_raw_dep(src: &dep::FullRw, dst: &dep::FullRw) -> bool {
-    src.writes.iter().any(|r| dst.reads.contains(r))
+fn build_item_to_instr(items: &[Item]) -> Vec<Option<usize>> {
+    let mut out = vec![None; items.len()];
+    let mut idx = 0usize;
+    for (pos, it) in items.iter().enumerate() {
+        if matches!(it, Item::Instr(_)) {
+            out[pos] = Some(idx);
+            idx += 1;
+        }
+    }
+    out
 }
 
 fn schedule_region(
     region: &[mica_isa::asm::ParsedInstruction],
+    rws: &[dep::FullRw],
     target: Target,
     kernarg_ok: bool,
     stats: &mut WaitOptStats,
@@ -59,7 +87,6 @@ fn schedule_region(
         return None;
     }
     let refs: Vec<_> = region.iter().collect();
-    let rws: Vec<_> = region.iter().map(dep::full_rw).collect();
     let mems = alias::analyze_block_memory(&refs, kernarg_ok);
     let specs: Vec<_> = region
         .iter()
@@ -81,44 +108,215 @@ fn schedule_region(
         return None;
     }
 
+    // Build a transitive-reduced sparse dependency DAG in O(R + M^2) via per-register last-writer
+    // and reader lists, special-register trackers, same-queue FIFO chains, and pairwise mem alias.
     let mut succs = vec![Vec::<(usize, u32)>::new(); n];
     let mut indeg = vec![0usize; n];
     let mut alias_queries = 0usize;
     let mut no_alias_proven = 0usize;
 
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let mut must_order = dep::regs_conflict(&rws[i], &rws[j]);
-            let mut edge_lat = if must_order && has_raw_dep(&rws[i], &rws[j]) {
-                profiles[i].result_latency
-            } else {
-                4
-            };
-            if !must_order
-                && queues[i].is_some()
-                && queues[i] == queues[j]
-                && matches!(queues[i], Some(WaitQueue::Vmcnt | WaitQueue::Lgkmcnt))
-            {
-                // Preserve FIFO issue order on the same wait counter queue.
-                must_order = true;
-                edge_lat = 4;
+    let mut last_writer: [Option<usize>; REG_SLOTS] = [None; REG_SLOTS];
+    let mut readers_since_write: Vec<Vec<usize>> = vec![Vec::new(); REG_SLOTS];
+    let mut last_spec_writer: [Option<usize>; 4] = [None; 4];
+    let mut readers_since_spec: [Vec<usize>; 4] = Default::default();
+    let mut last_queue: [Option<usize>; 2] = [None; 2];
+    let mut mem_indices: Vec<usize> = Vec::new();
+
+    // Per-destination edge deduplication keeping the maximum edge latency.
+    let mut edge_mark = vec![usize::MAX; n];
+    let mut edge_pos = vec![0usize; n];
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_edge(
+        i: usize,
+        j: usize,
+        lat: u32,
+        edge_mark: &mut [usize],
+        edge_pos: &mut [usize],
+        succs: &mut [Vec<(usize, u32)>],
+        indeg: &mut [usize],
+    ) {
+        if edge_mark[i] == j {
+            let slot = edge_pos[i];
+            if lat > succs[i][slot].1 {
+                succs[i][slot].1 = lat;
             }
-            if !must_order {
-                if let (Some(ma), Some(mb)) = (&mems[i], &mems[j]) {
+        } else {
+            edge_mark[i] = j;
+            edge_pos[i] = succs[i].len();
+            succs[i].push((j, lat));
+            indeg[j] += 1;
+        }
+    }
+
+    for j in 0..n {
+        let rw = &rws[j];
+
+        // 1. Register RAW (last_writer -> j)
+        for &r in &rw.reads {
+            if let Some(slot) = reg_slot(r) {
+                if let Some(w) = last_writer[slot] {
+                    push_edge(
+                        w,
+                        j,
+                        profiles[w].result_latency,
+                        &mut edge_mark,
+                        &mut edge_pos,
+                        &mut succs,
+                        &mut indeg,
+                    );
+                }
+            }
+        }
+        // 2. Register WAW & WAR
+        for &r in &rw.writes {
+            if let Some(slot) = reg_slot(r) {
+                if let Some(w) = last_writer[slot] {
+                    let lat = if dep::has_raw_dep(&rws[w], rw) {
+                        profiles[w].result_latency
+                    } else {
+                        4
+                    };
+                    push_edge(
+                        w,
+                        j,
+                        lat,
+                        &mut edge_mark,
+                        &mut edge_pos,
+                        &mut succs,
+                        &mut indeg,
+                    );
+                }
+                for &rd in &readers_since_write[slot] {
+                    if rd != j {
+                        push_edge(
+                            rd,
+                            j,
+                            4,
+                            &mut edge_mark,
+                            &mut edge_pos,
+                            &mut succs,
+                            &mut indeg,
+                        );
+                    }
+                }
+            }
+        }
+        // Update register tracking state after processing both reads and writes of `j`.
+        for &r in &rw.reads {
+            if let Some(slot) = reg_slot(r) {
+                if readers_since_write[slot].last().copied() != Some(j) {
+                    readers_since_write[slot].push(j);
+                }
+            }
+        }
+        for &r in &rw.writes {
+            if let Some(slot) = reg_slot(r) {
+                last_writer[slot] = Some(j);
+                readers_since_write[slot].clear();
+            }
+        }
+
+        // 3. Special registers (SCC, VCC, EXEC, M0)
+        for bit in 0..4usize {
+            let mask = 1u8 << bit;
+            if (rw.spec_reads & mask) != 0 {
+                if let Some(w) = last_spec_writer[bit] {
+                    push_edge(
+                        w,
+                        j,
+                        4,
+                        &mut edge_mark,
+                        &mut edge_pos,
+                        &mut succs,
+                        &mut indeg,
+                    );
+                }
+            }
+            if (rw.spec_writes & mask) != 0 {
+                if let Some(w) = last_spec_writer[bit] {
+                    push_edge(
+                        w,
+                        j,
+                        4,
+                        &mut edge_mark,
+                        &mut edge_pos,
+                        &mut succs,
+                        &mut indeg,
+                    );
+                }
+                for &rd in &readers_since_spec[bit] {
+                    if rd != j {
+                        push_edge(
+                            rd,
+                            j,
+                            4,
+                            &mut edge_mark,
+                            &mut edge_pos,
+                            &mut succs,
+                            &mut indeg,
+                        );
+                    }
+                }
+            }
+        }
+        for bit in 0..4usize {
+            let mask = 1u8 << bit;
+            if (rw.spec_reads & mask) != 0 && readers_since_spec[bit].last().copied() != Some(j) {
+                readers_since_spec[bit].push(j);
+            }
+            if (rw.spec_writes & mask) != 0 {
+                last_spec_writer[bit] = Some(j);
+                readers_since_spec[bit].clear();
+            }
+        }
+
+        // 4. Preserve FIFO issue order on the same wait counter queue.
+        let qslot = match queues[j] {
+            Some(WaitQueue::Vmcnt) => Some(0usize),
+            Some(WaitQueue::Lgkmcnt) => Some(1usize),
+            _ => None,
+        };
+        if let Some(qs) = qslot {
+            if let Some(prev) = last_queue[qs] {
+                push_edge(
+                    prev,
+                    j,
+                    4,
+                    &mut edge_mark,
+                    &mut edge_pos,
+                    &mut succs,
+                    &mut indeg,
+                );
+            }
+            last_queue[qs] = Some(j);
+        }
+
+        // 5. Pairwise alias checks only among memory operations.
+        if let Some(mb) = &mems[j] {
+            for &i in &mem_indices {
+                if edge_mark[i] == j {
+                    continue;
+                }
+                if let Some(ma) = &mems[i] {
                     alias_queries += 1;
                     match alias::may_alias(ma, mb) {
                         AliasResult::MayAlias => {
-                            must_order = true;
-                            edge_lat = 4;
+                            push_edge(
+                                i,
+                                j,
+                                4,
+                                &mut edge_mark,
+                                &mut edge_pos,
+                                &mut succs,
+                                &mut indeg,
+                            );
                         }
                         AliasResult::NoAlias => no_alias_proven += 1,
                     }
                 }
             }
-            if must_order {
-                succs[i].push((j, edge_lat));
-                indeg[j] += 1;
-            }
+            mem_indices.push(j);
         }
     }
 
@@ -191,12 +389,20 @@ pub(super) fn schedule_blocks(
     if has_gpr_idx(items) {
         return Ok(());
     }
-    let before_flow = items_to_flow(items)?;
-    let before_pressure = pressure::analyze_register_pressure_flow(&before_flow, target);
+    let saved_stats = stats.clone();
+    let flow = items_to_flow(items)?;
+    let mut permutations = Vec::new();
+    let bcfg = flow.block_cfg();
+    let liveness = pressure::analyze_flow_liveness(&flow, target);
+    let max_v = liveness.report.peak_live_vgprs;
+    let max_s = liveness.report.peak_live_sgprs;
+    let mut fast_meta = precompute_fast_wait_meta(&flow);
+    let mut haz_model = HazardModel::new(&flow);
     let protected = clause_protected(items);
+    let item_to_instr = build_item_to_instr(items);
+    let all_rws: Vec<dep::FullRw> = flow.instrs.iter().map(dep::full_rw).collect();
 
     for block in collect_blocks(items) {
-        // Split basic block at fence instructions and protected `s_clause` bundles.
         let mut r_start = block.start;
         while r_start < block.end {
             let mut r_end = r_start;
@@ -204,56 +410,81 @@ pub(super) fn schedule_blocks(
                 if protected.contains(&r_end) {
                     break;
                 }
-                let Item::Instr(ins) = &items[r_end] else {
+                let Some(i_idx) = item_to_instr[r_end] else {
                     break;
                 };
-                if dep::full_rw(ins).is_fence {
+                if all_rws[i_idx].is_fence {
                     break;
                 }
                 r_end += 1;
             }
             if r_end > r_start + 1 {
-                let region_instrs: Vec<_> = items[r_start..r_end]
-                    .iter()
-                    .filter_map(|it| match it {
-                        Item::Instr(ins) => Some(ins.clone()),
-                        Item::Label(_) => None,
-                    })
-                    .collect();
-                if let Some(order) = schedule_region(&region_instrs, target, kernarg_ok, stats) {
-                    let saved: Vec<Item> = items[r_start..r_end].to_vec();
-                    let mut load_hoist = 0usize;
-                    let mut moved = 0usize;
-                    for (new_i, &old_i) in order.iter().enumerate() {
-                        items[r_start + new_i] = saved[old_i].clone();
-                        if new_i != old_i {
-                            moved += 1;
+                let i_start = item_to_instr[r_start].unwrap();
+                let i_end = item_to_instr[r_end - 1].unwrap() + 1;
+                let region_instrs = &flow.instrs[i_start..i_end];
+                let region_rws = &all_rws[i_start..i_end];
+                if let Some(order) =
+                    schedule_region(region_instrs, region_rws, target, kernarg_ok, stats)
+                {
+                    // Fast O(|R|) local pressure check before touching wait/hazard state.
+                    if pressure::region_peak_within(
+                        liveness.instr_live_out[i_end - 1],
+                        region_rws,
+                        &order,
+                        max_v,
+                        max_s,
+                    ) {
+                        let saved_meta = fast_meta[i_start..i_end].to_vec();
+                        for (new_i, &old_i) in order.iter().enumerate() {
+                            fast_meta[i_start + new_i] = saved_meta[old_i].clone();
                         }
-                        if old_i > new_i {
-                            if let Item::Instr(ins) = &saved[old_i] {
-                                let class =
-                                    lookup_op(&ins.mnemonic, ins.has_lds_mod()).map(|s| s.class);
-                                if is_load_class(class) {
-                                    load_hoist += old_i - new_i;
+                        haz_model.permute_range(i_start, &order);
+
+                        let ok = haz_model.check_local_window_range(i_start, i_end, target);
+                        if ok {
+                            let mut load_hoist = 0usize;
+                            let mut moved = 0usize;
+                            for (new_i, &old_i) in order.iter().enumerate() {
+                                if new_i != old_i {
+                                    moved += 1;
+                                }
+                                if old_i > new_i {
+                                    if let Item::Instr(ins) = &items[r_start + old_i] {
+                                        let class = lookup_op(&ins.mnemonic, ins.has_lds_mod())
+                                            .map(|s| s.class);
+                                        if is_load_class(class) {
+                                            load_hoist += old_i - new_i;
+                                        }
+                                    }
                                 }
                             }
+                            permutations.push((r_start, i_start, order));
+                            stats.load_slots_hoisted += load_hoist;
+                            stats.scheduled_ops_moved += moved;
+                        } else {
+                            // Restore wait metadata and hazard state via inverse permutation.
+                            fast_meta[i_start..i_end].clone_from_slice(&saved_meta);
+                            let mut inv = vec![0usize; order.len()];
+                            for (new_i, &old_i) in order.iter().enumerate() {
+                                inv[old_i] = new_i;
+                            }
+                            haz_model.permute_range(i_start, &inv);
                         }
-                    }
-                    let ok = items_to_flow(items).is_ok_and(|f| {
-                        let p = pressure::analyze_register_pressure_flow(&f, target);
-                        p.peak_live_vgprs <= before_pressure.peak_live_vgprs
-                            && p.peak_live_sgprs <= before_pressure.peak_live_sgprs
-                            && is_flow_verified_clean(&f, target)
-                    });
-                    if ok {
-                        stats.load_slots_hoisted += load_hoist;
-                        stats.scheduled_ops_moved += moved;
-                    } else {
-                        items[r_start..r_end].clone_from_slice(&saved);
                     }
                 }
             }
             r_start = r_end + 1;
+        }
+    }
+    // Regions are disjoint, with unchanged control flow and no waits inside.
+    // Validate the proposed permutation as a batch before publishing any moves.
+    if !permutations.is_empty() && !verify_flow_waits_clean_with_cfg(&bcfg, &fast_meta, target) {
+        *stats = saved_stats;
+        return Ok(());
+    }
+    for (start, instr, order) in permutations {
+        for (dst, src) in order.into_iter().enumerate() {
+            items[start + dst] = Item::Instr(flow.instrs[instr + src].clone());
         }
     }
     Ok(())
@@ -292,10 +523,6 @@ pub(super) fn fill_nop_slots(
     if has_gpr_idx(items) {
         return Ok(false);
     }
-    let before_flow = items_to_flow(items)?;
-    let before_pressure = pressure::analyze_register_pressure_flow(&before_flow, target);
-    let mut changed = false;
-
     let nop_positions: Vec<usize> = items
         .iter()
         .enumerate()
@@ -304,9 +531,21 @@ pub(super) fn fill_nop_slots(
             _ => None,
         })
         .collect();
+    if nop_positions.is_empty() {
+        return Ok(false);
+    }
 
+    let mut flow = items_to_flow(items)?;
+    let mut bcfg = flow.block_cfg();
+    let mut liveness = pressure::analyze_flow_liveness(&flow, target);
+    let max_v = liveness.report.peak_live_vgprs;
+    let max_s = liveness.report.peak_live_sgprs;
+    let mut fast_meta = precompute_fast_wait_meta(&flow);
+    let mut item_to_instr = build_item_to_instr(items);
     let mut protected = clause_protected(items);
     let mut blocks = collect_blocks(items);
+    let mut changed = false;
+
     let mut cached_block: Option<std::ops::Range<usize>> = None;
     let mut block_rws: Vec<dep::FullRw> = Vec::new();
     let mut block_qs: Vec<Option<WaitQueue>> = Vec::new();
@@ -411,106 +650,119 @@ pub(super) fn fill_nop_slots(
             };
 
             let gq = block.start + q_local;
-            // Mutate in-place and restore on reject to avoid cloning the entire `items` vector.
-            let (cand_saved, new_nop_pos, restore_kind) = if gq > nop_pos {
-                let cand = items.remove(gq);
-                let c = cand.clone();
-                items.insert(nop_pos, cand);
-                (c, nop_pos + 1, true)
+            let (lo_local, hi_local, span_order, new_nop_pos) = if gq > nop_pos {
+                // Move q_local right before p_local -> rotate_right(1) on [p_local..=q_local].
+                let len = q_local - p_local + 1;
+                let mut ord = Vec::with_capacity(len);
+                ord.push(len - 1);
+                ord.extend(0..(len - 1));
+                (p_local, q_local, ord, nop_pos + 1)
             } else {
-                let cand = items.remove(gq);
-                let c = cand.clone();
-                items.insert(nop_pos - 1, cand);
-                (c, nop_pos, false)
-            };
-            let _ = cand_saved;
-
-            // Helper closure to undo the in-place move.
-            let undo_move = |vec: &mut Vec<Item>| {
-                if restore_kind {
-                    let cand = vec.remove(nop_pos);
-                    vec.insert(gq, cand);
-                } else {
-                    let cand = vec.remove(nop_pos - 1);
-                    vec.insert(gq, cand);
-                }
+                // Move q_local right before p_local -> rotate_left(1) on [q_local..p_local].
+                let len = p_local - q_local;
+                let mut ord = Vec::with_capacity(len);
+                ord.extend(1..len);
+                ord.push(0);
+                (q_local, p_local - 1, ord, nop_pos)
             };
 
-            // Accept only if `s_nop` can now be deleted or strictly shrunk.
-            let saved_nop = items.remove(new_nop_pos);
-            let mut improved = None;
-            let mut accepted_flow_ok = false;
-            if let Ok(f) = items_to_flow(items) {
-                if crate::hazards::audit_flow_hazards_clean(&f, target)
-                    && crate::waitcnt::verify_flow_waits_clean(&f, target)
-                {
-                    let p = pressure::analyze_register_pressure_flow(&f, target);
-                    if p.peak_live_vgprs <= before_pressure.peak_live_vgprs
-                        && p.peak_live_sgprs <= before_pressure.peak_live_sgprs
-                    {
-                        improved = Some(None);
-                        accepted_flow_ok = true;
-                    }
-                }
+            let lo_i = item_to_instr[block.start + lo_local].unwrap();
+            let hi_i = item_to_instr[block.start + hi_local].unwrap();
+            let nop_i = item_to_instr[nop_pos].unwrap();
+            let new_nop_i = if gq > nop_pos { nop_i + 1 } else { nop_i };
+
+            // Check O(dist) local register pressure before mutating wait/hazard models.
+            if !pressure::region_peak_within(
+                liveness.instr_live_out[hi_i],
+                &block_rws[lo_local..=hi_local],
+                &span_order,
+                max_v,
+                max_s,
+            ) {
+                break;
             }
-            if improved.is_none() && orig_imm > 0 {
-                items.insert(new_nop_pos, saved_nop.clone());
+
+            // Apply the candidate move in-place to `fast_meta` and a local `HazardModel`.
+            let saved_meta = fast_meta[lo_i..=hi_i].to_vec();
+            for (new_k, &old_k) in span_order.iter().enumerate() {
+                fast_meta[lo_i + new_k] = saved_meta[old_k].clone();
+            }
+            let waits_ok = verify_flow_waits_clean_with_cfg(&bcfg, &fast_meta, target);
+            if !waits_ok {
+                fast_meta[lo_i..=hi_i].clone_from_slice(&saved_meta);
+                break;
+            }
+
+            let mut haz_model = HazardModel::new(&flow);
+            haz_model.permute_range(lo_i, &span_order);
+            let win_lo = lo_i.min(new_nop_i);
+            let win_hi = hi_i.max(new_nop_i) + 1;
+
+            haz_model.set_step(new_nop_i, 0);
+            let mut improved: Option<Option<u8>> = None;
+            if haz_model.check_local_window_range(win_lo, win_hi, target) {
+                improved = Some(None);
+            } else if orig_imm > 0 {
                 let mut lo = 0u8;
                 let mut hi = orig_imm;
                 while lo < hi {
                     let mid = lo + (hi - lo) / 2;
-                    items[new_nop_pos] = Item::Instr(make_nop_instr(mid));
-                    if is_verified_clean(items, target) {
+                    haz_model.set_step(new_nop_i, u32::from(mid) + 1);
+                    if haz_model.check_local_window_range(win_lo, win_hi, target) {
                         hi = mid;
                     } else {
                         lo = mid + 1;
                     }
                 }
                 if lo < orig_imm {
-                    items[new_nop_pos] = Item::Instr(make_nop_instr(lo));
-                    if let Ok(f) = items_to_flow(items) {
-                        let p = pressure::analyze_register_pressure_flow(&f, target);
-                        if p.peak_live_vgprs <= before_pressure.peak_live_vgprs
-                            && p.peak_live_sgprs <= before_pressure.peak_live_sgprs
-                        {
-                            improved = Some(Some(lo));
-                            accepted_flow_ok = true;
-                        }
-                    }
-                    if !accepted_flow_ok {
-                        items[new_nop_pos] = saved_nop.clone();
-                    }
-                } else {
-                    items[new_nop_pos] = saved_nop.clone();
+                    improved = Some(Some(lo));
                 }
-            } else if improved.is_none() {
-                items.insert(new_nop_pos, saved_nop.clone());
             }
 
             let Some(outcome) = improved else {
-                undo_move(items);
+                fast_meta[lo_i..=hi_i].clone_from_slice(&saved_meta);
                 break;
             };
-            let _ = accepted_flow_ok;
 
-            protected = clause_protected(items);
-            blocks = collect_blocks(items);
-            cached_block = None;
+            // Commit the accepted move + NOP removal/shrink to `items`.
+            if gq > nop_pos {
+                let cand = items.remove(gq);
+                items.insert(nop_pos, cand);
+            } else {
+                let cand = items.remove(gq);
+                items.insert(nop_pos - 1, cand);
+            }
+            match outcome {
+                None => {
+                    items.remove(new_nop_pos);
+                    stats.nops_removed += 1;
+                    stats.nop_wait_states_saved += usize::from(orig_imm) + 1;
+                }
+                Some(new_imm) => {
+                    items[new_nop_pos] = Item::Instr(make_nop_instr(new_imm));
+                    stats.nops_shrunk += 1;
+                    stats.nop_wait_states_saved += usize::from(orig_imm - new_imm);
+                }
+            }
+
             stats.hazard_slots_filled += 1;
             stats.scheduled_ops_moved += 1;
             changed = true;
-            match outcome {
-                None => {
-                    stats.nops_removed += 1;
-                    stats.nop_wait_states_saved += usize::from(orig_imm) + 1;
-                    break;
-                }
-                Some(new_imm) => {
-                    stats.nops_shrunk += 1;
-                    stats.nop_wait_states_saved += usize::from(orig_imm - new_imm);
-                    nop_pos = new_nop_pos;
-                }
+
+            // Refresh derived analyses only on an accepted mutation.
+            flow = items_to_flow(items)?;
+            bcfg = flow.block_cfg();
+            liveness = pressure::analyze_flow_liveness(&flow, target);
+            fast_meta = precompute_fast_wait_meta(&flow);
+            item_to_instr = build_item_to_instr(items);
+            protected = clause_protected(items);
+            blocks = collect_blocks(items);
+            cached_block = None;
+
+            if outcome.is_none() {
+                break;
             }
+            nop_pos = new_nop_pos;
         }
     }
 

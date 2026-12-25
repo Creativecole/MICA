@@ -36,8 +36,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     flow,
-    hazards::{audit_asm_hazards_for_target, audit_flow_hazards_clean},
-    waitcnt::{verify_asm_waits, verify_flow_waits_clean},
+    hazards::{audit_flow_hazards, audit_flow_hazards_clean},
+    waitcnt::{verify_flow_waits, verify_flow_waits_clean},
 };
 use waits::{eliminate_redundant_waits, merge_adjacent_waits, sink_waits_in_blocks};
 
@@ -260,17 +260,19 @@ fn is_block_boundary(item: &Item) -> bool {
 }
 
 fn items_to_flow(items: &[Item]) -> Result<flow::Flow, String> {
-    let asm_items: Vec<AsmItem> = items
-        .iter()
-        .map(|it| match it {
-            Item::Label(name) => AsmItem::Label {
-                name: name.clone(),
-                line: 0,
-            },
-            Item::Instr(ins) => AsmItem::Instruction(ins.clone()),
-        })
-        .collect();
-    flow::flow_from_items(&asm_items)
+    let mut instrs = Vec::with_capacity(items.len());
+    let mut labels = std::collections::HashMap::new();
+    for item in items {
+        match item {
+            Item::Label(name) => {
+                if labels.insert(name.clone(), instrs.len()).is_some() {
+                    return Err(format!("duplicate label {name}"));
+                }
+            }
+            Item::Instr(ins) => instrs.push(ins.clone()),
+        }
+    }
+    flow::flow_from_instructions(instrs, labels)
 }
 
 /// Returns item indices covered by `s_clause N` atomic bundles (`s_clause` + next `N + 1` ops).
@@ -328,10 +330,14 @@ pub fn optimize_binary_asm(asm_text: &str, target: Target) -> Result<WaitRewrite
 fn rewrite(asm_text: &str, target: Target, schedule: bool) -> Result<WaitRewrite, String> {
     let mut items = Vec::new();
     let mut ended = false;
+    let mut saw_endpgm = false;
     for item in parse_asm(asm_text).map_err(|e| e.to_string())? {
         match item {
             AsmItem::Directive { .. } => continue,
-            AsmItem::Label { name, .. } => items.push(Item::Label(name)),
+            AsmItem::Label { name, .. } => {
+                ended = false;
+                items.push(Item::Label(name));
+            }
             AsmItem::Instruction(ins) => {
                 if ins.mnemonic == "s_code_end" && ended {
                     continue;
@@ -344,28 +350,26 @@ fn rewrite(asm_text: &str, target: Target, schedule: bool) -> Result<WaitRewrite
                     return Err(format!("unsupported control flow at {}", ins.text));
                 }
                 ended = ins.mnemonic == "s_endpgm";
+                if ended {
+                    saw_endpgm = true;
+                }
                 items.push(Item::Instr(ins));
             }
         }
     }
-    if !ended {
+    if !saw_endpgm {
         return Err("expected terminal s_endpgm".into());
     }
 
-    let baseline_asm = render_items(&items);
-    let wait_diags = verify_asm_waits(&baseline_asm, target);
-    if !wait_diags.is_empty() {
-        return Err(format!(
-            "baseline wait diagnostic: {}",
-            wait_diags[0].message
-        ));
-    }
-    let hazard_diags = audit_asm_hazards_for_target(&baseline_asm, target);
-    if !hazard_diags.is_empty() {
-        return Err(format!(
-            "baseline hazard diagnostic: {}",
-            hazard_diags[0].message
-        ));
+    let baseline_flow = items_to_flow(&items)?;
+    if !is_flow_verified_clean(&baseline_flow, target) {
+        if let Some(diag) = verify_flow_waits(&baseline_flow, target).first() {
+            return Err(format!("baseline wait diagnostic: {}", diag.message));
+        }
+        if let Some(diag) = audit_flow_hazards(&baseline_flow, target).first() {
+            return Err(format!("baseline hazard diagnostic: {}", diag.message));
+        }
+        return Err("baseline wait or hazard analysis inconclusive".into());
     }
 
     let (before_instrs, before_waits) = instr_count(&items);
@@ -385,6 +389,9 @@ fn rewrite(asm_text: &str, target: Target, schedule: bool) -> Result<WaitRewrite
     let kernarg_ok = alias::kernarg_base_unmodified(&all_instrs);
 
     if schedule {
+        // Clear dead waits and NOPs first so they do not fragment basic-block DAG windows.
+        eliminate_redundant_waits(&mut items, target, &mut stats)?;
+        binary::eliminate_and_shrink_nops(&mut items, target, &mut stats)?;
         schedule::schedule_blocks(&mut items, target, kernarg_ok, &mut stats)?;
     }
 
@@ -408,17 +415,29 @@ fn rewrite(asm_text: &str, target: Target, schedule: bool) -> Result<WaitRewrite
         binary::eliminate_and_shrink_nops(&mut items, target, &mut stats)?;
         schedule::fill_nop_slots(&mut items, target, kernarg_ok, &mut stats)?;
         binary::eliminate_and_shrink_nops(&mut items, target, &mut stats)?;
+
+        // If wait/NOP cleanup freed instruction slack, split pinned combined waits once so the
+        // independent queue can sink past its neighbor, then re-merge any adjacent waits.
+        let (cur_instrs, _) = instr_count(&items);
+        let slack = before_instrs.saturating_sub(cur_instrs);
+        if slack > 0 && waits::split_combined_waits_with_slack(&mut items, target, slack)? {
+            sink_waits_in_blocks(&mut items, target, kernarg_ok, &mut stats)?;
+            merge_adjacent_waits(&mut items, target, &mut stats)?;
+        }
+
+        // Re-schedule after wait sinking and NOP removal widened fence-free regions.
+        schedule::schedule_blocks(&mut items, target, kernarg_ok, &mut stats)?;
+        binary::eliminate_and_shrink_nops(&mut items, target, &mut stats)?;
     }
 
     let (after_instrs, after_waits) = instr_count(&items);
     stats.after_instrs = after_instrs;
     stats.after_waits = after_waits;
-    let assembly = render_items(&items);
-    if !verify_asm_waits(&assembly, target).is_empty()
-        || !audit_asm_hazards_for_target(&assembly, target).is_empty()
-    {
+    let post_flow = items_to_flow(&items)?;
+    if !is_flow_verified_clean(&post_flow, target) {
         return Err("post-pass wait or hazard diagnostics".into());
     }
+    let assembly = render_items(&items);
 
     Ok(WaitRewrite { assembly, stats })
 }

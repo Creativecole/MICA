@@ -18,7 +18,5 @@ python_mica_default = 900
 [file_lines.ratchet]
 "crates/mica-emu/src/wave/alu_cdna.rs" = 1625
 "crates/mica-emu/src/wave/vector.rs" = 1363
-"crates/mica-passes/src/waitcnt.rs" = 1190
-"crates/mica-passes/src/hazards.rs" = 1067
 "crates/mica-verify/src/regalloc.rs" = 3463
 "python/mica/verify_address.py" = 4336

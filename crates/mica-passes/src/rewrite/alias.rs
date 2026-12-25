@@ -776,6 +776,11 @@ pub(crate) fn may_alias(a: &MemoryAccess, b: &MemoryAccess) -> AliasResult {
     if a.space != b.space {
         return AliasResult::NoAlias;
     }
+    // Equality of vector bases relates the same lane only. A different lane
+    // can still address the same byte through a distinct immediate offset.
+    if matches!(a.space, AddressSpace::Lds | AddressSpace::Global) {
+        return AliasResult::MayAlias;
+    }
     if a.base.is_some()
         && a.base == b.base
         && ranges_disjoint(&a.ranges, a.xor_mask, &b.ranges, b.xor_mask)

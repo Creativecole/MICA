@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::{flow, rewrite::dep};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct RegBits {
+pub(crate) struct RegBits {
     s: [u64; 2],
     v: [u64; 4],
     a: [u64; 4],
@@ -163,11 +163,53 @@ pub fn analyze_register_pressure(
     Ok(analyze_register_pressure_flow(&f, target))
 }
 
+/// Backward liveness result plus per-instruction `live_out` for fast $O(|R|)$ local pressure checks.
+pub(crate) struct FlowLiveness {
+    pub(crate) report: RegisterPressureReport,
+    pub(crate) instr_live_out: Vec<RegBits>,
+}
+
+/// Checks whether permuting a straight-line dependency-preserving region keeps peak live
+/// VGPR/SGPR within `(max_vgprs, max_sgprs)` in $O(|R|)$ without rebuilding the CFG.
+pub(crate) fn region_peak_within(
+    live_out_after: RegBits,
+    rws: &[dep::FullRw],
+    order: &[usize],
+    max_vgprs: usize,
+    max_sgprs: usize,
+) -> bool {
+    let mut live_out = live_out_after;
+    for &orig_idx in order.iter().rev() {
+        let rw = &rws[orig_idx];
+        let mut def = RegBits::default();
+        let mut use_ = RegBits::default();
+        for r in &rw.writes {
+            def.set(r.file, r.idx);
+        }
+        for r in &rw.reads {
+            use_.set(r.file, r.idx);
+        }
+        let live_in = RegBits::transfer(&def, &use_, &live_out);
+        let mut live_at = live_in;
+        live_at.union_with(&def);
+        if live_at.count_v() > max_vgprs || live_at.count_s() > max_sgprs {
+            return false;
+        }
+        live_out = live_in;
+    }
+    true
+}
+
 /// Computes backward CFG liveness pressure directly from an already-constructed `Flow`.
 pub(crate) fn analyze_register_pressure_flow(
     f: &flow::Flow,
     target: Target,
 ) -> RegisterPressureReport {
+    analyze_flow_liveness(f, target).report
+}
+
+/// Computes block-level backward CFG liveness pressure and retains per-instruction `live_out`.
+pub(crate) fn analyze_flow_liveness(f: &flow::Flow, target: Target) -> FlowLiveness {
     let n = f.instrs.len();
     let mut defs = vec![RegBits::default(); n];
     let mut uses = vec![RegBits::default(); n];
@@ -195,49 +237,64 @@ pub(crate) fn analyze_register_pressure_flow(
         }
     }
 
-    let mut live_in = vec![RegBits::default(); n];
-    let mut live_out = vec![RegBits::default(); n];
+    let bcfg = f.block_cfg();
+    let nb = bcfg.blocks.len();
+    let mut b_use = vec![RegBits::default(); nb];
+    let mut b_def = vec![RegBits::default(); nb];
+    for (bid, block) in bcfg.blocks.iter().enumerate() {
+        let mut u = RegBits::default();
+        let mut d = RegBits::default();
+        for i in (block.start..block.end).rev() {
+            u = RegBits::transfer(&defs[i], &uses[i], &u);
+            d.union_with(&defs[i]);
+        }
+        b_use[bid] = u;
+        b_def[bid] = d;
+    }
+
+    let mut b_in = vec![RegBits::default(); nb];
+    let mut b_out = vec![RegBits::default(); nb];
     let mut changed = true;
     let mut iters = 0usize;
-    while changed && iters <= n.saturating_add(64) {
+    while changed && iters <= nb.saturating_add(64) {
         changed = false;
         iters += 1;
-        for i in (0..n).rev() {
-            if !f.reachable[i] {
-                continue;
-            }
+        for &bid in bcfg.rpo.iter().rev() {
             let mut out = RegBits::default();
-            for &succ in &f.succs[i] {
-                if f.reachable[succ] {
-                    out.union_with(&live_in[succ]);
-                }
+            for &succ in &bcfg.blocks[bid].succs {
+                out.union_with(&b_in[succ]);
             }
-            let next_in = RegBits::transfer(&defs[i], &uses[i], &out);
-            if out != live_out[i] || next_in != live_in[i] {
-                live_out[i] = out;
-                live_in[i] = next_in;
+            let next_in = RegBits::transfer(&b_def[bid], &b_use[bid], &out);
+            if out != b_out[bid] || next_in != b_in[bid] {
+                b_out[bid] = out;
+                b_in[bid] = next_in;
                 changed = true;
             }
         }
     }
 
+    let mut instr_live_out = vec![RegBits::default(); n];
     let mut peak_v = 0usize;
     let mut peak_a = 0usize;
     let mut peak_s = 0usize;
     let mut peak_v_instr = 0usize;
-    for i in 0..n {
-        if !f.reachable[i] {
-            continue;
+    for &bid in &bcfg.rpo {
+        let block = &bcfg.blocks[bid];
+        let mut live_out = b_out[bid];
+        for i in (block.start..block.end).rev() {
+            instr_live_out[i] = live_out;
+            let live_in = RegBits::transfer(&defs[i], &uses[i], &live_out);
+            let mut live_at = live_in;
+            live_at.union_with(&defs[i]);
+            let v = live_at.count_v();
+            if v > peak_v || (v == peak_v && v > 0 && i < peak_v_instr) {
+                peak_v = v;
+                peak_v_instr = i;
+            }
+            peak_a = peak_a.max(live_at.count_a());
+            peak_s = peak_s.max(live_at.count_s());
+            live_out = live_in;
         }
-        let mut live_at = live_in[i];
-        live_at.union_with(&defs[i]);
-        let v = live_at.count_v();
-        if v > peak_v {
-            peak_v = v;
-            peak_v_instr = i;
-        }
-        peak_a = peak_a.max(live_at.count_a());
-        peak_s = peak_s.max(live_at.count_s());
     }
 
     let spec = target.spec();
@@ -245,7 +302,7 @@ pub(crate) fn analyze_register_pressure_flow(
     let est_sgprs = round_up(max_s as u32, spec.sgpr_granule);
     let (waves, limiter) = estimate_occupancy(target, est_unified, est_sgprs, 0, None);
 
-    RegisterPressureReport {
+    let report = RegisterPressureReport {
         peak_live_vgprs: peak_v,
         peak_live_agprs: peak_a,
         peak_live_sgprs: peak_s,
@@ -260,6 +317,10 @@ pub(crate) fn analyze_register_pressure_flow(
         lds_bytes: None,
         estimated_waves_per_simd: waves,
         occupancy_limiter: limiter,
+    };
+    FlowLiveness {
+        report,
+        instr_live_out,
     }
 }
 
