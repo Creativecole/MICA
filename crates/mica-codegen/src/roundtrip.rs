@@ -408,6 +408,19 @@ pub fn analyze_binary(image: &[u8]) -> Result<BinaryAnalysis, String> {
     let listing = roundtrip_co(image, None)?;
     let mut metrics =
         mica_passes::rewrite::metrics::analyze_asm_metrics(&listing.assembly, listing.target)?;
+    enrich_binary_pressure(image, &listing, &mut metrics.pressure);
+    Ok(BinaryAnalysis {
+        target: listing.target.name(),
+        text_bytes: listing.encoded.len(),
+        metrics,
+    })
+}
+
+fn enrich_binary_pressure(
+    image: &[u8],
+    listing: &VerifiedText,
+    pressure: &mut mica_passes::rewrite::pressure::RegisterPressureReport,
+) {
     if let Ok(co) = mica_audit::elf::read_code_object(image) {
         if co.kernels.len() == 1 {
             if let Some(desc) = &co.kernels[0].descriptor {
@@ -423,7 +436,7 @@ pub fn analyze_binary(image: &[u8]) -> Result<BinaryAnalysis, String> {
                         .map(|n| n as u32)
                 });
                 mica_passes::rewrite::pressure::enrich_occupancy(
-                    &mut metrics.pressure,
+                    pressure,
                     listing.target,
                     desc.allocated_unified_vgprs,
                     desc.vgpr_split,
@@ -435,11 +448,31 @@ pub fn analyze_binary(image: &[u8]) -> Result<BinaryAnalysis, String> {
             }
         }
     }
-    Ok(BinaryAnalysis {
-        target: listing.target.name(),
-        text_bytes: listing.encoded.len(),
-        metrics,
-    })
+}
+
+/// Simulate multi-wavefront SIMD cycles and stalls for a verified AMDGPU code object.
+pub fn simulate_binary_perf(
+    image: &[u8],
+    loop_iters: u32,
+    waves_override: Option<u32>,
+) -> Result<mica_passes::rewrite::perf::CycleStallReport, String> {
+    let listing = roundtrip_co(image, None)?;
+    let mut pressure = mica_passes::rewrite::pressure::analyze_register_pressure(
+        &listing.assembly,
+        listing.target,
+    )?;
+    enrich_binary_pressure(image, &listing, &mut pressure);
+    let cfg = mica_passes::rewrite::perf::PerfConfig {
+        loop_iters,
+        waves_override,
+        ..mica_passes::rewrite::perf::PerfConfig::default()
+    };
+    mica_passes::rewrite::perf::simulate_asm_perf_with_pressure(
+        &listing.assembly,
+        listing.target,
+        &pressure,
+        &cfg,
+    )
 }
 
 /// Independently verify binary rewrite equivalence over ELF layout, CFG, dependencies, and hazards.

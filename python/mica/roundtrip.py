@@ -170,3 +170,8 @@ def optimize_binary(image: bytes) -> BinaryOptResult:
 def analyze_binary(image: bytes) -> dict:
     """Return static instruction mix, stall-cycle proxy, register pressure, and occupancy."""
     return json.loads(_native.analyze_binary(bytes(image)))
+
+
+def simulate_perf(image: bytes, *, loop_iters: int = 8, waves: int | None = None) -> dict:
+    """Simulate uncalibrated multi-wavefront SIMD cycles and stall breakdown."""
+    return json.loads(_native.simulate_perf(bytes(image), loop_iters, waves))

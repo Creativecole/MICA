@@ -769,3 +769,73 @@ fn metrics_splits_smem_stores_and_tracks_store_queues() {
     assert_eq!(m.stores, 3);
     assert!(m.estimated_stall_cycles > 0);
 }
+
+#[test]
+fn perf_sim_attributes_stalls_and_scales_with_waves() {
+    let with_nop = "\
+        buffer_load_dword v1, v0, s[4:7], 0 offen\n\
+        s_waitcnt vmcnt(0)\n\
+        s_nop 3\n\
+        v_add_u32 v2, v1, 1\n\
+        s_endpgm\n";
+    let no_nop = "\
+        buffer_load_dword v1, v0, s[4:7], 0 offen\n\
+        s_waitcnt vmcnt(0)\n\
+        v_add_u32 v2, v1, 1\n\
+        s_endpgm\n";
+    let p_base = pressure::analyze_register_pressure(with_nop, Target::Gfx942).unwrap();
+    let cfg_1w = perf::PerfConfig {
+        waves_override: Some(1),
+        ..perf::PerfConfig::default()
+    };
+    let cfg_4w = perf::PerfConfig {
+        waves_override: Some(4),
+        ..perf::PerfConfig::default()
+    };
+    let r_nop =
+        perf::simulate_asm_perf_with_pressure(with_nop, Target::Gfx942, &p_base, &cfg_1w).unwrap();
+    let r_clean =
+        perf::simulate_asm_perf_with_pressure(no_nop, Target::Gfx942, &p_base, &cfg_1w).unwrap();
+    let r_4w =
+        perf::simulate_asm_perf_with_pressure(no_nop, Target::Gfx942, &p_base, &cfg_4w).unwrap();
+
+    assert!(!r_nop.calibrated_on_silicon);
+    assert!(!r_clean.calibrated_on_silicon);
+    assert!(r_nop.stalls.vmem_wait_cycles > 0);
+    assert!(r_nop.stalls.nop_stall_cycles > r_clean.stalls.nop_stall_cycles);
+    assert!(r_nop.total_cycles > r_clean.total_cycles);
+    // 4 resident waves overlap VMEM latency so cycles per wave drop below 1-wave execution.
+    assert!(r_4w.total_cycles < r_clean.total_cycles * 4);
+}
+
+#[test]
+fn perf_sim_penalizes_lds_bank_conflicts_per_op() {
+    let swizzled = "\
+        v_and_b32 v21, 15, v0\n\
+        v_lshrrev_b32 v0, 4, v0\n\
+        v_and_b32 v22, 3, v0\n\
+        v_lshlrev_b32 v0, 7, v21\n\
+        v_xor_b32 v1, v21, v22\n\
+        v_lshlrev_b32 v1, 3, v1\n\
+        v_add_u32 v23, v0, v1\n\
+        ds_read_b64 v[4:5], v23 offset:49152\n\
+        s_waitcnt lgkmcnt(0)\n\
+        s_endpgm\n";
+    let plain = "\
+        v_and_b32 v21, 15, v0\n\
+        v_lshrrev_b32 v0, 4, v0\n\
+        v_and_b32 v22, 3, v0\n\
+        v_lshlrev_b32 v0, 7, v21\n\
+        v_lshlrev_b32 v1, 3, v22\n\
+        v_add_u32 v23, v0, v1\n\
+        ds_read_b64 v[4:5], v23 offset:49152\n\
+        s_waitcnt lgkmcnt(0)\n\
+        s_endpgm\n";
+    let r_swz = perf::simulate_asm_perf(swizzled, Target::Gfx942).unwrap();
+    let r_pln = perf::simulate_asm_perf(plain, Target::Gfx942).unwrap();
+    assert_eq!(r_swz.lds_conflicted_ops, 0);
+    assert_eq!(r_swz.stalls.lds_bank_conflict_cycles, 0);
+    assert!(r_pln.lds_conflicted_ops > 0);
+    assert!(r_pln.stalls.lds_bank_conflict_cycles > 0);
+    assert!(r_pln.total_cycles > r_swz.total_cycles);
+}

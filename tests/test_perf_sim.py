@@ -1,0 +1,244 @@
+"""Tests for the uncalibrated multi-wavefront scoreboard performance simulator."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from kernels.gemm_v2_lds_mfma import build_gemm_v2_lds_mfma
+from kernels.gemm_v3_swizzle_db import build_gemm_v3_swizzle_db
+from mica import compile as mica_compile, simulate_perf
+from mica.binary import benchmark_binary
+from mica.roundtrip import optimize_binary
+
+
+def _build_co(tmp_path: Path, name: str, body: str, target: str = "gfx942", lds: int = 0) -> bytes:
+    mc = shutil.which("llvm-mc")
+    lld = shutil.which("ld.lld")
+    if not mc or not lld:
+        pytest.skip("llvm-mc / ld.lld not installed")
+    asm = f""".text
+.amdgcn_target "amdgcn-amd-amdhsa--{target}"
+.globl {name}
+.p2align 8
+.type {name},@function
+{name}:
+{body}
+.Lfunc_end0:
+.size {name}, .Lfunc_end0-{name}
+
+.rodata
+.p2align 6
+.amdhsa_kernel {name}
+    .amdhsa_group_segment_fixed_size {lds}
+    .amdhsa_private_segment_fixed_size 0
+    .amdhsa_kernarg_size 16
+    .amdhsa_user_sgpr_count 2
+    .amdhsa_user_sgpr_kernarg_segment_ptr 1
+    .amdhsa_system_sgpr_workgroup_id_x 1
+    .amdhsa_system_vgpr_workitem_id 0
+    .amdhsa_accum_offset 32
+    .amdhsa_next_free_vgpr 40
+    .amdhsa_next_free_sgpr 24
+    .amdhsa_ieee_mode 1
+    .amdhsa_dx10_clamp 1
+.end_amdhsa_kernel
+
+.amdgpu_metadata
+---
+amdhsa.version:
+  - 1
+  - 2
+amdhsa.kernels:
+  - .args:
+      - .offset: 0
+        .size: 8
+        .value_kind: global_buffer
+      - .offset: 8
+        .size: 8
+        .value_kind: global_buffer
+    .group_segment_fixed_size: {lds}
+    .kernarg_segment_align: 8
+    .kernarg_segment_size: 16
+    .max_flat_workgroup_size: 64
+    .name: {name}
+    .private_segment_fixed_size: 0
+    .sgpr_count: 24
+    .symbol: {name}.kd
+    .vgpr_count: 40
+    .wavefront_size: 64
+...
+.end_amdgpu_metadata
+"""
+    obj = tmp_path / f"{name}.o"
+    co = tmp_path / f"{name}.co"
+    subprocess.run(
+        [mc, "-triple=amdgcn-amd-amdhsa", f"-mcpu={target}", "-filetype=obj", "-o", str(obj)],
+        input=asm,
+        text=True,
+        check=True,
+    )
+    subprocess.run([lld, "-shared", "-o", str(co), str(obj)], check=True)
+    return co.read_bytes()
+
+
+def test_perf_sim_reports_uncalibrated_and_tracks_nop_and_waves(tmp_path: Path) -> None:
+    with_nop = _build_co(
+        tmp_path,
+        "perf_with_nop",
+        """
+    s_load_dwordx2 s[4:5], s[0:1], 0x0
+    s_waitcnt lgkmcnt(0)
+    global_load_dword v1, v0, s[4:5] offset:0
+    s_waitcnt vmcnt(0)
+    s_nop 4
+    v_add_u32 v2, v1, 1
+    s_endpgm
+""",
+    )
+    no_nop = _build_co(
+        tmp_path,
+        "perf_no_nop",
+        """
+    s_load_dwordx2 s[4:5], s[0:1], 0x0
+    s_waitcnt lgkmcnt(0)
+    global_load_dword v1, v0, s[4:5] offset:0
+    s_waitcnt vmcnt(0)
+    v_add_u32 v2, v1, 1
+    s_endpgm
+""",
+    )
+    r_nop = simulate_perf(with_nop, waves=1)
+    r_clean = simulate_perf(no_nop, waves=1)
+    r_4w = simulate_perf(no_nop, waves=4)
+
+    assert r_nop["calibrated_on_silicon"] is False
+    assert r_clean["calibrated_on_silicon"] is False
+    assert r_nop["stalls"]["nop_stall_cycles"] > r_clean["stalls"]["nop_stall_cycles"]
+    assert r_nop["total_cycles"] > r_clean["total_cycles"]
+    assert r_nop["stalls"]["vmem_wait_cycles"] > 0
+    assert r_4w["waves_per_simd"] == 4
+    assert r_4w["occupancy_limiter"] == "override"
+    assert r_4w["total_cycles"] < r_clean["total_cycles"] * 4
+
+
+def test_perf_sim_distinguishes_hoisted_loads_and_lds_bank_conflicts(tmp_path: Path) -> None:
+    unhoisted = _build_co(
+        tmp_path,
+        "perf_unhoisted",
+        """
+    s_load_dwordx2 s[4:5], s[0:1], 0x0
+    s_waitcnt lgkmcnt(0)
+    v_add_u32 v2, v0, 1
+    v_add_u32 v3, v2, 2
+    v_add_u32 v4, v3, 3
+    v_add_u32 v5, v4, 4
+    global_load_dword v1, v0, s[4:5] offset:0
+    s_waitcnt vmcnt(0)
+    v_add_u32 v6, v1, v5
+    s_endpgm
+""",
+    )
+    hoisted = _build_co(
+        tmp_path,
+        "perf_hoisted",
+        """
+    s_load_dwordx2 s[4:5], s[0:1], 0x0
+    s_waitcnt lgkmcnt(0)
+    global_load_dword v1, v0, s[4:5] offset:0
+    v_add_u32 v2, v0, 1
+    v_add_u32 v3, v2, 2
+    v_add_u32 v4, v3, 3
+    v_add_u32 v5, v4, 4
+    s_waitcnt vmcnt(0)
+    v_add_u32 v6, v1, v5
+    s_endpgm
+""",
+    )
+    r_unh = simulate_perf(unhoisted, waves=1)
+    r_hoist = simulate_perf(hoisted, waves=1)
+    assert r_hoist["stalls"]["vmem_wait_cycles"] < r_unh["stalls"]["vmem_wait_cycles"]
+    assert r_hoist["total_cycles"] < r_unh["total_cycles"]
+
+    swizzled = _build_co(
+        tmp_path,
+        "perf_swizzled",
+        """
+    v_and_b32 v21, 15, v0
+    v_lshrrev_b32 v0, 4, v0
+    v_and_b32 v22, 3, v0
+    v_lshlrev_b32 v0, 7, v21
+    v_xor_b32 v1, v21, v22
+    v_lshlrev_b32 v1, 3, v1
+    v_add_u32 v23, v0, v1
+    ds_read_b64 v[4:5], v23 offset:49152
+    s_waitcnt lgkmcnt(0)
+    s_endpgm
+""",
+        lds=65536,
+    )
+    unswizzled = _build_co(
+        tmp_path,
+        "perf_unswizzled",
+        """
+    v_and_b32 v21, 15, v0
+    v_lshrrev_b32 v0, 4, v0
+    v_and_b32 v22, 3, v0
+    v_lshlrev_b32 v0, 7, v21
+    v_lshlrev_b32 v1, 3, v22
+    v_add_u32 v23, v0, v1
+    ds_read_b64 v[4:5], v23 offset:49152
+    s_waitcnt lgkmcnt(0)
+    s_endpgm
+""",
+        lds=65536,
+    )
+    r_swz = simulate_perf(swizzled, waves=1)
+    r_pln = simulate_perf(unswizzled, waves=1)
+    assert r_swz["lds_conflicted_ops"] == 0
+    assert r_swz["stalls"]["lds_bank_conflict_cycles"] == 0
+    assert r_pln["lds_conflicted_ops"] > 0
+    assert r_pln["stalls"]["lds_bank_conflict_cycles"] > 0
+    assert r_pln["total_cycles"] > r_swz["total_cycles"]
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_perf_sim_and_benchmark_binary_on_native_gemm(target: str) -> None:
+    for builder in (build_gemm_v2_lds_mfma, build_gemm_v3_swizzle_db):
+        k = builder(target=target)
+        res = mica_compile(k, backend="native")
+        rep = simulate_perf(res.emit_co(), loop_iters=4)
+        assert rep["target"] == target
+        assert rep["calibrated_on_silicon"] is False
+        assert rep["total_cycles"] > 0
+        assert rep["issued_instructions"] > 0
+        assert rep["ipc_per_simd"] > 0
+
+    k = build_gemm_v2_lds_mfma(target=target)
+    orig = mica_compile(k, backend="native").emit_co()
+    opt = optimize_binary(orig)
+    bench = benchmark_binary(orig, opt.rebuilt)
+    ps = bench["perf_sim"]
+    assert ps["calibrated_on_silicon"] is False
+    assert ps["before_cycles"] > 0
+    assert ps["after_cycles"] > 0
+    assert ps["delta_cycles"] == ps["after_cycles"] - ps["before_cycles"]
+
+
+def test_perf_sim_on_cached_pa_bf16() -> None:
+    cache = Path("target/aiter")
+    if not cache.is_dir():
+        pytest.skip("target/aiter cache not present")
+    candidates = sorted(cache.rglob("pa_p16_d128_bf16*.co"))
+    if not candidates:
+        candidates = sorted(cache.rglob("*pa_*bf16*.co"))
+    if not candidates:
+        pytest.skip("no cached pa_bf16 .co binary found")
+    data = candidates[0].read_bytes()
+    rep = simulate_perf(data, loop_iters=2)
+    assert rep["calibrated_on_silicon"] is False
+    assert rep["total_cycles"] > 0
+    assert rep["issued_instructions"] > 0

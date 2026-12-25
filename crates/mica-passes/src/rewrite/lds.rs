@@ -601,14 +601,23 @@ pub fn analyze_asm_lds_conflicts(
 
 /// Statically analyzes Wave64 LDS bank conflicts across a decoded instruction flow.
 pub(crate) fn analyze_flow_lds_conflicts(f: &Flow, target: Target) -> StaticLdsConflictReport {
+    analyze_flow_lds_conflicts_with_ops(f, target).0
+}
+
+/// Statically analyzes Wave64 LDS bank conflicts, returning per-instruction conflicted phases.
+pub(crate) fn analyze_flow_lds_conflicts_with_ops(
+    f: &Flow,
+    target: Target,
+) -> (StaticLdsConflictReport, Vec<usize>) {
     let banks = target.spec().lds_banks as usize;
     let mut report = StaticLdsConflictReport {
         banks,
         ..StaticLdsConflictReport::default()
     };
     let n = f.instrs.len();
+    let mut per_op = vec![0usize; n];
     if n == 0 {
-        return report;
+        return (report, per_op);
     }
 
     // Propagate abstract register states over the CFG (bounded iterations for fast termination).
@@ -697,6 +706,7 @@ pub(crate) fn analyze_flow_lds_conflicts(f: &Flow, target: Target) -> StaticLdsC
             report.max_way_conflict = op_max_way;
         }
         report.total_conflicted_phases += op_conflicted;
+        per_op[i] = op_conflicted;
         if op_max_way > 1 {
             report.conflicted_ops += 1;
         } else {
@@ -704,7 +714,7 @@ pub(crate) fn analyze_flow_lds_conflicts(f: &Flow, target: Target) -> StaticLdsC
         }
     }
 
-    report
+    (report, per_op)
 }
 
 #[cfg(test)]

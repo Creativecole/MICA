@@ -13,7 +13,7 @@ uv run python -m tools.optimize_waits_eval --aiter-cache target/aiter -o target/
 uv run python -m tools.optimize_waits_eval --binary --aiter-cache target/aiter -o target/emu-reports/optimize-binary.json
 ```
 
-Python entry points: `mica.compact_waits(image)`, `mica.optimize_waits(image)`, `mica.optimize_binary(image)`, `mica.analyze_binary(image)`, `mica.verify_equivalence(original, candidate)`, and opt-in `mica.repair_waits(image)` (strengthens explicit `vmcnt`/`lgkmcnt` counters or `s_nop 0` slots at fixed offsets on rejected baselines; separate from equivalence-preserving optimization and makes no equivalence claim about racy original inputs).
+Python entry points: `mica.compact_waits(image)`, `mica.optimize_waits(image)`, `mica.optimize_binary(image)`, `mica.analyze_binary(image)`, `mica.simulate_perf(image, *, loop_iters=8, waves=None)`, `mica.verify_equivalence(original, candidate)`, and opt-in `mica.repair_waits(image)` (strengthens explicit `vmcnt`/`lgkmcnt` counters or `s_nop 0` slots at fixed offsets on rejected baselines; separate from equivalence-preserving optimization and makes no equivalence claim about racy original inputs).
 
 ## Pipeline and Invariants
 
@@ -26,6 +26,7 @@ Python entry points: `mica.compact_waits(image)`, `mica.optimize_waits(image)`, 
 - **DAG list scheduling (`schedule.rs`):** latency-aware, pressure-guarded hoisting of loads preserving same-queue FIFO issue order, avoiding peak live VGPR/SGPR regressions, and keeping `s_clause` atomic bundles intact while optimizing surrounding ops.
 - **Wait, hazard-slot, and NOP passes (`waits.rs`, `schedule.rs`, `binary.rs`):** redundant wait elimination, intra-block wait sinking, adjacent wait merging, `fill_nop_slots`, cross-basic-block wait motion across single-predecessor unconditional and asymmetric conditional branches, and `s_nop` removal and binary-search wait-state shrinking checked against a local 16-state `HazardModel`.
 - **Pressure and metrics (`pressure.rs`, `metrics.rs`):** CFG backward liveness peak register pressure and occupancy estimation enriched with ELF kernel descriptor allocations and LDS size, plus static stall-cycle proxy metrics.
+- **Multi-wavefront performance simulator (`perf.rs`):** uncalibrated CPU scoreboard simulator modeling resident waves per SIMD, round-robin issue across execution pipes, RAW/WAW register scoreboards, `s_waitcnt` queue retirement, L2/HBM VMEM latency tiers, barriers, `s_nop` wait states, and per-op LDS bank-conflict penalties. Exposed as `mica.simulate_perf(...)` and embedded under `perf_sim` in `mica benchmark` reports. Always sets `calibrated_on_silicon: false` until calibrated on physical MI300X/MI350X counters.
 
 Preconditions: one full-text kernel without relocations or indirect control flow. Raw wait immediates and `expcnt` stay strict fences.
 

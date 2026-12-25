@@ -11,7 +11,7 @@ from typing import Any
 
 from mica import _native
 from mica.emu import emulate_co
-from mica.roundtrip import analyze_binary, optimize_binary, optimize_waits
+from mica.roundtrip import analyze_binary, optimize_binary, optimize_waits, simulate_perf
 
 
 def verify_equivalence(
@@ -142,6 +142,19 @@ def benchmark_binary(
         "estimated_waves_per_simd": ap["estimated_waves_per_simd"] - bp["estimated_waves_per_simd"],
     }
 
+    perf_before = simulate_perf(orig_bytes)
+    perf_after = simulate_perf(cand_bytes)
+    bc, ac = perf_before["total_cycles"], perf_after["total_cycles"]
+    perf_sim = {
+        "calibrated_on_silicon": False,
+        "before_cycles": bc,
+        "after_cycles": ac,
+        "delta_cycles": ac - bc,
+        "delta_pct": round(100.0 * (bc - ac) / bc, 2) if bc > 0 else 0.0,
+        "before": perf_before,
+        "after": perf_after,
+    }
+
     result: dict[str, Any] = {
         "verified": True,
         "target": before["target"],
@@ -149,6 +162,7 @@ def benchmark_binary(
         "before": before,
         "after": after,
         "deltas": deltas,
+        "perf_sim": perf_sim,
         "cpu_replay": None,
         "hardware": {"status": "NOT_RUN"},
     }

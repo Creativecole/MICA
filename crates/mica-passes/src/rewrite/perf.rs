@@ -1,0 +1,596 @@
+//! Multi-wavefront scoreboard and pipeline performance simulator for AMDGCN binaries.
+//!
+//! Models resident wavefront occupancy per SIMD, round-robin issue across 9 execution pipes,
+//! register-level RAW/WAW scoreboards, `s_waitcnt` queue retirement, L2/HBM VMEM latency tiers,
+//! barriers, `s_nop` wait states, and static LDS bank-conflict overhead. Absolute cycles are
+//! uncalibrated until measured against physical MI300X/MI350X counters.
+
+use std::collections::{HashMap, VecDeque};
+
+use mica_isa::{
+    asm::{ParsedOperand, RegFile as AsmRegFile},
+    lookup_op, OpClass, Target,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    flow,
+    rewrite::{
+        dep, explicit_vm_lgkm_wait,
+        latency::{op_profile, ExecPipe},
+        lds::analyze_flow_lds_conflicts_with_ops,
+        pressure::{analyze_register_pressure, RegisterPressureReport},
+    },
+};
+
+/// Configuration knobs for the uncalibrated multi-wavefront performance simulator.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerfConfig {
+    /// Maximum iterations executed per detected loop backedge per wave.
+    pub loop_iters: u32,
+    /// Optional override for resident wavefronts per SIMD (`1..=8`).
+    pub waves_override: Option<u32>,
+    /// Nominal latency (shader clocks) for an L2-hit VMEM load or DMA.
+    pub vmem_l2_hit_cycles: u32,
+    /// Nominal latency (shader clocks) for an HBM-miss VMEM load or DMA.
+    pub vmem_hbm_miss_cycles: u32,
+    /// Deterministic L2 hit-rate percentage (`0..=100`) across issued VMEM loads.
+    pub vmem_hit_rate_pct: u8,
+    /// Nominal latency for a read-only kernarg `s_load_*`.
+    pub smem_kernarg_cycles: u32,
+    /// Nominal latency for a non-kernarg scalar memory operation.
+    pub smem_global_cycles: u32,
+    /// Safety cap on simulated instructions issued per wavefront.
+    pub max_steps_per_wave: usize,
+}
+
+impl Default for PerfConfig {
+    fn default() -> Self {
+        Self {
+            loop_iters: 8,
+            waves_override: None,
+            vmem_l2_hit_cycles: 120,
+            vmem_hbm_miss_cycles: 320,
+            vmem_hit_rate_pct: 75,
+            smem_kernarg_cycles: 40,
+            smem_global_cycles: 120,
+            max_steps_per_wave: 200_000,
+        }
+    }
+}
+
+/// Attributed stall cycles across all modeled hazard and memory classes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StallBreakdown {
+    /// Cycles spent waiting on `vmcnt` thresholds.
+    pub vmem_wait_cycles: u64,
+    /// Cycles spent waiting on `lgkmcnt` thresholds.
+    pub lgkm_wait_cycles: u64,
+    /// Cycles spent waiting on VALU/SALU register RAW/WAW scoreboard readiness.
+    pub valu_raw_cycles: u64,
+    /// Cycles spent waiting on MFMA scoreboard readiness or MFMA pipe occupancy.
+    pub mfma_stall_cycles: u64,
+    /// Extra cycles added by statically detected LDS bank conflicts.
+    pub lds_bank_conflict_cycles: u64,
+    /// Cycles spent idling at `s_barrier` waiting for peer waves.
+    pub barrier_wait_cycles: u64,
+    /// Cycles spent retiring explicit `s_nop` wait states.
+    pub nop_stall_cycles: u64,
+    /// Cycles spent blocked on shared non-MFMA execution-pipe occupancy.
+    pub pipe_contention_cycles: u64,
+}
+
+/// Aggregate busy issue cycles per modeled execution pipe.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipeUtilization {
+    /// Vector ALU pipe busy cycles.
+    pub valu_cycles: u64,
+    /// Transcendental pipe busy cycles.
+    pub trans_cycles: u64,
+    /// Matrix FMA pipe busy cycles.
+    pub mfma_cycles: u64,
+    /// Scalar ALU pipe busy cycles.
+    pub salu_cycles: u64,
+    /// Vector memory pipe busy cycles.
+    pub vmem_cycles: u64,
+    /// LDS pipe busy cycles.
+    pub lds_cycles: u64,
+    /// Scalar memory pipe busy cycles.
+    pub smem_cycles: u64,
+    /// Branch/barrier pipe busy cycles.
+    pub branch_cycles: u64,
+}
+
+impl PipeUtilization {
+    fn add(&mut self, pipe: ExecPipe, cycles: u64) {
+        match pipe {
+            ExecPipe::Valu => self.valu_cycles += cycles,
+            ExecPipe::Trans => self.trans_cycles += cycles,
+            ExecPipe::Mfma => self.mfma_cycles += cycles,
+            ExecPipe::Salu => self.salu_cycles += cycles,
+            ExecPipe::Vmem => self.vmem_cycles += cycles,
+            ExecPipe::Lds => self.lds_cycles += cycles,
+            ExecPipe::Smem => self.smem_cycles += cycles,
+            ExecPipe::Branch => self.branch_cycles += cycles,
+            ExecPipe::Misc => {}
+        }
+    }
+}
+
+/// Cycle and stall report emitted by the multi-wavefront SIMD performance simulator.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CycleStallReport {
+    /// Target architecture name (`"gfx942"` or `"gfx950"`).
+    pub target: String,
+    /// Always `false` until calibrated against physical hardware counters.
+    pub calibrated_on_silicon: bool,
+    /// Plain disclosure of simulation scope.
+    pub model_note: String,
+    /// Simulated resident wavefronts per SIMD (`1..=8`).
+    pub waves_per_simd: u32,
+    /// Resource limiting occupancy (`"vgpr"`, `"sgpr"`, `"lds"`, `"wave_limit"`, or `"override"`).
+    pub occupancy_limiter: String,
+    /// Loop backedge iteration bound used during simulation.
+    pub loop_iters: u32,
+    /// Total simulated shader clocks for all resident waves on one SIMD to retire.
+    pub total_cycles: u64,
+    /// Cycles during which at least one wave issued an instruction.
+    pub busy_cycles: u64,
+    /// Cycles during which no resident wave was eligible to issue.
+    pub stall_cycles: u64,
+    /// Total instructions issued across all resident waves.
+    pub issued_instructions: u64,
+    /// Effective instructions issued per simulated clock per SIMD.
+    pub ipc_per_simd: f64,
+    /// Count of statically bank-conflicted DS instructions observed.
+    pub lds_conflicted_ops: usize,
+    /// Per-reason stall cycle attribution.
+    pub stalls: StallBreakdown,
+    /// Per-pipe busy issue cycle totals.
+    pub pipes: PipeUtilization,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StallReason {
+    VmemWait,
+    LgkmWait,
+    ValuRaw,
+    Mfma,
+    Barrier,
+    Nop,
+    PipeContention,
+}
+
+struct SimWave {
+    pc: usize,
+    v_ready: [u64; 256],
+    a_ready: [u64; 256],
+    s_ready: [u64; 128],
+    spec_ready: [u64; 4],
+    v_mfma: [bool; 256],
+    a_mfma: [bool; 256],
+    vm_done: VecDeque<u64>,
+    lgkm_done: VecDeque<u64>,
+    nop_until: u64,
+    at_barrier: bool,
+    halted: bool,
+    backedge_counts: HashMap<usize, u32>,
+    steps: usize,
+    vmem_seq: u64,
+}
+
+impl SimWave {
+    fn new(entry: usize) -> Self {
+        Self {
+            pc: entry,
+            v_ready: [0; 256],
+            a_ready: [0; 256],
+            s_ready: [0; 128],
+            spec_ready: [0; 4],
+            v_mfma: [false; 256],
+            a_mfma: [false; 256],
+            vm_done: VecDeque::new(),
+            lgkm_done: VecDeque::new(),
+            nop_until: 0,
+            at_barrier: false,
+            halted: false,
+            backedge_counts: HashMap::new(),
+            steps: 0,
+            vmem_seq: 0,
+        }
+    }
+
+    fn reg_ready(&self, file: AsmRegFile, idx: u16) -> (u64, bool) {
+        let i = usize::from(idx);
+        match file {
+            AsmRegFile::V if i < 256 => (self.v_ready[i], self.v_mfma[i]),
+            AsmRegFile::A if i < 256 => (self.a_ready[i], self.a_mfma[i]),
+            AsmRegFile::S if i < 128 => (self.s_ready[i], false),
+            _ => (0, false),
+        }
+    }
+
+    fn set_reg_ready(&mut self, file: AsmRegFile, idx: u16, ready: u64, from_mfma: bool) {
+        let i = usize::from(idx);
+        match file {
+            AsmRegFile::V if i < 256 => {
+                self.v_ready[i] = ready;
+                self.v_mfma[i] = from_mfma;
+            }
+            AsmRegFile::A if i < 256 => {
+                self.a_ready[i] = ready;
+                self.a_mfma[i] = from_mfma;
+            }
+            AsmRegFile::S if i < 128 => {
+                self.s_ready[i] = ready;
+            }
+            _ => {}
+        }
+    }
+}
+
+struct PreInstr {
+    class: Option<OpClass>,
+    pipe: ExecPipe,
+    issue_cycles: u64,
+    result_latency: u64,
+    rw: dep::FullRw,
+    wait: Option<(Option<u8>, Option<u8>)>,
+    nop_states: u64,
+    is_kernarg_sload: bool,
+    is_branch: bool,
+    is_uncond_branch: bool,
+    is_endpgm: bool,
+    branch_target: Option<usize>,
+}
+
+fn attribute_stall(stalls: &mut StallBreakdown, reason: StallReason, delta: u64) {
+    match reason {
+        StallReason::VmemWait => stalls.vmem_wait_cycles += delta,
+        StallReason::LgkmWait => stalls.lgkm_wait_cycles += delta,
+        StallReason::ValuRaw => stalls.valu_raw_cycles += delta,
+        StallReason::Mfma => stalls.mfma_stall_cycles += delta,
+        StallReason::Barrier => stalls.barrier_wait_cycles += delta,
+        StallReason::Nop => stalls.nop_stall_cycles += delta,
+        StallReason::PipeContention => stalls.pipe_contention_cycles += delta,
+    }
+}
+
+fn next_ready(
+    w: &SimWave,
+    pi: &PreInstr,
+    t: u64,
+    pipe_free: &[u64; ExecPipe::PIPE_COUNT],
+) -> (u64, StallReason) {
+    if w.at_barrier {
+        return (u64::MAX, StallReason::Barrier);
+    }
+    let mut ready = t;
+    let mut reason = StallReason::PipeContention;
+
+    if w.nop_until > ready {
+        ready = w.nop_until;
+        reason = StallReason::Nop;
+    }
+    if let Some((vm, lgkm)) = pi.wait {
+        if let Some(v) = vm {
+            let need = usize::from(v);
+            if w.vm_done.len() > need {
+                let idx = w.vm_done.len() - need - 1;
+                let done = w.vm_done.iter().take(idx + 1).copied().max().unwrap_or(0);
+                if done > ready {
+                    ready = done;
+                    reason = StallReason::VmemWait;
+                }
+            }
+        }
+        if let Some(l) = lgkm {
+            let need = usize::from(l);
+            if w.lgkm_done.len() > need {
+                let idx = w.lgkm_done.len() - need - 1;
+                let done = w.lgkm_done.iter().take(idx + 1).copied().max().unwrap_or(0);
+                if done > ready {
+                    ready = done;
+                    reason = StallReason::LgkmWait;
+                }
+            }
+        }
+    }
+
+    let is_mfma_cur = pi.class == Some(OpClass::Mfma);
+    for r in pi.rw.reads.iter().chain(&pi.rw.writes) {
+        let (rt, from_mfma) = w.reg_ready(r.file, r.idx);
+        if rt > ready {
+            ready = rt;
+            reason = if from_mfma || is_mfma_cur {
+                StallReason::Mfma
+            } else {
+                StallReason::ValuRaw
+            };
+        }
+    }
+    let spec_mask = pi.rw.spec_reads | pi.rw.spec_writes;
+    for bit in 0..4u8 {
+        if (spec_mask & (1 << bit)) != 0 {
+            let rt = w.spec_ready[usize::from(bit)];
+            if rt > ready {
+                ready = rt;
+                reason = StallReason::ValuRaw;
+            }
+        }
+    }
+
+    let pf = pipe_free[pi.pipe.index()];
+    if pf > ready {
+        ready = pf;
+        reason = if pi.pipe == ExecPipe::Mfma {
+            StallReason::Mfma
+        } else {
+            StallReason::PipeContention
+        };
+    }
+    (ready, reason)
+}
+
+/// Simulates multi-wavefront execution using default config and inferred occupancy.
+pub fn simulate_asm_perf(asm_text: &str, target: Target) -> Result<CycleStallReport, String> {
+    let pressure = analyze_register_pressure(asm_text, target)?;
+    simulate_asm_perf_with_pressure(asm_text, target, &pressure, &PerfConfig::default())
+}
+
+/// Simulates multi-wavefront SIMD execution with ELF-enriched occupancy metadata.
+pub fn simulate_asm_perf_with_pressure(
+    asm_text: &str,
+    target: Target,
+    pressure: &RegisterPressureReport,
+    cfg: &PerfConfig,
+) -> Result<CycleStallReport, String> {
+    let f = flow::flow(asm_text)?;
+    let (lds, lds_per_op) = analyze_flow_lds_conflicts_with_ops(&f, target);
+
+    let pre: Vec<PreInstr> = f
+        .instrs
+        .iter()
+        .enumerate()
+        .map(|(i, ins)| {
+            let mnem = ins.mnemonic.as_str();
+            let spec = lookup_op(mnem, ins.has_lds_mod());
+            let class = spec.map(|s| s.class);
+            let prof = op_profile(target, class, mnem);
+            let nop_states = if class == Some(OpClass::Nop) {
+                match ins.operands.first() {
+                    Some(ParsedOperand::Int(v)) => ((*v).clamp(0, 15) + 1) as u64,
+                    _ => 1,
+                }
+            } else {
+                0
+            };
+            let is_kernarg_sload = mnem.starts_with("s_load_")
+                && matches!(
+                    ins.operands.get(1),
+                    Some(ParsedOperand::Reg {
+                        file: AsmRegFile::S,
+                        start: 0,
+                        count: 2
+                    })
+                );
+            let is_branch = class == Some(OpClass::Branch);
+            let branch_target = is_branch
+                .then(|| f.succs[i].iter().copied().find(|&s| s != i + 1))
+                .flatten();
+            let mfma_lat = spec.map_or(0u64, |s| u64::from(s.matrix_waits(target).0) * 4);
+            let base_lat = u64::from(prof.result_latency).max(mfma_lat);
+            PreInstr {
+                class,
+                pipe: prof.pipe,
+                issue_cycles: u64::from(prof.issue_cycles),
+                result_latency: base_lat,
+                rw: dep::full_rw(ins),
+                wait: explicit_vm_lgkm_wait(ins),
+                nop_states,
+                is_kernarg_sload,
+                is_branch,
+                is_uncond_branch: mnem == "s_branch",
+                is_endpgm: class == Some(OpClass::Endpgm),
+                branch_target,
+            }
+        })
+        .collect();
+
+    let (waves_per_simd, limiter) = match cfg.waves_override {
+        Some(w) => (w.clamp(1, 8), "override".to_owned()),
+        None => (
+            pressure.estimated_waves_per_simd.clamp(1, 8),
+            pressure.occupancy_limiter.clone(),
+        ),
+    };
+    let n_waves = waves_per_simd as usize;
+    let mut waves: Vec<SimWave> = (0..n_waves).map(|_| SimWave::new(0)).collect();
+    let mut pipe_free = [0u64; ExecPipe::PIPE_COUNT];
+    let mut stalls = StallBreakdown::default();
+    let mut pipes = PipeUtilization::default();
+    let mut t = 0u64;
+    let mut stall_cycles = 0u64;
+    let mut issued = 0u64;
+    let mut rr_next = 0usize;
+    let n_instrs = pre.len();
+
+    loop {
+        if waves.iter().all(|w| w.halted) {
+            break;
+        }
+        // Release all active waves parked at a barrier simultaneously.
+        if waves.iter().all(|w| w.halted || w.at_barrier) {
+            for w in &mut waves {
+                if !w.halted {
+                    w.at_barrier = false;
+                }
+            }
+            continue;
+        }
+
+        let mut issued_wave: Option<usize> = None;
+        let mut soonest: Option<(u64, StallReason)> = None;
+        for off in 0..n_waves {
+            let wi = (rr_next + off) % n_waves;
+            let w = &waves[wi];
+            if w.halted {
+                continue;
+            }
+            if w.pc >= n_instrs || w.steps >= cfg.max_steps_per_wave {
+                waves[wi].halted = true;
+                continue;
+            }
+            let (rt, reason) = next_ready(w, &pre[w.pc], t, &pipe_free);
+            if rt <= t {
+                issued_wave = Some(wi);
+                break;
+            }
+            if soonest.is_none_or(|(best_t, _)| rt < best_t) {
+                soonest = Some((rt, reason));
+            }
+        }
+
+        let Some(wi) = issued_wave else {
+            let Some((next_t, reason)) = soonest else {
+                break;
+            };
+            if next_t == u64::MAX || next_t <= t {
+                break;
+            }
+            let delta = next_t - t;
+            t = next_t;
+            stall_cycles += delta;
+            attribute_stall(&mut stalls, reason, delta);
+            continue;
+        };
+
+        let w = &mut waves[wi];
+        let pc = w.pc;
+        let pi = &pre[pc];
+        w.steps += 1;
+        issued += 1;
+        rr_next = (wi + 1) % n_waves;
+
+        let lds_extra = (lds_per_op[pc] as u64) * 4;
+        if lds_extra > 0 {
+            stalls.lds_bank_conflict_cycles += lds_extra;
+        }
+        let occ = pi.issue_cycles + lds_extra;
+        pipe_free[pi.pipe.index()] = t + occ;
+        pipes.add(pi.pipe, occ);
+
+        let lat = match pi.class {
+            Some(OpClass::VmemLoad | OpClass::VmemLdsDma | OpClass::ScratchLoad) => {
+                let hit = ((w.vmem_seq.wrapping_mul(37)) % 100) < u64::from(cfg.vmem_hit_rate_pct);
+                w.vmem_seq = w.vmem_seq.wrapping_add(1);
+                u64::from(if hit {
+                    cfg.vmem_l2_hit_cycles
+                } else {
+                    cfg.vmem_hbm_miss_cycles
+                })
+            }
+            Some(OpClass::Smem) => u64::from(if pi.is_kernarg_sload {
+                cfg.smem_kernarg_cycles
+            } else {
+                cfg.smem_global_cycles
+            }),
+            Some(OpClass::DsRead | OpClass::DsWrite) => pi.result_latency + lds_extra,
+            _ => pi.result_latency,
+        };
+
+        if let Some((vm, lgkm)) = pi.wait {
+            if let Some(v) = vm {
+                while w.vm_done.len() > usize::from(v) {
+                    w.vm_done.pop_front();
+                }
+            }
+            if let Some(l) = lgkm {
+                while w.lgkm_done.len() > usize::from(l) {
+                    w.lgkm_done.pop_front();
+                }
+            }
+        }
+        if pi.class == Some(OpClass::Nop) {
+            w.nop_until = w.nop_until.max(t + pi.nop_states * 4);
+        }
+        let done_at = t + lat;
+        match pi.class {
+            Some(
+                OpClass::VmemLoad
+                | OpClass::VmemStore
+                | OpClass::VmemLdsDma
+                | OpClass::ScratchLoad
+                | OpClass::ScratchStore,
+            ) => w.vm_done.push_back(done_at),
+            Some(OpClass::DsRead | OpClass::DsWrite | OpClass::Smem) => {
+                w.lgkm_done.push_back(done_at);
+            }
+            _ => {}
+        }
+
+        let from_mfma = pi.class == Some(OpClass::Mfma);
+        for wr in &pi.rw.writes {
+            w.set_reg_ready(wr.file, wr.idx, done_at, from_mfma);
+        }
+        for bit in 0..4u8 {
+            if (pi.rw.spec_writes & (1 << bit)) != 0 {
+                w.spec_ready[usize::from(bit)] = done_at;
+            }
+        }
+
+        if pi.is_endpgm {
+            w.halted = true;
+            continue;
+        }
+        if pi.class == Some(OpClass::Barrier) {
+            w.at_barrier = true;
+            w.pc = pc + 1;
+            continue;
+        }
+        if pi.is_branch {
+            if let Some(bt) = pi.branch_target {
+                if bt <= pc {
+                    let count = w.backedge_counts.entry(pc).or_insert(0);
+                    if *count + 1 < cfg.loop_iters {
+                        *count += 1;
+                        w.pc = bt;
+                        continue;
+                    }
+                    *count = 0;
+                    w.pc = pc + 1;
+                    continue;
+                }
+                if pi.is_uncond_branch {
+                    w.pc = bt;
+                    continue;
+                }
+            }
+        }
+        w.pc = pc + 1;
+    }
+
+    let total_cycles = t;
+    let busy_cycles = total_cycles.saturating_sub(stall_cycles);
+    let ipc_per_simd = if total_cycles == 0 {
+        0.0
+    } else {
+        issued as f64 / total_cycles as f64
+    };
+    Ok(CycleStallReport {
+        target: target.name().to_owned(),
+        calibrated_on_silicon: false,
+        model_note: "uncalibrated CPU multi-wavefront scoreboard model; absolute cycles require MI300X/MI350X hardware calibration".to_owned(),
+        waves_per_simd,
+        occupancy_limiter: limiter,
+        loop_iters: cfg.loop_iters,
+        total_cycles,
+        busy_cycles,
+        stall_cycles,
+        issued_instructions: issued,
+        ipc_per_simd,
+        lds_conflicted_ops: lds.conflicted_ops,
+        stalls,
+        pipes,
+    })
+}

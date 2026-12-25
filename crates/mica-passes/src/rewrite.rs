@@ -18,6 +18,7 @@ mod equiv_indep;
 pub mod latency;
 pub mod lds;
 pub mod metrics;
+pub mod perf;
 pub mod pressure;
 pub mod repair;
 mod schedule;
