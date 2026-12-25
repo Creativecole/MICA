@@ -1,10 +1,21 @@
 # MICA
 
-**Machine Instruction Compiler & Analyzer for AMD CDNA GPUs**
+**Machine Instruction Compiler & Analyzer for AMD CDNA GPUs.**
 
-MICA is an instruction-level Python DSL and Rust toolchain for AMD CDNA GPUs: deterministic compilation to ELF64, formal layout/address/regalloc verification, Wave64 CPU emulation, and equivalence-checked binary rewriting.
+MICA is an instruction-level Python DSL and Rust toolchain targeting CDNA 3 (**gfx942** / MI300X)
+and CDNA 4 (**gfx950** / MI350X): deterministic compilation to native ELF64 `.co`, independent
+formal verification (Lean 4 / Z3 / `mica-verify`), Wave64 CPU emulation, and equivalence-checked
+binary rewriting.
 
-Targets: **gfx942** (CDNA 3 / MI300X) and **gfx950** (CDNA 4 / MI350X); both CPU-verified, awaiting hardware runs.
+> Both `gfx942` and `gfx950` targets are CPU-verified (including LLVM 22 differential tests);
+> physical silicon benchmarks remain `NOT_RUN` until executed on hardware.
+
+| Layer | What it provides | Reference |
+| --- | --- | --- |
+| **Compiler & DSL** | Exact-order Python DSL, CFG `s_waitcnt` lowering, aligned `v`/`s`/`a` regalloc, CDNA hazard padding, native ELF64 emitter | [Architecture][arch] · [Kernels][kernels] |
+| **Formal Verification** | Lean 4 layout/swizzle/regalloc proofs, Z3 BitVec address safety, independent `mica-verify` TCB (zero dep on `mica-passes`) | [Verification][formal] · [Threat Model][threat] |
+| **Wave64 Emulator** | Pure-Rust CPU interpreter, `check_async` dual-wave-order replay, dynamic hazards, MFMA/MX models, structured traces | [Emulation][emulation] |
+| **Binary Rewriter** | Alias-aware DAG scheduler, wait/NOP compaction, independent CFG+DAG equivalence verifier (`equiv.rs`) | [Binary Rewrite][rewrite] · [MI300X Guide][roofline] |
 
 ## Install
 
@@ -13,7 +24,9 @@ uv sync --locked --extra dev
 uv run maturin develop --release
 ```
 
-Requires Rust 1.86+, Python 3.12+, and [uv](https://docs.astral.sh/uv/). Optional tools: LLVM 22 (`llvm-mc`, `llvm-objdump`, `ld.lld`), Lean 4 and Z3 (`--extra verify`), and PyTorch (`--with torch`).
+Requires Rust 1.86+, Python 3.12+, and [uv](https://docs.astral.sh/uv/) (zero mandatory third-party
+Python runtime dependencies). Optional extras: LLVM 22 (`llvm-mc`, `llvm-objdump`, `ld.lld`),
+Lean 4 + Z3 (`--extra verify`), and PyTorch (`--with torch`).
 
 ## Example
 
@@ -50,25 +63,31 @@ kernel.emulate(grid=(cdiv(n, 256), 1, 1), args=(x, y, z, n), check_async=True)
 assert np.array_equal(z, x + y)
 ```
 
-`compile` lowers waits, allocates registers, pads hazards, checks invariants, and emits a native `.co`. `emulate(..., check_async=True)` runs the emitted machine code on the CPU across two wave orders with deferred global stores.
+`compile` lowers waits, allocates registers, pads hazards, audits invariants, and emits a native
+`.co` (`kernel.save_co("vadd.co")`). `emulate(..., check_async=True)` executes the emitted machine
+code on CPU across two opposite wave orders with deferred global stores.
 
-The same code objects work from the CLI:
+The same `.co` binary works directly from the CLI:
 
 ```sh
 uv run mica vadd.co --strict
-uv run mica optimize original.co -o optimized.co
-uv run mica verify --equivalence original.co optimized.co --case vadd
+uv run mica optimize vadd.co -o vadd_opt.co
+uv run mica verify --equivalence vadd.co vadd_opt.co --case vadd
 ```
-
-See [kernels][kernels], [emulation][emulation], [binary rewriting][rewrite], and [formal verification][formal].
 
 ## Development
 
-    cargo test --workspace --exclude mica-py
-    uv run python -m tools.check_binding
-    uv run pytest -ra
+```sh
+cargo test --workspace --exclude mica-py
+uv run python -m tools.check_binding
+uv run pytest -ra
+```
 
-See [AGENTS.md][agents] for the repository map and invariants. Design notes live in [architecture][arch], [threat model][threat], [MI300X profiling][roofline], and [docs/][docs].
+Repository map and invariants live in [AGENTS.md][agents]; structural laws, file-size ratchets, and
+executable doc tests are enforced automatically in `tests/test_architecture.py` and
+`tests/test_docs.py`. Full documentation is in [docs/][docs].
+
+## Acknowledgments
 
 Inspired by [rumisle/thin](https://github.com/rumisle/thin).
 
