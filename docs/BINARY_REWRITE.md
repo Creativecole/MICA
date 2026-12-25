@@ -21,8 +21,10 @@ Python entry points: `mica.compact_waits(image)`, `mica.optimize_waits(image)`, 
 
 - **Dependency tracking (`dep.rs`):** explicit and implicit register dependencies (`SCC`, `VCC`, `EXEC`, `M0`) plus control/sync fences.
 - **Alias analysis (`alias.rs`):** `Kernarg`, `Global`, `Lds`, `Scratch`, and `Unknown` address spaces, intra-block value-versioned base and constant-offset interval checks, and `v_xor_b32` constant-mask separation for XOR-swizzled double buffers.
-- **DAG list scheduling (`schedule.rs`):** pressure-guarded hoisting of loads preserving same-queue FIFO issue order, avoiding peak live VGPR/SGPR regressions, and keeping `s_clause` atomic bundles intact while optimizing surrounding ops.
-- **Hazard-slot filling and NOP cleanup (`schedule.rs`, `binary.rs`):** `fill_nop_slots`, cross-basic-block wait motion across single-predecessor unconditional and asymmetric conditional branches, and `s_nop` removal and binary-search wait-state shrinking checked against a local 16-state `HazardModel`.
+- **Target latency model (`latency.rs`):** CDNA 3 (`gfx942`) and CDNA 4 (`gfx950`) issue-pipe (`Valu`, `Trans`, `Salu`, `Mfma`, `Vmem`, `Lds`, `Smem`, `Branch`) and latency profiles feeding the DAG scheduler and stall-cycle proxy.
+- **Static LDS bank-conflict analyzer (`lds.rs`):** forward abstract-interpretation pass over Wave64 lane IDs (`v0 = [0..63]`) and wave-uniform SGPRs resolving `ds_read*`/`ds_write*` per-lane addresses to exact 32-bank (`gfx942`) / 64-bank (`gfx950`) phase conflict reports.
+- **DAG list scheduling (`schedule.rs`):** latency-aware, pressure-guarded hoisting of loads preserving same-queue FIFO issue order, avoiding peak live VGPR/SGPR regressions, and keeping `s_clause` atomic bundles intact while optimizing surrounding ops.
+- **Wait, hazard-slot, and NOP passes (`waits.rs`, `schedule.rs`, `binary.rs`):** redundant wait elimination, intra-block wait sinking, adjacent wait merging, `fill_nop_slots`, cross-basic-block wait motion across single-predecessor unconditional and asymmetric conditional branches, and `s_nop` removal and binary-search wait-state shrinking checked against a local 16-state `HazardModel`.
 - **Pressure and metrics (`pressure.rs`, `metrics.rs`):** CFG backward liveness peak register pressure and occupancy estimation enriched with ELF kernel descriptor allocations and LDS size, plus static stall-cycle proxy metrics.
 
 Preconditions: one full-text kernel without relocations or indirect control flow. Raw wait immediates and `expcnt` stay strict fences.

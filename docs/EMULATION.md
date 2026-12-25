@@ -168,9 +168,9 @@ MICA_AITER_CACHE=/tmp/mica_aiter_cache uv run pytest tests/test_aiter_regression
 | `topksoftmax` | `gfx942`, `gfx950` | 4 (`f32`/`bf16`, `renormalize=0/1`) | Exact top-4 indices; weights `atol=1e-5, rtol=1e-5` (max abs err `<= 3.06e-8`) |
 | `pa_gqa8` | `gfx942`, `gfx950` | 4 (`pa_{bf16,fp16}_pertokenFp8_gqa8_2tg_4w.co`, `CL=19, 275`) | FP64 ref, `atol=0.05, rtol=0.05` (max abs err `<= 0.0295`) |
 
-## Supported Extensions and Limits
+## Supported Extensions and Coverage
 
-- ABI version 4 padded kernargs (`by_value` `pad` / `*_pad` slots of 4, 8, or 12 bytes, zero-filled). When descriptor kernarg size is zero, the final metadata entry must end at `.kernarg_segment_size`.
-- SMEM global loads, `global_* ... off` 64-bit VGPR pointers, `v_add_co_u32` / `v_addc_co_u32`, `v_cvt_pk_fp8_f32` (`op_sel`), `v_cvt_f32_f16`, `buffer_load_short_d16`, `buffer_{load,store}_dword{,x2,x4}`, `v_readlane_b32` / `v_writelane_b32`, `s_set_gpr_idx_on` / `s_set_gpr_idx_off` (mode 8 on `v_writelane_b32`), DPP16 controls with `bound_ctrl`/`fi`, FP32 `abs`/`neg` modifiers, and unpublished-LDS poison propagation.
-- `bwd_hd256_odo_bf16_group.co` bounds rows only against `total_q`, so tiles crossing a batch boundary redundantly write identical row values.
-- Larger AITER GEMM, FMHA, FMOE, and MLA kernels still need additional instruction and modifier coverage.
+- **100% static CDNA 3/4 ISA coverage gate ([`tests/test_emu_tier_b.py`](../tests/test_emu_tier_b.py)):** verifies every non-privileged mnemonic in the embedded `gfx942` and `gfx950` AMD XML ISA tables has execution dispatch coverage across `crates/mica-emu/src/{lib,program,wave}.rs` and `wave/*.rs`.
+- **Tier A & Tier B LLVM 22 end-to-end suites ([`tests/test_emu_tier_a.py`](../tests/test_emu_tier_a.py), [`tests/test_emu_tier_b.py`](../tests/test_emu_tier_b.py)):** cover `SCRATCH` and `FLAT` memory apertures, `MTBUF`/format/DMA transfers, full `DS` and global/LDS atomics, generalized `DPP16`/`SDWA`, `VOP3SD`/FP64 arithmetic, `s_call_b64`/`s_setpc_b64`/`s_swappc_b64`/fork-join control flow, `SOPK`/SMEM ops, sparse `SMFMAC`, `MX` conversions, `HW_REG_MODE`, and full AMDHSA ABI register initialization.
+- **ABI v4 & legacy extensions:** padded kernargs (`by_value` `pad` / `*_pad` slots of 4, 8, or 12 bytes, zero-filled), SMEM global loads, `global_* ... off` 64-bit VGPR pointers, `buffer_load_short_d16`, `s_set_gpr_idx_on`/`off` (mode 8 on `v_writelane_b32`), FP32 `abs`/`neg` modifiers, and unpublished-LDS poison propagation.
+- **Known limits:** `bwd_hd256_odo_bf16_group.co` bounds rows only against `total_q`, so tiles crossing a batch boundary redundantly write identical row values. Static ISA dispatch coverage does not substitute for numerical verification against physical MI300X/MI350X silicon on arbitrary edge inputs.

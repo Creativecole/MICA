@@ -1,6 +1,6 @@
 # Kernels, Roundtrip, and Audit
 
-Covers compiling the five native CDNA kernels, verifying bit-for-bit ELF `.text` round trips, auditing `.co` / `.s` inputs, running the optional PyTorch operator, and invoking ROCm hardware tests.
+Covers compiling the 13 native CDNA kernels, verifying bit-for-bit ELF `.text` round trips, auditing `.co` / `.s` inputs, running the optional PyTorch operator and hipBLASLt/rocBLAS harnesses, and invoking ROCm hardware tests.
 
 ## Compile and Emit
 
@@ -15,7 +15,7 @@ kernel.save_co("vadd.co")
 print(kernel.audit()["findings"])
 ```
 
-- `emit_co()` uses the native Rust encoder and ELF writer. It supports a subset of the instructions the auditor can decode.
+- `emit_co()` uses the native table-driven Rust encoder and ELF64 writer across all 20 CDNA 3/4 encoding families (no external `llvm-mc` or `ld.lld` required).
 - `emit_llvm()` invokes AMDGPU-enabled Clang or `llvm-mc`, then `ld.lld` from `PATH`. This is the default path for `HipModule.from_compiled()`. Pass `native=True` to test native loading.
 - Use the argument specs from `KernelDef.build_ir()["args"]` with `pack_kernargs`. Scalar specs require their declared `dtype`; integer arguments reject floats and out-of-range values. Synchronize outstanding work before closing a `HipModule` or leaving its context manager.
 
@@ -102,6 +102,21 @@ kernel = compile(build_decode_gemv(target="gfx942"))
 ```
 
 Argument order is `x, w, y, n, row_bytes` with `row_bytes=4*K` (replacing the older `k_chunks` argument). Pass the same `wgsize` and `unroll` to `decode_grid` and the builder. Row starts use 64-bit pointer arithmetic; six XOR gather steps reduce each wave, multi-wave groups combine through LDS in a fixed order, and a 4-byte descriptor restricts the store to thread zero. [`tests/test_decode_gemv.py`](../tests/test_decode_gemv.py) checks load coverage, address carry, and unique output stores.
+
+### Additional GEMM & LLM Kernels
+
+Beyond the five baseline kernels covered by Phase 1 Z3 address proofs, `kernels/` ships eight additional native CDNA 3/4 kernels verified under CPU Wave64 emulation (`tests/test_gemm_v5.py`, `tests/test_llm_kernels.py`, `tests/test_property_diff.py`):
+
+| Kernel | File | Summary |
+| --- | --- | --- |
+| `gemm_v4_fp8_splitk` | [`kernels/gemm_v4_fp8_splitk.py`](../kernels/gemm_v4_fp8_splitk.py) | FP8 MFMA Split-K GEMM (`gfx942`/`gfx950`) with reduction kernel and CDNA 4 MXFP4 scaled MFMA GEMM (`gfx950`). |
+| `gemm_v5_tiled` | [`kernels/gemm_v5_tiled.py`](../kernels/gemm_v5_tiled.py) | Parameterized BF16 GEMM generator: `b128` XOR-swizzled LDS, `ds_read` pipelining, 8-wave ping-pong, Split-K, Stream-K (`+ fixup`), XCD swizzle, and fused bias/activation/BF16 epilogues (paired with [`inference_bench/hipblaslt.cpp`](../inference_bench/hipblaslt.cpp)). |
+| `flash_attention` | [`kernels/flash_attention.py`](../kernels/flash_attention.py) | Online-softmax FP32 FlashAttention (causal and non-causal) for Wave64. |
+| `paged_attention` | [`kernels/paged_attention.py`](../kernels/paged_attention.py) | PagedAttention decode kernel with GQA support and online softmax for Wave64. |
+| `rmsnorm` | [`kernels/rmsnorm.py`](../kernels/rmsnorm.py) | Row-wise FP32 RMSNorm (`y = x * rsqrt(mean(x^2) + eps) * weight`). |
+| `rope` | [`kernels/rope.py`](../kernels/rope.py) | Half-split NeoX/Llama rotary position embedding (RoPE) in FP32. |
+| `swiglu` | [`kernels/swiglu.py`](../kernels/swiglu.py) | Fused FP32 SwiGLU activation (`out = (gate * sigmoid(gate)) * up`). |
+| `moe_topk_router` | [`kernels/moe_topk_router.py`](../kernels/moe_topk_router.py) | Wave64 MoE softmax + deterministic top-k router (`num_experts <= 64`). |
 
 ## Bit-for-Bit Round Trip
 
