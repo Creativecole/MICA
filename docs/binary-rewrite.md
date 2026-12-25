@@ -20,7 +20,7 @@ Python entry points: `mica.compact_waits(image)`, `mica.optimize_waits(image)`, 
 `compact_waits` folds consecutive explicit wait regions. `optimize_waits` runs fixed-point CFG-aware wait elimination, wait-count relaxation, intra-block wait sinking, and adjacent wait merging gated by `verify_flow_waits` and `audit_flow_hazards` on a zero-reparse `Flow` IR. `optimize_binary` adds:
 
 - **Dependency tracking (`dep.rs`):** explicit and implicit register dependencies (`SCC`, `VCC`, `EXEC`, `M0`) plus control/sync fences.
-- **Alias analysis (`alias.rs`):** `Kernarg`, `Global`, `Lds`, `Scratch`, and `Unknown` address spaces, intra-block value-versioned base and constant-offset interval checks, and `v_xor_b32` constant-mask separation for XOR-swizzled double buffers.
+- **Alias analysis (`alias.rs`):** `Kernarg`, `Global`, `Lds`, `Scratch`, and `Unknown` address spaces; intra-block value-versioned base and constant-offset interval checks (with `o >= xor_mask` wraparound guards); cross-lane SIMT `NoAlias` rules for wave-uniform addresses and power-of-2 stride-aligned residue intervals on `Lds` and same-`saddr` `global_*` (disabled under narrowed `EXEC` or lane-varying `buffer_*` descriptors); per-lane `Scratch` base checks; and `v_xor_b32` constant-mask separation.
 - **Target latency model (`latency.rs`):** CDNA 3 (`gfx942`) and CDNA 4 (`gfx950`) issue-pipe (`Valu`, `Trans`, `Salu`, `Mfma`, `Vmem`, `Lds`, `Smem`, `Branch`) and latency profiles feeding the DAG scheduler and stall-cycle proxy.
 - **Static LDS bank-conflict analyzer (`lds.rs`):** forward abstract-interpretation pass over Wave64 lane IDs (`v0 = [0..63]`) and wave-uniform SGPRs resolving `ds_read*`/`ds_write*` per-lane addresses to exact 32-bank (`gfx942`) / 64-bank (`gfx950`) phase conflict reports.
 - **DAG list scheduling (`schedule.rs`):** latency-aware, pressure-guarded hoisting of loads preserving same-queue FIFO issue order, avoiding peak live VGPR/SGPR regressions, and keeping `s_clause` atomic bundles intact while optimizing surrounding ops.
@@ -39,14 +39,14 @@ Preconditions: one full-text kernel without relocations or indirect control flow
 4. Preservation of register, special-register, fence, and alias dependency edges.
 5. Zero errors from wait and hazard audits.
 
-Boundaries: `equiv.rs` derives register and memory dependencies independently via `equiv_indep.rs` (backed by embedded AMD XML ISA operand directions) and `equiv_alias.rs`, without sharing `dep.rs`/`alias.rs` code. It checks basic-block multiset preservation and does not prove cross-block non-sync instruction motion, dead-code elimination, or silicon timing.
+Boundaries: `equiv.rs` derives register and memory dependencies independently via `equiv_indep.rs` (backed by embedded AMD XML ISA operand directions) and `equiv_alias.rs` (independent cross-lane SIMT, wave-uniform, stride-aligned, `EXEC`-narrowing, `Smem`, and per-lane `Scratch` checks), without sharing `dep.rs`/`alias.rs` code. Its alias-blind `PendingMemBits` dataflow tracks `ds_read`/`ds_write`, `vmem_load`/`vmem_store`, `scratch_load`/`scratch_store`, `smem_read`/`smem_store`, `s_scratch_*`, VMEM-to-LDS DMA, `flat_*` dual-queue accesses, barriers, and cache/GWS fences (`buffer_inv`, `buffer_wbl2`, `s_dcache_*`, `s_icache_inv`, `s_atc_probe*`, `ds_gws_*`). It checks basic-block multiset preservation and does not prove cross-block non-sync instruction motion, dead-code elimination, or silicon timing.
 
 ## Fuzzing and Negative Mutations
 
 [`tests/test_binary_rewrite_fuzz.py`](../tests/test_binary_rewrite_fuzz.py) covers:
 
-- 32 deterministic fuzz kernels (16 seeds each on `gfx942` and `gfx950`) verified through `optimize_binary`, `roundtrip_co`, `audit_code_object`, `verify_equivalence`, and dual-schedule `emulate_co(..., check_async=True)`.
-- 10 negative mutation cases rejected by `verify_equivalence`.
+- 48 deterministic fuzz kernels (24 seeds each on `gfx942` and `gfx950` across 8 kernel families: over-strong waits, DPP/`readfirstlane` hazards, SCC carry chains, conditional branches, cross-lane LDS shuffles, stride-aligned LDS, counted loops, and DMA+barrier double buffers) verified through `optimize_binary`, `roundtrip_co`, `audit_code_object`, `verify_equivalence`, and dual-schedule `emulate_co(..., check_async=True)`.
+- 26 negative mutation cases rejected by `verify_equivalence`, including cross-lane LDS/global swaps, insufficient-stride and wraparound swaps, `EXEC`-narrowed aligned swaps, `ds_sub_u32` before barrier, SMEM store/load global WAR/RAW, `flat_store`/`flat_load` dual-queue drains, cache fences (`buffer_wbl2`, `s_dcache_wb`), and `expcnt` edits.
 
 ## Evaluation Results (Seed 7, CPU)
 
@@ -54,17 +54,17 @@ Boundaries: `equiv.rs` derives register and memory dependencies independently vi
 
 | Binary / Set | Static Instrs | Waits | Notable Rewrite Counts | Time (`opt` / `eq`) |
 | --- | --- | --- | --- | --- |
-| 27 cached AITER `.co` | `22,220 -> 22,044` (-176) | `516 -> 499` (16 elim, 1 merged, 4 relaxed, 157 sunk) | 3 hazard slots filled, 14,768 load slots hoisted, 5,911 ops moved, 1,122/1,138 `NoAlias`, 159 `s_nop` removed, 59 shrunk, 347 wait states saved | — |
-| `pa_bf16_pertokenFp8_gqa8_2tg_4w.co` (`gfx942`) | `2,787 -> 2,760` | `80 -> 80` (1 relaxed) | 4,169 load slots hoisted, 1,242 ops moved, 436/440 `NoAlias`, 27 `s_nop` removed, 14 shrunk, 54 wait states saved; stall proxy `376 -> 160` (57.45% down); peak 198 live VGPRs (2 waves/SIMD, VGPR-limited); 42 blocks / 29,136 edges | `4.44 s` / `0.16 s` |
-| `pa_bf16_pertokenFp8_gqa8_2tg_4w.co` (`gfx950`) | `2,547 -> 2,520` | `80 -> 80` (1 relaxed) | 1,221 load slots hoisted, 1,070 ops moved, 124/128 `NoAlias`, 27 `s_nop` removed, 14 shrunk, 52 wait states saved | `8.04 s` / `0.12 s` |
-| `a16w8gemm_bf16_fp8_n8192_k2048_m1.co` | `171 -> 168` | `8 -> 7` | 34 load slots hoisted, 25 ops moved, 2 `s_nop` removed (7 wait states saved) | `0.02 s` / `0.003 s` |
-| `mhc_seam_gates_b40.co` | `266 -> 259` | `3 -> 3` | 14 load slots hoisted, 35 ops moved, 3 hazard slots filled, 7 `s_nop` removed, 3 shrunk (11 wait states saved) | `0.10 s` / `0.006 s` |
+| 27 cached AITER `.co` | `22,220 -> 22,003` (-217) | `516 -> 499` (16 elim, 1 merged, 107 sunk) | 55 hazard slots filled, 5,320 load slots hoisted, 3,691 ops moved, 41,011/41,043 `NoAlias`, 200 `s_nop` removed, 87 shrunk, 417 wait states saved | — |
+| `pa_bf16_pertokenFp8_gqa8_2tg_4w.co` (`gfx942`) | `2,787 -> 2,750` | `80 -> 80` (1 sunk) | 523 load slots hoisted, 669 ops moved, 13 hazard slots filled, 13,414/13,422 `NoAlias`, 37 `s_nop` removed, 17 shrunk, 71 wait states saved | `0.122 s` / `0.025 s` |
+| `pa_bf16_pertokenFp8_gqa8_2tg_4w.co` (`gfx950`) | `2,547 -> 2,510` | `80 -> 80` (21 sunk) | 159 load slots hoisted, 621 ops moved, 13 hazard slots filled, 4,030/4,038 `NoAlias`, 37 `s_nop` removed, 17 shrunk, 69 wait states saved | `0.109 s` / `0.023 s` |
+| `a16w8gemm_bf16_fp8_n8192_k2048_m1.co` (`gfx950`) | `171 -> 168` | `8 -> 7` (1 elim, 3 sunk) | 34 load slots hoisted, 25 ops moved, 36/36 `NoAlias`, 2 `s_nop` removed, 1 shrunk, 7 wait states saved | `0.004 s` / `0.002 s` |
+| `mhc_seam_gates_b40.co` (`gfx942`) | `266 -> 258` | `3 -> 3` | 14 load slots hoisted, 47 ops moved, 3 hazard slots filled, 1,640/1,640 `NoAlias`, 8 `s_nop` removed, 3 shrunk, 13 wait states saved | `0.006 s` / `0.002 s` |
 
-`tools.mi300x --preflight --binary --aiter-cache target/aiter` passed 23 native and 14 AITER CPU checks (`hardware=NOT_RUN`).
+`tools.bench_rewrite --aiter-cache target/aiter --repeat 1` verified 35/80 cached binaries (`hardware=NOT_RUN`).
 
 ## Limits and Caveats
 
 - `mica benchmark --gpu` timings and actual GPU stall reductions are unverified until MI300X runs.
-- Large kernels (`pa_bf16` at 2,547–2,787 instructions) take 4.4–8.0 s per `optimize_binary` call on CPU.
-- Cross-block motion is limited to single-predecessor unconditional and asymmetric conditional branches; loop-carried scheduling across backedges is not implemented.
-- Multi-kernel ELF files, relocations, and indirect jumps are skipped conservatively.
+- Large kernels (`pa_bf16` at 2,547–2,787 instructions) run in `0.109–0.122 s` for `optimize_binary` and `0.023–0.025 s` for `verify_equivalence` on CPU.
+- Cross-block motion is limited to single-predecessor unconditional, asymmetric conditional, and single-entry loop-invariant wait hoisting; loop-carried scheduling across backedges is not implemented.
+- Relocations, indirect jumps, and rejected baseline binaries are skipped conservatively (opt-in `repair_waits` handles fixed-offset counter/NOP repairs separately).

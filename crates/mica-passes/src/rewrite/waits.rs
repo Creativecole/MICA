@@ -182,21 +182,12 @@ pub(super) fn sink_waits_in_blocks(
                 if let Some((space, kind)) =
                     alias::classify_space(&f.instrs[op.producer_idx], kernarg_ok)
                 {
-                    out.push(alias::MemoryAccess {
-                        space,
-                        kind,
-                        base: None,
-                        ranges: Vec::new(),
-                        xor_mask: 0,
-                    });
+                    out.push(alias::opaque_access(space, kind));
                 } else if op.class != OpClass::VmemLoad && op.class != OpClass::ScratchLoad {
-                    out.push(alias::MemoryAccess {
-                        space: alias::AddressSpace::Unknown,
-                        kind: alias::MemKind::Store,
-                        base: None,
-                        ranges: Vec::new(),
-                        xor_mask: 0,
-                    });
+                    out.push(alias::opaque_access(
+                        alias::AddressSpace::Unknown,
+                        alias::MemKind::Store,
+                    ));
                 }
             };
 
@@ -207,7 +198,11 @@ pub(super) fn sink_waits_in_blocks(
                 for op in &st.vm {
                     if matches!(
                         op.class,
-                        OpClass::VmemLdsDma | OpClass::VmemStore | OpClass::ScratchStore
+                        OpClass::VmemLdsDma
+                            | OpClass::VmemStore
+                            | OpClass::ScratchStore
+                            | OpClass::VmemLoad
+                            | OpClass::ScratchLoad
                     ) {
                         push_mem(&mut awaited_mem, op);
                     }
@@ -249,11 +244,7 @@ pub(super) fn sink_waits_in_blocks(
                 {
                     break;
                 }
-                if next_spec.class == OpClass::Barrier
-                    && awaited_mem.iter().any(|m| {
-                        m.kind == alias::MemKind::LdsDma || m.space == alias::AddressSpace::Lds
-                    })
-                {
+                if next_spec.class == OpClass::Barrier && !awaited_mem.is_empty() {
                     break;
                 }
                 let next_local = scan - block.start;

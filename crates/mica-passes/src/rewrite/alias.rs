@@ -48,6 +48,10 @@ pub(crate) enum MemBase {
         vaddr: Option<u32>,
         soff: Option<u32>,
     },
+    Smem {
+        sbase: [u32; 2],
+        soff: Option<u32>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +63,10 @@ pub(crate) struct MemoryAccess {
     pub(crate) ranges: Vec<(i64, u32)>,
     /// Bitmask of XOR-swizzled low offset bits (0 for exact linear intervals).
     pub(crate) xor_mask: u64,
+    /// True when every active lane is guaranteed to compute the exact same byte address.
+    pub(crate) uniform: bool,
+    /// Power-of-2 byte alignment (>= 4) of the dynamic base term when `xor_mask == 0`, else 0.
+    pub(crate) align: u32,
 }
 
 /// Returns true if kernel entry `s[0:1]` still holds the read-only ABI kernarg pointer.
@@ -71,13 +79,15 @@ pub(crate) fn kernarg_base_unmodified(instrs: &[ParsedInstruction]) -> bool {
     })
 }
 
-fn opaque_access(space: AddressSpace, kind: MemKind) -> MemoryAccess {
+pub(crate) fn opaque_access(space: AddressSpace, kind: MemKind) -> MemoryAccess {
     MemoryAccess {
         space,
         kind,
         base: None,
         ranges: Vec::new(),
         xor_mask: 0,
+        uniform: false,
+        align: 0,
     }
 }
 
@@ -87,15 +97,20 @@ pub(crate) fn classify_space(
     kernarg_ok: bool,
 ) -> Option<(AddressSpace, MemKind)> {
     let mnem = ins.mnemonic.as_str();
-    if mnem.starts_with("ds_bpermute_")
-        || mnem.starts_with("ds_permute_")
-        || mnem.starts_with("ds_swizzle_")
+    if matches!(
+        mnem,
+        "ds_bpermute_b32" | "ds_permute_b32" | "ds_swizzle_b32" | "ds_nop"
+    ) || mnem.starts_with("ds_gws_")
+        || mnem.starts_with("s_dcache_")
+        || mnem.starts_with("s_atc_probe")
     {
         return None;
     }
     let spec = lookup_op(mnem, ins.has_lds_mod())?;
     let space = if mnem.starts_with("flat_") {
         AddressSpace::Unknown
+    } else if mnem.starts_with("s_scratch_") {
+        AddressSpace::Scratch
     } else {
         match spec.class {
             OpClass::Smem => {
@@ -115,10 +130,13 @@ pub(crate) fn classify_space(
         MemKind::LdsDma
     } else if mnem.starts_with("s_store_")
         || mnem.starts_with("s_buffer_store_")
-        || mnem.starts_with("s_atomic_")
+        || mnem.starts_with("s_scratch_store_")
+        || mnem.contains("_atomic_")
         || (mnem.starts_with("ds_") && !mnem.starts_with("ds_read"))
     {
         MemKind::Store
+    } else if mnem.starts_with("s_scratch_load_") {
+        MemKind::Load
     } else {
         match spec.class {
             OpClass::Smem | OpClass::VmemLoad | OpClass::DsRead | OpClass::ScratchLoad => {
@@ -144,12 +162,16 @@ fn is_kernarg_sload(ins: &ParsedInstruction) -> bool {
         )
 }
 
+const CONST_BASE: u32 = 0;
+
 #[derive(Clone, Copy, Debug)]
 struct SymAddr {
     version: u32,
     base: u32,
     offset: i64,
     xor_mask: u64,
+    uniform: bool,
+    align: u32,
 }
 
 #[derive(Default)]
@@ -166,6 +188,17 @@ impl BlockValueEnv {
         self.next_id
     }
 
+    fn mk(&mut self, base: u32, offset: i64, xor_mask: u64, uniform: bool, align: u32) -> SymAddr {
+        SymAddr {
+            version: self.next_sym_id(),
+            base,
+            offset,
+            xor_mask,
+            uniform,
+            align,
+        }
+    }
+
     fn fresh(&mut self, r: PhysReg) -> SymAddr {
         let id = self.next_sym_id();
         let sym = SymAddr {
@@ -173,6 +206,8 @@ impl BlockValueEnv {
             base: id,
             offset: 0,
             xor_mask: 0,
+            uniform: r.file == AsmRegFile::S,
+            align: 0,
         };
         self.vals.insert(r, sym);
         sym
@@ -273,104 +308,105 @@ impl BlockValueEnv {
         let is_vec_op = base.starts_with("v_");
 
         // Simple intra-block constant-offset tracking for mov/add/addk/xor.
-        let tracked = if has_op_mods || (is_vec_op && self.exec_narrowed) {
+        let tracked = if has_op_mods || (is_vec_op && self.exec_narrowed) || writes.len() != 1 {
             None
         } else {
+            let add_imm = |env: &mut Self, op: &ParsedOperand, imm: i64, max: i64| {
+                if !(0..max).contains(&imm) {
+                    return None;
+                }
+                let s = env.operand_sym(op)?;
+                (s.xor_mask == 0)
+                    .then(|| s.offset.checked_add(imm))
+                    .flatten()
+                    .map(|o| env.mk(s.base, o, 0, s.uniform, s.align))
+            };
+            let xor_imm = |env: &mut Self, op: &ParsedOperand, imm: i64| {
+                if !(1..4096).contains(&imm) {
+                    return None;
+                }
+                let s = env.operand_sym(op)?;
+                Some(env.mk(s.base, s.offset, s.xor_mask | (imm as u64), s.uniform, 0))
+            };
+            let fresh_aligned = |env: &mut Self, offset: i64, uniform: bool, align: u32| {
+                let id = env.next_sym_id();
+                SymAddr {
+                    version: id,
+                    base: id,
+                    offset,
+                    xor_mask: 0,
+                    uniform,
+                    align,
+                }
+            };
+            let and_mask = |env: &mut Self, op: &ParsedOperand, mask: i64| {
+                if mask == 0 {
+                    return Some(env.mk(CONST_BASE, 0, 0, true, 0));
+                }
+                let tz = (mask as u32).trailing_zeros();
+                if tz < 2 {
+                    return None;
+                }
+                let s = env.operand_sym(op)?;
+                Some(fresh_aligned(env, 0, s.uniform, 1u32 << tz.min(12)))
+            };
             match (base, ins.operands.as_slice()) {
-                ("v_mov_b32" | "s_mov_b32", [dst, src]) if writes.len() == 1 => {
-                    self.operand_sym(src).map(|s| (dst, s))
+                ("v_mov_b32" | "s_mov_b32", [dst, ParsedOperand::Int(imm)])
+                    if (0..65536).contains(imm) =>
+                {
+                    Some((dst, self.mk(CONST_BASE, *imm, 0, true, 0)))
                 }
+                ("v_mov_b32" | "s_mov_b32", [dst, src]) => self.operand_sym(src).map(|s| (dst, s)),
                 ("v_add_u32" | "s_add_u32", [dst, a, ParsedOperand::Int(imm)])
-                    if writes.len() == 1 && (0..65536).contains(imm) =>
-                {
-                    self.operand_sym(a)
-                        .and_then(|s| {
-                            (s.xor_mask == 0)
-                                .then(|| s.offset.checked_add(*imm))
-                                .flatten()
-                                .map(|o| {
-                                    let ver = self.next_sym_id();
-                                    SymAddr {
-                                        version: ver,
-                                        base: s.base,
-                                        offset: o,
-                                        xor_mask: 0,
-                                    }
-                                })
-                        })
-                        .map(|s| (dst, s))
+                | ("v_add_u32" | "s_add_u32", [dst, ParsedOperand::Int(imm), a]) => {
+                    add_imm(self, a, *imm, 65536).map(|s| (dst, s))
                 }
-                ("v_add_u32" | "s_add_u32", [dst, ParsedOperand::Int(imm), b])
-                    if writes.len() == 1 && (0..65536).contains(imm) =>
-                {
-                    self.operand_sym(b)
-                        .and_then(|s| {
-                            (s.xor_mask == 0)
-                                .then(|| s.offset.checked_add(*imm))
-                                .flatten()
-                                .map(|o| {
-                                    let ver = self.next_sym_id();
-                                    SymAddr {
-                                        version: ver,
-                                        base: s.base,
-                                        offset: o,
-                                        xor_mask: 0,
-                                    }
-                                })
-                        })
-                        .map(|s| (dst, s))
+                ("s_addk_i32", [dst, ParsedOperand::Int(imm)]) => {
+                    add_imm(self, dst, *imm, 32768).map(|s| (dst, s))
                 }
-                ("s_addk_i32", [dst, ParsedOperand::Int(imm)])
-                    if writes.len() == 1 && (0..32768).contains(imm) =>
-                {
-                    self.operand_sym(dst)
-                        .and_then(|s| {
-                            (s.xor_mask == 0)
-                                .then(|| s.offset.checked_add(*imm))
-                                .flatten()
-                                .map(|o| {
-                                    let ver = self.next_sym_id();
-                                    SymAddr {
-                                        version: ver,
-                                        base: s.base,
-                                        offset: o,
-                                        xor_mask: 0,
-                                    }
-                                })
+                ("v_add_u32", [dst, a, b]) => self
+                    .operand_sym(a)
+                    .zip(self.operand_sym(b))
+                    .and_then(|(sa, sb)| {
+                        if sa.xor_mask != 0 || sb.xor_mask != 0 || sa.align < 4 || sb.align < 4 {
+                            return None;
+                        }
+                        sa.offset.checked_add(sb.offset).map(|o| {
+                            (
+                                dst,
+                                fresh_aligned(
+                                    self,
+                                    o,
+                                    sa.uniform && sb.uniform,
+                                    sa.align.min(sb.align),
+                                ),
+                            )
                         })
-                        .map(|s| (dst, s))
+                    }),
+                ("v_lshlrev_b32", [dst, ParsedOperand::Int(k), src]) if (2..=12).contains(k) => {
+                    self.operand_sym(src)
+                        .map(|s| (dst, fresh_aligned(self, 0, s.uniform, 1u32 << (*k as u32))))
+                }
+                ("s_lshl_b32", [dst, src, ParsedOperand::Int(k)]) if (2..=12).contains(k) => self
+                    .operand_sym(src)
+                    .map(|_| (dst, fresh_aligned(self, 0, true, 1u32 << (*k as u32)))),
+                ("v_lshl_add_u32", [dst, src, ParsedOperand::Int(k), ParsedOperand::Int(imm)])
+                    if (2..=12).contains(k) && (0..65536).contains(imm) =>
+                {
+                    self.operand_sym(src).map(|s| {
+                        (
+                            dst,
+                            fresh_aligned(self, *imm, s.uniform, 1u32 << (*k as u32)),
+                        )
+                    })
+                }
+                ("v_and_b32", [dst, a, ParsedOperand::Int(m)])
+                | ("v_and_b32", [dst, ParsedOperand::Int(m), a]) => {
+                    and_mask(self, a, *m).map(|s| (dst, s))
                 }
                 ("v_xor_b32", [dst, a, ParsedOperand::Int(imm)])
-                    if writes.len() == 1 && *imm > 0 && *imm < 4096 =>
-                {
-                    self.operand_sym(a).map(|s| {
-                        let ver = self.next_sym_id();
-                        (
-                            dst,
-                            SymAddr {
-                                version: ver,
-                                base: s.base,
-                                offset: s.offset,
-                                xor_mask: s.xor_mask | (*imm as u64),
-                            },
-                        )
-                    })
-                }
-                ("v_xor_b32", [dst, ParsedOperand::Int(imm), b])
-                    if writes.len() == 1 && *imm > 0 && *imm < 4096 =>
-                {
-                    self.operand_sym(b).map(|s| {
-                        let ver = self.next_sym_id();
-                        (
-                            dst,
-                            SymAddr {
-                                version: ver,
-                                base: s.base,
-                                offset: s.offset,
-                                xor_mask: s.xor_mask | (*imm as u64),
-                            },
-                        )
-                    })
+                | ("v_xor_b32", [dst, ParsedOperand::Int(imm), a]) => {
+                    xor_imm(self, a, *imm).map(|s| (dst, s))
                 }
                 _ => None,
             }
@@ -407,7 +443,11 @@ fn mem_width(mnem: &str) -> Option<u32> {
     if mnem == "ds_read_b96_tr_b6" {
         return Some(12);
     }
-    if mnem.ends_with("_dwordx4") || mnem.ends_with("_b128") {
+    if mnem.ends_with("_dwordx16") {
+        Some(64)
+    } else if mnem.ends_with("_dwordx8") {
+        Some(32)
+    } else if mnem.ends_with("_dwordx4") || mnem.ends_with("_b128") {
         Some(16)
     } else if mnem.ends_with("_dwordx3") || mnem.ends_with("_b96") {
         Some(12)
@@ -492,6 +532,8 @@ fn detailed_access(
             base: Some(MemBase::Kernarg),
             ranges: Vec::new(),
             xor_mask: 0,
+            uniform: true,
+            align: 0,
         });
     }
 
@@ -531,6 +573,31 @@ fn detailed_access(
             base: Some(MemBase::Lds(sym.base)),
             ranges,
             xor_mask: sym.xor_mask,
+            uniform: sym.uniform,
+            align: if sym.xor_mask == 0 { sym.align } else { 0 },
+        });
+    }
+
+    if mnem.starts_with("s_load_") || mnem.starts_with("s_store_") {
+        let width = mem_width(mnem)?;
+        let sbase: [u32; 2] = reg_tuple_ids(env, ins.operands.get(1)?)?.try_into().ok()?;
+        let soff_op = ins.operands.get(2)?;
+        let (soff, soff_val, sxor) = match soff_op {
+            ParsedOperand::Int(n) => (None, *n, 0),
+            _ => {
+                let s = env.operand_sym(soff_op)?;
+                (Some(s.base), s.offset, s.xor_mask)
+            }
+        };
+        let total = soff_val.checked_add(imm_off)?;
+        return Some(MemoryAccess {
+            space,
+            kind,
+            base: Some(MemBase::Smem { sbase, soff }),
+            ranges: vec![(total, width)],
+            xor_mask: sxor,
+            uniform: true,
+            align: 0,
         });
     }
 
@@ -559,11 +626,11 @@ fn detailed_access(
             .mods
             .iter()
             .any(|m| matches!(m, ParsedMod::Flag(f) if f == "idxen"));
-        let (vaddr, voff, vxor) = if offen && !idxen {
+        let (vaddr, voff, vxor, vuni) = if offen && !idxen {
             let s = env.operand_sym(vaddr_op)?;
-            (Some(s.base), s.offset, s.xor_mask)
+            (Some(s.base), s.offset, s.xor_mask, s.uniform)
         } else if !offen && !idxen {
-            (None, 0, 0)
+            (None, 0, 0, true)
         } else {
             return None;
         };
@@ -575,12 +642,15 @@ fn detailed_access(
             }
         };
         let total = voff.checked_add(soff_val)?.checked_add(imm_off)?;
+        // Keep align = 0 on lane-varying buffer_* because srsrc may enable descriptor swizzling.
         return Some(MemoryAccess {
             space,
             kind,
             base: Some(MemBase::Buffer { srsrc, vaddr, soff }),
             ranges: vec![(total, width)],
             xor_mask: vxor | sxor,
+            uniform: vuni,
+            align: 0,
         });
     }
 
@@ -596,12 +666,34 @@ fn detailed_access(
         };
         if matches!(saddr_op, ParsedOperand::Named(n) if n == "off") {
             let vaddr: [u32; 2] = reg_tuple_ids(env, addr_op)?.try_into().ok()?;
+            let uniform = match addr_op {
+                ParsedOperand::Reg {
+                    file,
+                    start,
+                    count: 2,
+                } => {
+                    env.get(PhysReg {
+                        file: *file,
+                        idx: *start,
+                    })
+                    .uniform
+                        && env
+                            .get(PhysReg {
+                                file: *file,
+                                idx: start + 1,
+                            })
+                            .uniform
+                }
+                _ => false,
+            };
             return Some(MemoryAccess {
                 space,
                 kind,
                 base: Some(MemBase::Global { saddr: None, vaddr }),
                 ranges: vec![(imm_off, width)],
                 xor_mask: 0,
+                uniform,
+                align: 0,
             });
         }
         let saddr: [u32; 2] = reg_tuple_ids(env, saddr_op)?.try_into().ok()?;
@@ -615,6 +707,8 @@ fn detailed_access(
             }),
             ranges: vec![(sym.offset.checked_add(imm_off)?, width)],
             xor_mask: sym.xor_mask,
+            uniform: sym.uniform,
+            align: if sym.xor_mask == 0 { sym.align } else { 0 },
         });
     }
 
@@ -646,6 +740,8 @@ fn detailed_access(
             base: Some(MemBase::Scratch { vaddr, soff }),
             ranges: vec![(total, width)],
             xor_mask: vxor | sxor,
+            uniform: false,
+            align: 0,
         });
     }
 
@@ -674,7 +770,7 @@ fn ranges_disjoint(a: &[(i64, u32)], ax: u64, b: &[(i64, u32)], bx: u64) -> bool
     let bx_i = bx as i64;
     let valid = |rs: &[(i64, u32)], xm: i64| {
         rs.iter().all(|&(o, w)| {
-            o >= 0
+            o >= xm
                 && w > 0
                 && o.checked_add(xm)
                     .and_then(|v| v.checked_add(i64::from(w)))
@@ -691,6 +787,35 @@ fn ranges_disjoint(a: &[(i64, u32)], ax: u64, b: &[(i64, u32)], bx: u64) -> bool
         for &(ob, wb) in b {
             let lo_b = ob - bx_i;
             let hi_b = ob + bx_i + i64::from(wb);
+            if lo_a < hi_b && lo_b < hi_a {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn stride_ranges_disjoint(a: &[(i64, u32)], b: &[(i64, u32)], stride: u32) -> bool {
+    if a.is_empty() || b.is_empty() || stride < 4 || !stride.is_power_of_two() {
+        return false;
+    }
+    let s = i64::from(stride);
+    let residue = |&(o, w): &(i64, u32)| -> Option<(i64, i64)> {
+        if w == 0 || w > stride {
+            return None;
+        }
+        let r = o.rem_euclid(s);
+        let hi = r + i64::from(w);
+        (hi <= s).then_some((r, hi))
+    };
+    for ra in a {
+        let Some((lo_a, hi_a)) = residue(ra) else {
+            return false;
+        };
+        for rb in b {
+            let Some((lo_b, hi_b)) = residue(rb) else {
+                return false;
+            };
             if lo_a < hi_b && lo_b < hi_a {
                 return false;
             }
@@ -739,16 +864,42 @@ pub(crate) fn may_alias(a: &MemoryAccess, b: &MemoryAccess) -> AliasResult {
     if a.space != b.space {
         return AliasResult::NoAlias;
     }
-    // Equality of vector bases relates the same lane only. A different lane
-    // can still address the same byte through a distinct immediate offset.
-    if matches!(a.space, AddressSpace::Lds | AddressSpace::Global) {
+    if a.space == AddressSpace::Scratch {
+        if a.base.is_some()
+            && a.base == b.base
+            && ranges_disjoint(&a.ranges, a.xor_mask, &b.ranges, b.xor_mask)
+        {
+            return AliasResult::NoAlias;
+        }
         return AliasResult::MayAlias;
     }
-    if a.base.is_some()
+    // Cross-lane SIMT rule 1: both accesses are provably wave-uniform with the same base.
+    if a.uniform
+        && b.uniform
+        && a.base.is_some()
         && a.base == b.base
         && ranges_disjoint(&a.ranges, a.xor_mask, &b.ranges, b.xor_mask)
     {
         return AliasResult::NoAlias;
+    }
+    // Cross-lane SIMT rule 2: both share a linear root (LDS or identical scalar global saddr),
+    // have zero XOR swizzle, and occupy disjoint residue intervals modulo min(align_a, align_b).
+    if a.xor_mask == 0 && b.xor_mask == 0 && a.align >= 4 && b.align >= 4 {
+        let same_linear_root = match (&a.base, &b.base) {
+            (Some(MemBase::Lds(_)), Some(MemBase::Lds(_))) => true,
+            (
+                Some(MemBase::Global {
+                    saddr: Some(sa), ..
+                }),
+                Some(MemBase::Global {
+                    saddr: Some(sb), ..
+                }),
+            ) => sa == sb,
+            _ => false,
+        };
+        if same_linear_root && stride_ranges_disjoint(&a.ranges, &b.ranges, a.align.min(b.align)) {
+            return AliasResult::NoAlias;
+        }
     }
     AliasResult::MayAlias
 }

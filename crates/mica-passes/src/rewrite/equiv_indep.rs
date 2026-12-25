@@ -10,7 +10,7 @@ use mica_isa::{
 
 const IND_SCC: u8 = 1 << 0;
 const IND_VCC: u8 = 1 << 1;
-const IND_EXEC: u8 = 1 << 2;
+pub(super) const IND_EXEC: u8 = 1 << 2;
 const IND_M0: u8 = 1 << 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -497,7 +497,13 @@ pub(super) fn indep_rw(ins: &ParsedInstruction, target: Target) -> IndepRw {
                 | "s_trap"
                 | "s_sethalt"
                 | "s_setkill"
+                | "buffer_inv"
+                | "buffer_wbl2"
+                | "s_icache_inv"
         )
+        || mnem.starts_with("s_dcache_")
+        || mnem.starts_with("s_atc_probe")
+        || mnem.starts_with("ds_gws_")
         || base == "v_readlane_b32"
         || base == "v_writelane_b32"
         || mnem.starts_with("s_getpc_")

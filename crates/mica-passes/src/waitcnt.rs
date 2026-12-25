@@ -750,6 +750,7 @@ pub(crate) fn physical_rw_sets(
             OpClass::VmemStore | OpClass::DsWrite | OpClass::ScratchStore | OpClass::VmemLdsDma,
         ) => {
             let returning_atomic = mnem.contains("_rtn")
+                || matches!(mnem, "ds_append" | "ds_consume")
                 || ((mnem.contains("_atomic_")
                     || mnem.starts_with("ds_add")
                     || mnem.starts_with("ds_sub")
@@ -760,6 +761,28 @@ pub(crate) fn physical_rw_sets(
                         .iter()
                         .any(|m| matches!(m, mica_isa::asm::ParsedMod::Flag(f) if f == "glc")));
             if returning_atomic {
+                if let Some(op0) = ins.operands.first() {
+                    expand_phys(op0, &mut writes);
+                }
+            }
+            for op in &ins.operands {
+                expand_phys(op, &mut reads);
+            }
+        }
+        Some(OpClass::Smem)
+            if mnem.starts_with("s_store_")
+                || mnem.starts_with("s_buffer_store_")
+                || mnem.starts_with("s_scratch_store_")
+                || mnem.starts_with("s_atomic_")
+                || mnem.starts_with("s_buffer_atomic_")
+                || mnem.starts_with("s_dcache_")
+                || mnem.starts_with("s_atc_probe") =>
+        {
+            let glc = ins
+                .mods
+                .iter()
+                .any(|m| matches!(m, mica_isa::asm::ParsedMod::Flag(f) if f == "glc"));
+            if glc && (mnem.starts_with("s_atomic_") || mnem.starts_with("s_buffer_atomic_")) {
                 if let Some(op0) = ins.operands.first() {
                     expand_phys(op0, &mut writes);
                 }

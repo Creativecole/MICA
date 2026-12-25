@@ -129,6 +129,13 @@ pub(crate) fn full_rw(ins: &ParsedInstruction) -> FullRw {
         || mnem.starts_with("s_bitcmp")
         || mnem.starts_with("s_setreg_")
         || mnem.starts_with("s_sendmsg")
+        || mnem.starts_with("s_store_")
+        || mnem.starts_with("s_buffer_store_")
+        || mnem.starts_with("s_scratch_store_")
+        || mnem.starts_with("s_atomic_")
+        || mnem.starts_with("s_buffer_atomic_")
+        || mnem.starts_with("s_dcache_")
+        || mnem.starts_with("s_atc_probe")
         || matches!(
             class,
             Some(
@@ -253,7 +260,13 @@ pub(crate) fn full_rw(ins: &ParsedInstruction) -> FullRw {
                 | "s_trap"
                 | "s_sethalt"
                 | "s_setkill"
+                | "buffer_inv"
+                | "buffer_wbl2"
+                | "s_icache_inv"
         )
+        || mnem.starts_with("s_dcache_")
+        || mnem.starts_with("s_atc_probe")
+        || mnem.starts_with("ds_gws_")
         || base == "v_readlane_b32"
         || base == "v_writelane_b32"
         || mnem.starts_with("s_getpc_")

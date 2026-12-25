@@ -433,3 +433,262 @@ fn local_window_counts_only_states_between_mfma_and_branch_target() {
         assert_eq!(model.check_local_window_range(0, 2, Target::Gfx942), safe);
     }
 }
+
+fn mem_pair_alias(asm: &str, i: usize, j: usize) -> alias::AliasResult {
+    let parsed = parse_asm(asm).unwrap();
+    let owned: Vec<_> = parsed
+        .into_iter()
+        .filter_map(|it| match it {
+            AsmItem::Instruction(ins) => Some(ins),
+            _ => None,
+        })
+        .collect();
+    let instrs: Vec<_> = owned.iter().collect();
+    let mems = alias::analyze_block_memory(&instrs, true);
+    let res = alias::may_alias(mems[i].as_ref().unwrap(), mems[j].as_ref().unwrap());
+    let rws: Vec<_> = owned
+        .iter()
+        .map(|ins| equiv_indep::indep_rw(ins, Target::Gfx942))
+        .collect();
+    let indep_mems = equiv_alias::indep_block_memory(&owned, &rws, true);
+    let indep_res = equiv_alias::indep_may_alias(
+        indep_mems[i].as_ref().unwrap(),
+        indep_mems[j].as_ref().unwrap(),
+    );
+    assert_eq!(
+        indep_res,
+        res == alias::AliasResult::MayAlias,
+        "alias.rs ({res:?}) and equiv_alias.rs ({indep_res}) disagreed on:\n{asm}"
+    );
+    res
+}
+
+#[test]
+fn cross_lane_simt_alias_positive_and_counterexamples() {
+    // Positive NoAlias: wave-uniform LDS, non-offen buffer, SMEM, stride-aligned LDS/global, and_mask.
+    assert_eq!(
+        mem_pair_alias(
+            "v_mov_b32 v4, s8\nds_write_b32 v4, v1 offset:0\nds_read_b32 v2, v4 offset:4\n",
+            1,
+            2
+        ),
+        alias::AliasResult::NoAlias
+    );
+    assert_eq!(
+        mem_pair_alias(
+            "v_mov_b32 v4, 0\nds_write_b32 v4, v1 offset:0\nds_read_b32 v2, v4 offset:4\n",
+            1,
+            2
+        ),
+        alias::AliasResult::NoAlias
+    );
+    assert_eq!(
+        mem_pair_alias(
+            "buffer_store_dword v1, off, s[8:11], 0 offset:0\n\
+             buffer_load_dword v2, off, s[8:11], 0 offset:4\n",
+            0,
+            1
+        ),
+        alias::AliasResult::NoAlias
+    );
+    assert_eq!(
+        mem_pair_alias(
+            "s_load_dword s4, s[2:3], 0x0\ns_store_dword s5, s[2:3], 0x4\n",
+            0,
+            1
+        ),
+        alias::AliasResult::NoAlias
+    );
+    assert_eq!(
+        mem_pair_alias(
+            "s_load_dwordx8 s[4:11], s[2:3], 0x0\ns_store_dword s12, s[2:3], 0x10\n",
+            0,
+            1
+        ),
+        alias::AliasResult::MayAlias
+    );
+    assert_eq!(
+        mem_pair_alias(
+            "s_load_dwordx8 s[4:11], s[2:3], 0x0\ns_store_dword s12, s[2:3], 0x20\n",
+            0,
+            1
+        ),
+        alias::AliasResult::NoAlias
+    );
+    assert_eq!(
+        mem_pair_alias("ds_append v2\nds_read_b32 v3, v0\n", 0, 1),
+        alias::AliasResult::MayAlias
+    );
+    assert_eq!(
+        mem_pair_alias(
+            "v_lshlrev_b32 v1, 4, v0\nv_lshlrev_b32 v3, 4, v2\n\
+             ds_write_b32 v1, v5 offset:0\nds_read_b32 v6, v3 offset:4\n",
+            2,
+            3
+        ),
+        alias::AliasResult::NoAlias
+    );
+    assert_eq!(
+        mem_pair_alias(
+            "v_lshlrev_b32 v1, 4, v0\n\
+             global_store_dword v1, v5, s[4:5] offset:0\n\
+             global_load_dword v6, v1, s[4:5] offset:8\n",
+            1,
+            2
+        ),
+        alias::AliasResult::NoAlias
+    );
+    assert_eq!(
+        mem_pair_alias(
+            "v_and_b32 v1, v0, -16\n\
+             ds_write_b32 v1, v5 offset:0\nds_read_b32 v6, v1 offset:4\n",
+            1,
+            2
+        ),
+        alias::AliasResult::NoAlias
+    );
+
+    // PendingMemBits remains strictly alias-blind: swapping unwaited ds_write/ds_read is rejected
+    // even when both alias analyzers prove NoAlias, preserving same-queue FIFO order.
+    let stride_orig = "v_lshlrev_b32 v1, 4, v0\n\
+        ds_write_b32 v1, v5 offset:0\n\
+        ds_read_b32 v6, v1 offset:4\n\
+        s_waitcnt lgkmcnt(0)\ns_endpgm\n";
+    let stride_swapped = "v_lshlrev_b32 v1, 4, v0\n\
+        ds_read_b32 v6, v1 offset:4\n\
+        ds_write_b32 v1, v5 offset:0\n\
+        s_waitcnt lgkmcnt(0)\ns_endpgm\n";
+    assert!(equiv::verify_asm_equivalence(stride_orig, stride_swapped, Target::Gfx942).is_err());
+
+    // Disjoint scratch offsets optimize and pass independent equivalence verification.
+    let scratch_orig = "v_add_f32 v3, v2, v2\n\
+        scratch_store_dword off, v1, off offset:0\n\
+        scratch_load_dword v4, off, off offset:16\n\
+        s_waitcnt vmcnt(0)\ns_endpgm\n";
+    let scratch_opt = optimize_binary_asm(scratch_orig, Target::Gfx942).unwrap();
+    equiv::verify_asm_equivalence(scratch_orig, &scratch_opt.assembly, Target::Gfx942).unwrap();
+
+    // Negative MayAlias counterexamples.
+    for asm in [
+        "ds_write_b32 v0, v1 offset:0\nds_read_b32 v2, v0 offset:4\n",
+        "v_lshlrev_b32 v1, 2, v0\nds_write_b32 v1, v5 offset:0\nds_read_b32 v6, v1 offset:4\n",
+        "v_lshlrev_b32 v1, 4, v0\nds_write_b32 v1, v5 offset:0\nds_read_b32 v6, v1 offset:16\n",
+        "v_lshlrev_b32 v1, 3, v0\nds_write_b64 v1, v[5:6] offset:0\nds_read_b32 v7, v1 offset:4\n",
+        "s_and_saveexec_b64 s[10:11], vcc\nv_lshlrev_b32 v1, 4, v0\n\
+         ds_write_b32 v1, v5 offset:0\nds_read_b32 v6, v1 offset:4\n",
+        "v_lshlrev_b32 v1, 4, v0\n\
+         buffer_store_dword v5, v1, s[8:11], 0 offen offset:0\n\
+         buffer_load_dword v6, v1, s[8:11], 0 offen offset:4\n",
+        "v_lshlrev_b32 v1, 4, v0\n\
+         global_store_dword v1, v5, s[4:5] offset:0\n\
+         global_load_dword v6, v1, s[6:7] offset:8\n",
+    ] {
+        let parsed = parse_asm(asm).unwrap();
+        let n = parsed
+            .iter()
+            .filter(|it| matches!(it, AsmItem::Instruction(_)))
+            .count();
+        assert_eq!(
+            mem_pair_alias(asm, n - 2, n - 1),
+            alias::AliasResult::MayAlias,
+            "{asm}"
+        );
+    }
+}
+
+#[test]
+fn ds_mutating_smem_store_and_global_war_are_enforced() {
+    assert!(
+        !verify_asm_waits("ds_sub_u32 v0, v1\ns_barrier\ns_endpgm\n", Target::Gfx942).is_empty()
+    );
+    assert!(!verify_asm_waits(
+        "ds_append v2\nv_add_u32 v3, v2, 1\ns_endpgm\n",
+        Target::Gfx942
+    )
+    .is_empty());
+    assert!(!verify_asm_waits(
+        "s_load_dword s4, s[0:1], 0x0\ns_store_dword s4, s[8:9], 0x0\ns_endpgm\n",
+        Target::Gfx942
+    )
+    .is_empty());
+
+    // Global WAR: vmcnt(0) after buffer_load must NOT sink past s_store_dword.
+    let war_asm = "buffer_load_dword v2, v0, s[8:11], 0 offen\n\
+        s_waitcnt vmcnt(0)\n\
+        s_store_dword s4, s[12:13], 0x0\n\
+        s_endpgm\n";
+    let opt = optimize_asm_waits(war_asm, Target::Gfx942).unwrap();
+    assert!(opt.assembly.find("vmcnt(0)").unwrap() < opt.assembly.find("s_store_dword").unwrap());
+    let war_bad = "buffer_load_dword v2, v0, s[8:11], 0 offen\n\
+        s_store_dword s4, s[12:13], 0x0\n\
+        s_waitcnt vmcnt(0)\ns_endpgm\n";
+    assert!(equiv::verify_asm_equivalence(war_asm, war_bad, Target::Gfx942).is_err());
+
+    // Global RAW: s_store -> buffer_load and buffer_store -> s_load.
+    let s2v_orig = "s_store_dword s4, s[8:9], 0x0\ns_waitcnt lgkmcnt(0)\n\
+        buffer_load_dword v2, v0, s[12:15], 0 offen\ns_waitcnt vmcnt(0)\ns_endpgm\n";
+    let s2v_bad = "s_store_dword s4, s[8:9], 0x0\n\
+        buffer_load_dword v2, v0, s[12:15], 0 offen\ns_waitcnt vmcnt(0) lgkmcnt(0)\ns_endpgm\n";
+    assert!(equiv::verify_asm_equivalence(s2v_orig, s2v_bad, Target::Gfx942).is_err());
+
+    let v2s_orig = "buffer_store_dword v1, v0, s[8:11], 0 offen\ns_waitcnt vmcnt(0)\n\
+        s_load_dword s4, s[12:13], 0x0\ns_waitcnt lgkmcnt(0)\ns_endpgm\n";
+    let v2s_bad = "buffer_store_dword v1, v0, s[8:11], 0 offen\n\
+        s_load_dword s4, s[12:13], 0x0\ns_waitcnt vmcnt(0) lgkmcnt(0)\ns_endpgm\n";
+    assert!(equiv::verify_asm_equivalence(v2s_orig, v2s_bad, Target::Gfx942).is_err());
+}
+
+#[test]
+fn flat_dual_queue_and_cache_gws_fences_are_enforced() {
+    let flat_lds_orig = "flat_store_dword v[6:7], v1\ns_waitcnt lgkmcnt(0)\n\
+        ds_read_b32 v2, v0\ns_waitcnt lgkmcnt(0)\ns_endpgm\n";
+    let flat_lds_bad = "flat_store_dword v[6:7], v1\n\
+        ds_read_b32 v2, v0\ns_waitcnt lgkmcnt(0)\ns_endpgm\n";
+    assert!(equiv::verify_asm_equivalence(flat_lds_orig, flat_lds_bad, Target::Gfx942).is_err());
+
+    let flat_vm_orig = "flat_store_dword v[6:7], v1\ns_waitcnt vmcnt(0)\n\
+        buffer_load_dword v2, v0, s[8:11], 0 offen\ns_waitcnt vmcnt(0)\ns_endpgm\n";
+    let flat_vm_bad = "flat_store_dword v[6:7], v1\n\
+        buffer_load_dword v2, v0, s[8:11], 0 offen\ns_waitcnt vmcnt(0)\ns_endpgm\n";
+    assert!(equiv::verify_asm_equivalence(flat_vm_orig, flat_vm_bad, Target::Gfx942).is_err());
+
+    for fence in ["buffer_wbl2", "s_dcache_wb"] {
+        let orig = format!(
+            "buffer_store_dword v1, v0, s[8:11], 0 offen\ns_waitcnt vmcnt(0)\n{fence}\ns_endpgm\n"
+        );
+        let bad = format!(
+            "buffer_store_dword v1, v0, s[8:11], 0 offen\n{fence}\ns_waitcnt vmcnt(0)\ns_endpgm\n"
+        );
+        assert!(
+            equiv::verify_asm_equivalence(&orig, &bad, Target::Gfx942).is_err(),
+            "{fence}"
+        );
+    }
+    for fence in ["buffer_wbl2", "s_dcache_wb", "ds_gws_barrier"] {
+        let orig = format!("v_add_f32 v3, v2, v1\n{fence}\ns_endpgm\n");
+        let bad = format!("{fence}\nv_add_f32 v3, v2, v1\ns_endpgm\n");
+        assert!(
+            equiv::verify_asm_equivalence(&orig, &bad, Target::Gfx942).is_err(),
+            "{fence}"
+        );
+    }
+}
+
+#[test]
+fn irreducible_loop_wait_hoist_stays_sound() {
+    let asm = "buffer_load_dword v2, v0, s[8:11], 0 offen\n\
+        s_cmp_eq_u32 s4, 0\n\
+        s_cbranch_scc1 .Lbody\n\
+        .Lhdr:\n\
+        v_add_f32 v3, v1, v1\n\
+        .Lbody:\n\
+        s_waitcnt vmcnt(0)\n\
+        v_add_f32 v4, v2, v3\n\
+        s_sub_u32 s5, s5, 1\n\
+        s_cmp_lg_u32 s5, 0\n\
+        s_cbranch_scc1 .Lhdr\n\
+        s_endpgm\n";
+    let opt = optimize_binary_asm(asm, Target::Gfx942).unwrap();
+    assert!(verify_asm_waits(&opt.assembly, Target::Gfx942).is_empty());
+    equiv::verify_asm_equivalence(asm, &opt.assembly, Target::Gfx942).unwrap();
+}

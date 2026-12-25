@@ -74,16 +74,35 @@ fn compute_war_reachability(
             }
             continue;
         }
-        match lookup_op(&ins.mnemonic, ins.has_lds_mod()).map(|s| s.class) {
-            Some(OpClass::Barrier) => {
-                lds_gen[i] = true;
-                vm_gen[i] = true;
-            }
+        let mnem = ins.mnemonic.as_str();
+        let is_mem_fence = matches!(mnem, "buffer_inv" | "buffer_wbl2" | "s_icache_inv")
+            || mnem.starts_with("s_dcache_")
+            || mnem.starts_with("s_atc_probe")
+            || mnem.starts_with("ds_gws_");
+        let class = lookup_op(mnem, ins.has_lds_mod()).map(|s| s.class);
+        if is_mem_fence || class == Some(OpClass::Barrier) {
+            lds_gen[i] = true;
+            vm_gen[i] = true;
+            continue;
+        }
+        if mnem.starts_with("s_store_")
+            || mnem.starts_with("s_buffer_store_")
+            || mnem.starts_with("s_scratch_store_")
+            || mnem.starts_with("s_atomic_")
+            || mnem.starts_with("s_buffer_atomic_")
+        {
+            vm_gen[i] = true;
+            continue;
+        }
+        match class {
             Some(OpClass::DsWrite | OpClass::VmemLdsDma) => {
                 lds_gen[i] = true;
             }
             Some(OpClass::VmemStore | OpClass::ScratchStore) => {
                 vm_gen[i] = true;
+                if mnem.starts_with("flat_") {
+                    lds_gen[i] = true;
+                }
             }
             _ => {}
         }
@@ -175,11 +194,16 @@ pub(super) fn relax_waits_in_blocks(
                     OpClass::VmemLdsDma | OpClass::VmemStore | OpClass::ScratchStore
                 )
             });
-            let war_risk = st
+            let has_flat_load = st
+                .vm
+                .iter()
+                .any(|op| f.instrs[op.producer_idx].mnemonic.starts_with("flat_"));
+            let war_risk = (st
                 .vm
                 .iter()
                 .any(|op| matches!(op.class, OpClass::VmemLoad | OpClass::ScratchLoad))
-                && vm_war_after[cur];
+                && vm_war_after[cur])
+                || (has_flat_load && lds_war_after[cur]);
             if !st.vm_saturated && !side_fx && !war_risk && st.vm.len() > usize::from(v) + 1 {
                 let top = (st.vm.len() - 1).min(usize::from(max_vm)) as u8;
                 let mut lo = v;
@@ -413,8 +437,14 @@ pub(super) fn move_across_branches(
                 .vm
                 .iter()
                 .any(|op| matches!(op.class, OpClass::VmemLoad | OpClass::ScratchLoad));
-        let needs_lds =
-            wait_spec.1.is_some() && st_before.lgkm.iter().any(|op| op.class == OpClass::DsRead);
+        let needs_flat_lds = wait_spec.0.is_some()
+            && st_before
+                .vm
+                .iter()
+                .any(|op| cfg.instrs[op.producer_idx].mnemonic.starts_with("flat_"));
+        let needs_lds = needs_flat_lds
+            || (wait_spec.1.is_some()
+                && st_before.lgkm.iter().any(|op| op.class == OpClass::DsRead));
         let safe_bypass = |arm: usize| !(needs_vm && vm_at[arm] || needs_lds && lds_at[arm]);
 
         let p0 = positions[s0];
@@ -500,6 +530,20 @@ pub(super) fn move_across_branches(
                         stack.push(p);
                     }
                 }
+            }
+            // Reject irreducible multi-entry loops where an alternate entry can bypass `pre`.
+            if header != 0 && in_loop[0] {
+                continue;
+            }
+            let single_entry = (0..cfg.instrs.len()).all(|u| {
+                !in_loop[u]
+                    || u == header
+                    || cfg.preds[u]
+                        .iter()
+                        .all(|&p| !cfg.reachable[p] || in_loop[p])
+            });
+            if !single_entry {
+                continue;
             }
             // Require a single outside entry predecessor (preheader) whose sole successor is `header`.
             let outside_preds: Vec<usize> = cfg.preds[header]

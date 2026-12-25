@@ -572,6 +572,7 @@ fn classify_xml_mnemonic(norm: &str, has_lds_mod: bool) -> &'static OpSpec {
     static FALLBACK_DS_READ: OpSpec = ds_op("<ds_read>", OpClass::DsRead, false);
     static FALLBACK_DS_READ_950: OpSpec = ds_op("<ds_read_gfx950>", OpClass::DsRead, true);
     static FALLBACK_DS_WRITE: OpSpec = ds_op("<ds_write>", OpClass::DsWrite, false);
+    static FALLBACK_DS_WRITE_950: OpSpec = ds_op("<ds_write_gfx950>", OpClass::DsWrite, true);
     static FALLBACK_VMEM_LOAD: OpSpec = base_op("<vmem_load>", OpClass::VmemLoad, WaitQueue::Vmcnt);
     static FALLBACK_VMEM_STORE: OpSpec =
         base_op("<vmem_store>", OpClass::VmemStore, WaitQueue::Vmcnt);
@@ -597,14 +598,17 @@ fn classify_xml_mnemonic(norm: &str, has_lds_mod: bool) -> &'static OpSpec {
 
     let is_950_only = crate::table::is_gfx950_only_mnemonic(norm);
 
-    if norm.starts_with("ds_write") {
-        return &FALLBACK_DS_WRITE;
-    }
     if norm.starts_with("ds_") {
-        return if is_950_only {
-            &FALLBACK_DS_READ_950
-        } else {
-            &FALLBACK_DS_READ
+        let is_read_only = norm.starts_with("ds_read")
+            || matches!(
+                norm,
+                "ds_bpermute_b32" | "ds_permute_b32" | "ds_swizzle_b32" | "ds_nop"
+            );
+        return match (is_read_only, is_950_only) {
+            (true, true) => &FALLBACK_DS_READ_950,
+            (true, false) => &FALLBACK_DS_READ,
+            (false, true) => &FALLBACK_DS_WRITE_950,
+            (false, false) => &FALLBACK_DS_WRITE,
         };
     }
     if norm.starts_with("scratch_load") {
@@ -635,7 +639,11 @@ fn classify_xml_mnemonic(norm: &str, has_lds_mod: bool) -> &'static OpSpec {
         || norm.starts_with("s_store_")
         || norm.starts_with("s_buffer_store_")
         || norm.starts_with("s_atomic_")
+        || norm.starts_with("s_buffer_atomic_")
+        || norm.starts_with("s_scratch_load_")
+        || norm.starts_with("s_scratch_store_")
         || norm.starts_with("s_dcache_")
+        || norm.starts_with("s_atc_probe")
         || norm.starts_with("s_mem")
     {
         return &FALLBACK_SMEM;
@@ -732,5 +740,32 @@ mod tests {
         let sgemm = lookup_op("v_mfma_f32_16x16x4_f32", false).unwrap();
         assert_eq!(sgemm.matrix_waits(Target::Gfx942), (5, 4, 2));
         assert_eq!(sgemm.matrix_waits(Target::Gfx950), (5, 4, 2));
+    }
+
+    #[test]
+    fn ds_mutating_and_smem_ops_classify_accurately() {
+        for name in [
+            "ds_sub_u32",
+            "ds_add_rtn_u32",
+            "ds_append",
+            "ds_gws_barrier",
+        ] {
+            let op = lookup_op(name, false).unwrap();
+            assert_eq!(op.class, OpClass::DsWrite, "{name}");
+            assert_eq!(op.queue, WaitQueue::Lgkmcnt, "{name}");
+        }
+        for name in ["ds_read_b32", "ds_bpermute_b32"] {
+            assert_eq!(lookup_op(name, false).unwrap().class, OpClass::DsRead);
+        }
+        for name in [
+            "s_buffer_atomic_add",
+            "s_scratch_load_dword",
+            "s_scratch_store_dword",
+            "s_atc_probe",
+        ] {
+            let op = lookup_op(name, false).unwrap();
+            assert_eq!(op.class, OpClass::Smem, "{name}");
+            assert_eq!(op.queue, WaitQueue::Lgkmcnt, "{name}");
+        }
     }
 }
