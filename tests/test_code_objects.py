@@ -577,3 +577,29 @@ def test_writelane_m0_selector_constant_bus(target):
     for operands in ("m0, s6", "s6, s7"):
         with pytest.raises(ValueError, match="constant bus"):
             reencode_text(prefix + f"v_writelane_b32 v8, {operands}\n")
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_llvm_paged_and_tiled_variants(llvm, target):
+    from kernels import (
+        GemmV5Config, build_gemm_v5_grouped, build_gemm_v5_tiled,
+        build_paged_attention, build_paged_attention_merge,
+    )
+
+    cfg = GemmV5Config(tile_m=64, tile_n=64, target=target, input_dtype="fp8")
+    cases = [
+        build_paged_attention(target=target, head_dim=128, dtype="bf16", split_kv=4),
+        build_paged_attention(target=target, head_dim=128, dtype="fp16"),
+        build_paged_attention_merge(target=target, head_dim=128, split_kv=4),
+        build_gemm_v5_grouped(cfg),
+        build_gemm_v5_tiled(cfg),
+    ]
+    if target == "gfx950":
+        cases.append(build_gemm_v5_tiled(GemmV5Config(
+            tile_m=64, tile_n=64, tile_k=128, target=target, input_dtype="mxfp4",
+        )))
+    for case in cases:
+        kernel = compile(case)
+        native = sections(kernel.emit_co())[".text"][2]
+        linked = sections(kernel.emit_llvm())[".text"][2]
+        assert linked[:len(native)] == native, case.name
