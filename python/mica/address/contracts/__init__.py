@@ -25,7 +25,10 @@ _CONTRACTS: dict[str, tuple[Callable[..., KernelVerifyContext], tuple[str, ...]]
     ),
     "rope": (operators.rope, ()),
     "rmsnorm": (operators.rmsnorm, ("wgsize",)),
-    "paged_attention": (operators.paged_attention, ("gqa_ratio", "block_size")),
+    "paged_attention": (
+        operators.paged_attention,
+        ("gqa_ratio", "block_size", "head_dim", "dtype", "use_dpp", "page_loop", "split_kv", "merge"),
+    ),
     "gemm_v5": (gemm.gemm_v5, ("cfg", "grouped")),
     "gemm_mxfp4": (gemm.gemm_mxfp4, ()),
     "splitk_reduce": (gemm.splitk_reduce, ("wgsize",)),

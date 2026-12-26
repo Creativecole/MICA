@@ -67,12 +67,15 @@ def _build_kernel_def(kernel_key: str, target: str, *, cfg: Any = None, **option
         build_gemm_v5_streamk_fixup, build_gemm_v5_tiled,
     )
     from kernels.moe_topk_router import build_moe_topk_router
-    from kernels.paged_attention import build_paged_attention
+    from kernels.paged_attention import build_paged_attention, build_paged_attention_merge
     from kernels.rmsnorm import build_rmsnorm
     from kernels.rope import build_rope
     from kernels.swiglu import build_swiglu
     from kernels.vadd import build_vadd
 
+    if kernel_key == "paged_attention" and cfg is None:
+        builder = build_paged_attention_merge if options.pop("merge", False) else build_paged_attention
+        return builder(target=target, **options)
     grouped = kernel_key == "gemm_v5" and options.pop("grouped", False)
     if options:
         raise ValueError(f"unsupported options for {kernel_key}: {sorted(options)}")
@@ -99,7 +102,6 @@ def _build_kernel_def(kernel_key: str, target: str, *, cfg: Any = None, **option
         "gemm_mxfp4": build_gemm_mxfp4_cdna4,
         "flash_attention": build_flash_attention,
         "flash_attention_mfma": lambda *, target: build_flash_attention_mfma(FlashAttnMfmaConfig(target=target)),
-        "paged_attention": build_paged_attention,
         "rmsnorm": build_rmsnorm,
         "rope": build_rope,
         "swiglu": build_swiglu,

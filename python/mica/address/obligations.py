@@ -274,6 +274,18 @@ def _build_memory_obligations(
                 r1.ptr64_exact + off_int + acc.width <= bspec.base_int + bspec.capacity_int,
                 bspec.base_int + bspec.capacity_int <= _U64_LIMIT,
             ]
+            if ctx.kernel_key == "paged_attention":
+                # Inactive page slots may contain sentinels. The symbolic page
+                # number is valid only for a live slot of this same sequence.
+                seq = ctx.wgid_vals["wgid_y"].exact
+                delta = r1.ptr64_exact + off_int - bspec.base_int
+                if buf_name == "context_lens":
+                    conds.append(delta == 4 * seq)
+                elif buf_name == "block_tables":
+                    pages = ctx.kernarg_vals["max_blocks"][0].exact
+                    byte = delta - 4 * seq * pages
+                    block = ctx.compile_options["block_size"]
+                    conds.extend([byte >= 0, byte % 4 == 0, byte * block < 4 * ctx.total_iters_int])
             int_obs.append(
                 ProofObligation(
                     id=f"{tag}_{buf_name}_bounds",

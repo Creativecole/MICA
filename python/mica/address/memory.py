@@ -77,11 +77,13 @@ def buffer_load(state: SymbolicState, ins: Instruction) -> None:
         raise UnsupportedError(f"pc:{ins.pc}", f"MUBUF '{ins.mnemonic}' uses unmodeled addressing modifier in {sorted(ins.flags)}")
     if not (0 <= ins.offset < 4096):
         raise UnsupportedError(f"pc:{ins.pc}", f"MUBUF '{ins.mnemonic}' offset {ins.offset} outside 12-bit range [0, 4095]")
-    width = {"buffer_load_dword": 4, "buffer_load_dwordx2": 8, "buffer_load_dwordx4": 16}[ins.mnemonic]
+    width = {"buffer_load_ushort": 2, "buffer_load_dword": 4, "buffer_load_dwordx2": 8, "buffer_load_dwordx4": 16}[ins.mnemonic]
     voff = state._read_operand(ins.srcs[0], ins.pc)
     srsrc = state._read_phys_tuple(ins.srcs[1], 4, ins.pc)
     soff = state._read_operand(ins.srcs[2], ins.pc)
     is_lds = "lds" in ins.flags
+    if width == 2 and is_lds:
+        raise UnsupportedError(f"pc:{ins.pc}", "unmodeled 16-bit LDS transfer")
     if ins.record_mem:
         state.mem_accesses.append(
             MemAccessRecord(
@@ -90,7 +92,7 @@ def buffer_load(state: SymbolicState, ins: Instruction) -> None:
                 mnemonic=ins.mnemonic,
                 kind="buffer_load_lds" if is_lds else "buffer_load",
                 width=width,
-                align=4,
+                align=min(4, width),
                 voffset=voff,
                 soffset=soff,
                 inst_offset=ins.offset,

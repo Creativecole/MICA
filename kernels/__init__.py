@@ -29,7 +29,7 @@ from kernels.gemm_v5_tiled import (
     gemm_v5_streamk_plan,
 )
 from kernels.moe_topk_router import build_moe_topk_router, moe_router_grid
-from kernels.paged_attention import build_paged_attention, paged_attention_grid
+from kernels.paged_attention import build_paged_attention, build_paged_attention_merge, paged_attention_grid
 from kernels.rmsnorm import build_rmsnorm, rmsnorm_grid
 from kernels.rope import build_rope, rope_grid
 from kernels.swiglu import build_swiglu, swiglu_grid
@@ -49,6 +49,7 @@ __all__ = [
     "build_gemm_v5_tiled",
     "build_moe_topk_router",
     "build_paged_attention",
+    "build_paged_attention_merge",
     "build_rmsnorm",
     "build_rope",
     "build_splitk_reduce",

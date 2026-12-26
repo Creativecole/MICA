@@ -347,6 +347,47 @@ def _check_variant(kernel, target, **options):
     assert inputs["co_sha256"] == reg["input_artifact"]["canonical_inputs"]["co_sha256"]
 
 
+@pytest.mark.parametrize("target", SUPPORTED_TARGETS)
+@pytest.mark.parametrize("options", [
+    dict(head_dim=128, dtype="fp16", gqa_ratio=8, split_kv=16),
+    dict(head_dim=128, dtype="bf16", block_size=4, split_kv=2),
+    dict(head_dim=64, use_dpp=False, page_loop=False),
+    dict(head_dim=128, split_kv=8, merge=True),
+])
+def test_paged_decode_address_proofs(target, options):
+    _check_variant("paged_attention", target, **options)
+
+
+@pytest.mark.parametrize("mutation", ["page_start", "page_step", "page_limit", "invalid_slot", "token_step", "tail_store"])
+def test_paged_loop_rejects_incorrect_physical_addresses(mutation):
+    from mica.address.contracts import _build_kernel_context
+    from mica.verify_address import _execute_and_verify_program
+
+    _require_z3()
+    z3 = _import_z3()
+    ctx = _build_kernel_context(z3, "paged_attention", target="gfx942", split_kv=4)
+    ins = ctx.physical_program["instrs"]
+    labels = {op["label"]: pc for pc, op in enumerate(ins) if op.get("label")}
+    end = labels[".L_pa_done"]
+    if mutation == "page_start":
+        ins[labels[".L_pa_page"] - 1]["srcs"][0] = {"Int": 0}
+    elif mutation == "invalid_slot":
+        # Even a slot within the table allocation can lie beyond context_lens.
+        load = next(op for op in ins[labels[".L_pa_page"]:] if op["mnemonic"] == "s_load_dword")
+        load["srcs"][1] = {"Int": 4}
+    elif mutation == "page_step":
+        ins[end - 2]["srcs"][1] = {"Int": 0}
+    elif mutation == "page_limit":
+        ins[labels[".L_pa_page"] + 1]["srcs"][1] = {"Int": 65535}
+    elif mutation == "token_step":
+        ins[end - 5]["srcs"][1] = {"Int": 512}
+    else:
+        store = next(op for op in reversed(ins) if op["mnemonic"] == "buffer_store_dword")
+        store["mods"].append({"KeyVal": {"key": "offset", "value": "264"}})
+    result = _execute_and_verify_program(z3, ctx, 5000)
+    assert result.status in ("FAILED", "UNSUPPORTED")
+
+
 @pytest.mark.parametrize("target,kind", [("gfx942", "fp8"), ("gfx950", "fp8"), ("gfx950", "mxfp4")])
 @pytest.mark.parametrize("double_buffer", [False, True])
 def test_low_precision_gemm_v5_contract(target, kind, double_buffer):

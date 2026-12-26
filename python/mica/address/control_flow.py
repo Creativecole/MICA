@@ -177,6 +177,9 @@ class ControlFlow:
         for pc, ins in enumerate(self.instrs[:-1]):
             if ins.get("mnemonic", "").lower() == "s_endpgm":
                 raise UnsupportedError(f"pc:{pc}", "instructions after s_endpgm")
+        if self.ctx.kernel_key == "paged_attention" and self.ctx.compile_options.get("page_loop"):
+            self._paged_loop()
+            return
         loops = _find_counted_loops(self.instrs)
         if not loops:
             self._exec_straight(self.machine, 0, len(self.instrs), "main")
@@ -191,6 +194,105 @@ class ControlFlow:
             limit = loops[i + 1]["header_idx"] if i + 1 < len(loops) else len(self.instrs)
             state, start = self._run_loop(state, loop, i, bounds[i], start, limit)
         self._exec_straight(state, start, len(self.instrs), "epilogue")
+
+    def _paged_loop(self) -> None:
+        """Prove one arbitrary guarded page, then apply counted induction to its tokens."""
+        ins, ctx, state = self.instrs, self.ctx, self.machine
+        z3 = state.z3
+        header, inner, done = (self.labels.get(k, -1) for k in (".L_pa_page", ".L_pa_kv", ".L_pa_done"))
+        if not 0 <= header < header + 5 < inner < done - 3 < len(ins) - 3:
+            raise UnsupportedError("cfg", "missing paged decode loop boundaries")
+        edge = done - 3
+        expected = {
+            header + 2: ("s_cbranch_scc1", ".L_pa_done"),
+            header + 5: ("s_cbranch_scc1", ".L_pa_done"),
+            edge: ("s_cbranch_scc0", ".L_pa_kv"),
+            done - 1: ("s_branch", ".L_pa_page"),
+        }
+        branches = {}
+        for pc, op in enumerate(ins):
+            if "branch" in op["mnemonic"]:
+                if len(op.get("srcs", ())) != 1:
+                    raise UnsupportedError(f"pc:{pc}", "missing or ambiguous branch target")
+                branches[pc] = (op["mnemonic"], op["srcs"][0].get("Label"))
+        if branches != expected or any(
+            ins[pc]["mnemonic"] != "s_cmp_ge_u32" or len(ins[pc].get("srcs", ())) != 2
+            for pc in (header + 1, header + 4)
+        ):
+            raise UnsupportedError("cfg", "unrecognized page or token guard")
+        self._exec_straight(state, 0, header, "prologue")
+        page_op = ins[header + 1]["srcs"][0]
+        step = ins[done - 2]
+        stride = ctx.compile_options["split_kv"]
+        if (page_op.get("Phys", {}).get("file") != "S" or step["mnemonic"] != "s_add_u32"
+                or step["dsts"] != [page_op] or step["srcs"] != [page_op, {"Int": stride}]):
+            raise UnsupportedError("cfg", "invalid page step")
+        initial = state._read_operand(page_op, header)
+        if initial.exact is None or initial.opaque:
+            raise UnsupportedError("cfg", "unknown initial page")
+        self.obligations.append(ProofObligation(
+            id="page_start", domain="loop_invariant_base", backend="z3-int", query_kind="int",
+            statement="first logical page equals the partition index",
+            expr=z3.And(*initial.nowrap_int, initial.exact == ctx.wgid_vals["wgid_z"].exact)))
+        written = _collect_written_regs_in_range(ins, header + 1, edge)
+        if written & _registers([page_op]) or _M0 in written:
+            raise UnsupportedError("cfg", "page index or M0 clobbered by token loop")
+        # Overapproximate all backedge values, including empty partitions. No address
+        # in the epilogue may depend on an unproved loop-carried register.
+        for key in written:
+            state.regs[key] = SymVal(bv=z3.FreshConst(z3.BitVecSort(32)), opaque=True)
+        state.last_add_lo = None
+        state.named_masks.clear()
+        state.vcc_bv = z3.FreshBool()
+        page = z3.Int("page_index")
+        self.witnesses["page_index"] = page
+        state._write_operand(page_op, SymVal(bv=z3.BitVec("page_index_bv", 32), exact=page), header)
+        body = state.clone()
+        path = [page >= 0, page < _U32_LIMIT]
+        for pc in range(header + 1, header + 6):
+            if pc in expected:
+                if body.scc_int is None:
+                    raise UnsupportedError("cfg", "non-exact page guard")
+                path.append(z3.Not(body.scc_int))
+            else:
+                if pc == header + 3 and ins[pc]["mnemonic"] != "s_lshl_b32":
+                    raise UnsupportedError("cfg", "invalid page offset")
+                if ins[pc]["mnemonic"] == "s_cmp_ge_u32":
+                    for j, op in enumerate(ins[pc]["srcs"]):
+                        val = body._read_operand(op, pc)
+                        if val.exact is None:
+                            raise UnsupportedError("cfg", "opaque page bound")
+                        self.obligations.append(ProofObligation(
+                            id=f"guard_{pc}_{j}", domain="address_bounds32", backend="z3-int",
+                            statement="page guard operands do not wrap", query_kind="int",
+                            expr=z3.And(*val.nowrap_int, val.exact >= 0, val.exact < _U32_LIMIT),
+                            extra_pre=list(path)))
+                body.step(pc, ins[pc], phase="page_guard")
+        block = ctx.compile_options["block_size"]
+        limit = ctx.kernarg_vals["max_blocks"][0].exact
+        remaining = ctx.total_iters_int - page * block
+        self.obligations.append(ProofObligation(
+            id="page_guards", domain="loop_termination", backend="z3-int", query_kind="int",
+            statement="guards admit exactly the live logical pages",
+            expr=z3.And(path[2] == (page < limit), z3.Implies(page < limit, path[3] == (remaining > 0))),
+            extra_pre=path[:2]))
+        count = z3.If(remaining < block, remaining, block)
+        self.obligations.append(ProofObligation(
+            id="page_progress", domain="loop_termination", backend="z3-int", query_kind="int",
+            statement="live pages contain tokens and advance without wrap",
+            expr=z3.And(count > 0, page + stride < _U32_LIMIT), extra_pre=path))
+        first_ob, first_mem = len(self.obligations), len(state.mem_accesses)
+        loop = dict(header_idx=inner, backedge_idx=edge, backedge_mn="s_cbranch_scc0",
+                    exit_branches=[], epilogue_idx=edge + 1)
+        post, _ = self._run_loop(body, loop, 0, count, header + 6, edge + 1)
+        if not post.exec_bv.eq(state.exec_bv):
+            raise UnsupportedError("cfg", "page iteration changes EXEC")
+        for access in state.mem_accesses[first_mem:]:
+            access.path_cond_int.extend(path)
+        for ob in self.obligations[first_ob:]:
+            if ob.query_kind == "int":
+                ob.extra_pre = list(ob.extra_pre) + path
+        self._exec_straight(state, done, len(ins), "epilogue")
 
     def _join_execz_skip(self, state: CDNASymbolicMachine, saved: CDNASymbolicMachine, pc_idx: int) -> None:
         _join_flags(state, saved, pc_idx)

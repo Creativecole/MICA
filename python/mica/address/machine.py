@@ -12,6 +12,8 @@ from mica.address.state import Instruction, SymbolicState
 _NON_ADDRESS_DATA_OPS: frozenset[str] = frozenset(
     {
         "v_add_f32",
+        "v_add_f32_dpp",
+        "v_cvt_f32_f16",
         "v_sub_f32",
         "v_mul_f32",
         "v_fma_f32",
@@ -87,6 +89,7 @@ _EFFECTS: dict[str, Callable[[SymbolicState, Instruction], None]] = {
     "v_cndmask_b32_e64": masks.conditional_mask,
     "s_load_dword": memory.scalar_load,
     "s_load_dwordx2": memory.scalar_load,
+    "buffer_load_ushort": memory.buffer_load,
     "buffer_load_dword": memory.buffer_load,
     "buffer_load_dwordx2": memory.buffer_load,
     "buffer_load_dwordx4": memory.buffer_load,

@@ -706,15 +706,22 @@ def rmsnorm(z3: Any, *, target: str, wgsize: int | None = None) -> KernelVerifyC
     )
 
 
-def paged_attention(z3: Any, *, target: str, gqa_ratio: int = 1, block_size: int = 16) -> KernelVerifyContext:
+def paged_attention(
+    z3: Any, *, target: str, gqa_ratio: int = 1, block_size: int = 16,
+    head_dim: int = 64, dtype: str = "fp32", use_dpp: bool = True, page_loop: bool = True,
+    split_kv: int = 1, merge: bool = False,
+) -> KernelVerifyContext:
+    if merge:
+        return _paged_merge(z3, target, head_dim, split_kv)
     from kernels.paged_attention import build_paged_attention
 
     wg = 64
-    head_dim = 64
-    row_bytes = head_dim * 4
-    kdef = build_paged_attention(target=target, head_dim=head_dim, block_size=block_size, gqa_ratio=gqa_ratio)
+    row_bytes = head_dim * (4 if dtype == "fp32" else 2)
+    config = dict(target=target, head_dim=head_dim, block_size=block_size, gqa_ratio=gqa_ratio,
+                  dtype=dtype, use_dpp=use_dpp, page_loop=page_loop, split_kv=split_kv)
+    kdef = build_paged_attention(**config)
     compiled, pp = _compile_physical(kdef)
-    opts = {"target": target, "wgsize": wg, "head_dim": head_dim, "block_size": block_size, "gqa_ratio": gqa_ratio}
+    opts = dict(config, wgsize=wg)
 
     q_lo, q_hi, q64, q_int = _make_ptr_pair(z3, "q")
     k_lo, k_hi, k64, k_int = _make_ptr_pair(z3, "k_cache")
@@ -736,6 +743,8 @@ def paged_attention(z3: Any, *, target: str, gqa_ratio: int = 1, block_size: int
     wgy_sym = _make_scalar_sym(z3, "wgid_y", wgy_int)
     tid_sym, tid_bv, tid_int = _make_tid_sym(z3, wg)
 
+    wz = z3.Int("wgid_z")
+    cap_out = ns_int * nh_int * split_kv * (head_dim + (2 if split_kv > 1 else 0)) * 4
     cap_q = ns_int * nh_int * row_bytes
     cap_kv = nb_int * nkh_int * block_size * row_bytes
     cap_bt = ns_int * mb_int * 4
@@ -758,7 +767,8 @@ def paged_attention(z3: Any, *, target: str, gqa_ratio: int = 1, block_size: int
         ns_int * nh_int < _U32_LIMIT,
         ns_int * mb_int * 4 < _U32_LIMIT,
         nb_int * nkh_int * block_size < _U32_LIMIT,
-        ctx_int >= 1,
+        wz >= 0, wz < split_kv,
+        ctx_int >= (0 if page_loop else 1),
         ctx_int <= mb_int * block_size,
         pblk_int >= 0,
         pblk_int < nb_int,
@@ -779,16 +789,17 @@ def paged_attention(z3: Any, *, target: str, gqa_ratio: int = 1, block_size: int
         cl_int >= 0,
         cl_int + cap_cl <= _U64_LIMIT,
         o_int >= 0,
-        o_int + cap_q <= _U64_LIMIT,
+        o_int + cap_out <= _U64_LIMIT,
     ]
     pre_bv = [z3.UGT(nh_sym.bv, 0), z3.ULT(nh_sym.bv, 65536), z3.ULT(tid_bv, wg)]
     pre_texts = [
-        f"wgsize == 64, head_dim == 64, block_size == {block_size}, gqa_ratio == {gqa_ratio}",
+        f"wgsize == 64, head_dim == {head_dim}, block_size == {block_size}, gqa_ratio == {gqa_ratio}",
         "num_heads == num_kv_heads * gqa_ratio, max_blocks * block_size < 2^32",
         "1 <= num_seqs, num_heads, max_blocks <= 65535, num_blocks >= 1",
         "0 <= wgid_x / gqa_ratio < num_kv_heads",
-        "host invariant: 1 <= context_lens[seq] <= max_blocks * block_size",
-        "host invariant: 0 <= block_tables[seq, b] < num_blocks",
+        f"host invariant: {0 if page_loop else 1} <= context_lens[seq] <= max_blocks * block_size",
+        f"0 <= wgid_z < split_kv == {split_kv}, input dtype == {dtype}",
+        "host invariant: 0 <= block_tables[seq, b] < num_blocks for 0 <= b*block_size < context_lens[seq]",
         "num_seqs*num_heads < 2^32, num_seqs*max_blocks*4 < 2^32, num_blocks*num_kv_heads*block_size < 2^32",
         "all 6 buffer allocations fit in 64-bit address space (base + cap <= 2^64)",
     ]
@@ -798,7 +809,7 @@ def paged_attention(z3: Any, *, target: str, gqa_ratio: int = 1, block_size: int
         "v_cache": BufferSpec("v_cache", v_int, v64, cap_kv),
         "block_tables": BufferSpec("block_tables", bt_int, bt64, cap_bt),
         "context_lens": BufferSpec("context_lens", cl_int, cl64, cap_cl),
-        "out": BufferSpec("out", o_int, o64, cap_q),
+        "out": BufferSpec("out", o_int, o64, cap_out),
     }
     return KernelVerifyContext(
         kernel_key="paged_attention",
@@ -818,6 +829,7 @@ def paged_attention(z3: Any, *, target: str, gqa_ratio: int = 1, block_size: int
             "ctx_len": ctx_int,
             "phys_blk": pblk_int,
             "wgid_x": wgx_int,
+            "wgid_z": wz,
             "wgid_y": wgy_int,
             "tid_x": tid_int,
         },
@@ -833,10 +845,37 @@ def paged_attention(z3: Any, *, target: str, gqa_ratio: int = 1, block_size: int
             "max_blocks": (mb_sym, None),
             "scale": (scale_sym, None),
         },
-        wgid_vals={"wgid_x": wgx_sym, "wgid_y": wgy_sym},
+        wgid_vals={"wgid_x": wgx_sym, "wgid_y": wgy_sym, "wgid_z": _make_scalar_sym(z3, "wgid_z", wz)},
         tid_val=tid_sym,
         tid_bv=tid_bv,
         buffers=buffers,
         total_iters_int=ctx_int,
         smem_value_bindings={"context_lens": ctx_sym, "block_tables": pblk_sym},
+    )
+
+
+def _paged_merge(z3, target, head_dim, split_kv):
+    from kernels.paged_attention import build_paged_attention_merge
+
+    opts = dict(target=target, head_dim=head_dim, split_kv=split_kv)
+    compiled, pp = _compile_physical(build_paged_attention_merge(**opts))
+    s, h, x, y = z3.Ints("num_seqs num_heads wgid_x wgid_y")
+    lane, tid, i = _make_tid_sym(z3, 64)
+    pre = [1 <= s, s <= 65535, 1 <= h, h <= 65535, x >= 0, x < h, y >= 0, y < s, i >= 0, i < 64]
+    buffers, args = {}, {"num_heads": (_make_scalar_sym(z3, "num_heads", h), None)}
+    for key, words in (("partials", split_kv * (head_dim + 2)), ("out", head_dim)):
+        lo, hi, ptr, base = _make_ptr_pair(z3, key)
+        cap = s * h * words * 4
+        pre.extend([base >= 0, base + cap <= _U64_LIMIT])
+        buffers[key] = BufferSpec(key, base, ptr, cap)
+        args[key] = (lo, hi)
+    return KernelVerifyContext(
+        kernel_key="paged_attention", target=target, compiled=compiled, physical_program=pp,
+        compile_options=dict(opts, merge=True, wgsize=64), pre_int=pre, pre_bv=[z3.ULT(tid, 64)],
+        precondition_texts=["grid (H,S,1) with 1 <= S,H <= 65535 and Wave64",
+                            f"FP32 partials[S,H,{split_kv},{head_dim+2}] and out[S,H,{head_dim}] fit u64"],
+        witness_vars_int={"num_seqs": s, "num_heads": h, "wgid_x": x, "wgid_y": y, "tid_x": i},
+        kernarg_vals=args, wgid_vals={"wgid_x": _make_scalar_sym(z3, "wgid_x", x),
+                                     "wgid_y": _make_scalar_sym(z3, "wgid_y", y)},
+        tid_val=lane, tid_bv=tid, buffers=buffers, total_iters_int=z3.IntVal(split_kv),
     )
