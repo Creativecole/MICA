@@ -18,6 +18,26 @@ def test_projection(kind, m, k):
         torch.testing.assert_close(torch.ops.mica.linear(x, w), actual, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("scale", [None, 0.0, 0.01])
+def test_flash_attention_scale_matches_sdpa(scale):
+    from inference_bench.ops import flash_attention
+
+    q = torch.ones((1, 1, 64), dtype=torch.bfloat16)
+    k = torch.cat((q, -q), dim=1)
+    v = torch.cat((q, torch.zeros_like(q)), dim=1)
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        q.float(), k.float(), v.float(), scale=scale
+    )
+    actual = flash_attention(q, k, v, scale=scale)
+    torch.testing.assert_close(actual, expected, atol=5e-3, rtol=5e-3)
+    torch.testing.assert_close(torch.ops.mica.flash_attention(q, k, v, scale=scale), actual)
+    if scale is None:
+        torch.testing.assert_close(flash_attention(q, k, v), actual)
+    elif scale == 0.0:
+        compiled = torch.compile(flash_attention, fullgraph=True)
+        torch.testing.assert_close(compiled(q, k, v, scale=scale), actual)
+
+
 def test_linear_fp32_large_m_auto_fallback():
     from inference_bench.linear import linear, select
     x = torch.ones((20, 8), dtype=torch.float32)

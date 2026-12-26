@@ -116,16 +116,36 @@ def _check_flash_attention(q: Tensor, k: Tensor, v: Tensor) -> tuple[int, int]:
     return head_dim, gqa
 
 
-@torch.library.custom_op("mica::flash_attention", mutates_args=(), device_types=("cpu", "cuda"))
+def _attention_scale(q: Tensor, scale: float | None) -> float:
+    if scale is not None:
+        return scale
+    if q.ndim == 0 or q.shape[-1] == 0:
+        raise ValueError("flash_attention requires a positive head dimension")
+    return 1.0 / math.sqrt(q.shape[-1])
+
+
 def flash_attention(
     q: Tensor,
     k: Tensor,
     v: Tensor,
     causal: bool = False,
-    scale: float = 0.0,
+    scale: float | None = None,
     double_buffer: bool = True,
 ) -> Tensor:
-    """MFMA-tiled BF16 FlashAttention-2 returning FP32 output matching `q` shape."""
+    """BF16 FlashAttention-2 with FP32 output. Only None selects 1 / sqrt(head_dim)."""
+    # Capture the scale in the graph so cached calls cannot inherit an older schema default.
+    return _flash_attention(q, k, v, causal, _attention_scale(q, scale), double_buffer)
+
+
+@torch.library.custom_op("mica::flash_attention", mutates_args=(), device_types=("cpu", "cuda"))
+def _flash_attention(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    causal: bool = False,
+    scale: float | None = None,
+    double_buffer: bool = True,
+) -> Tensor:
     head_dim, gqa_ratio = _check_flash_attention(q, k, v)
     orig_shape = q.shape
     sq, skv = int(q.shape[-2]), int(k.shape[-2])
@@ -134,7 +154,7 @@ def flash_attention(
     v3 = v.contiguous().reshape(-1, skv, head_dim)
     bh = int(q3.shape[0])
     out = q.new_empty((bh, sq, head_dim), dtype=torch.float32)
-    eff_scale = float(1.0 / math.sqrt(head_dim)) if scale == 0.0 else float(scale)
+    eff_scale = _attention_scale(q, scale)
 
     arch = _arch_for(q)
     cfg, image, name, _, specs = _flash_attn_binary(head_dim, causal, gqa_ratio, double_buffer, arch)
@@ -163,13 +183,13 @@ def flash_attention(
     return out.reshape(orig_shape)
 
 
-@flash_attention.register_fake
+@_flash_attention.register_fake
 def _fake_flash_attention(
     q: Tensor,
     k: Tensor,
     v: Tensor,
     causal: bool = False,
-    scale: float = 0.0,
+    scale: float | None = None,
     double_buffer: bool = True,
 ) -> Tensor:
     _check_flash_attention(q, k, v)
