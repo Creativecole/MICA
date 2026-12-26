@@ -40,6 +40,15 @@ class GemmV5Config:
     target: str = "gfx942"
 
     def __post_init__(self) -> None:
+        for field in ("tile_m", "tile_n", "tile_k", "waves_m", "waves_n", "split_k"):
+            value = getattr(self, field)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{field} must be a positive integer, got {value!r}")
+        if self.xcd_swizzle is not None and (
+            not isinstance(self.xcd_swizzle, tuple) or len(self.xcd_swizzle) != 2
+            or any(type(x) is not int or x <= 0 for x in self.xcd_swizzle)
+        ):
+            raise ValueError("xcd_swizzle must be a pair of positive grid dimensions")
         if self.target not in ("gfx942", "gfx950"):
             raise ValueError(f"unsupported target {self.target!r}")
         if self.tile_m not in (32, 64, 128, 256):
@@ -56,8 +65,11 @@ class GemmV5Config:
                 f"tile ({self.tile_m}, {self.tile_n}) not divisible by wave grid "
                 f"({self.waves_m * 16}, {self.waves_n * 16})"
             )
-        if self.split_k < 1:
-            raise ValueError(f"split_k must be >= 1, got {self.split_k}")
+        if self.tile_m % self.rows_per_chunk or self.tile_n % self.rows_per_chunk:
+            raise ValueError(
+                f"tile_m and tile_n must be multiples of {self.rows_per_chunk} rows "
+                f"for full 16-byte loads with {self.wgsize} threads and tile_k={self.tile_k}"
+            )
         if self.epilogue not in _VALID_EPILOGUES:
             raise ValueError(f"epilogue must be in {_VALID_EPILOGUES}, got {self.epilogue!r}")
         if self.out_dtype not in _VALID_OUT_DTYPES:
@@ -74,6 +86,15 @@ class GemmV5Config:
     @property
     def wgsize(self) -> int:
         return self.waves_m * self.waves_n * 64
+
+    @property
+    def threads_per_row(self) -> int:
+        """Each lane loads eight contiguous BF16 elements."""
+        return self.tile_k // 8
+
+    @property
+    def rows_per_chunk(self) -> int:
+        return self.wgsize // self.threads_per_row
 
     @property
     def stages(self) -> int:
@@ -157,6 +178,8 @@ def gemm_v5_grid(m: int, n: int, k: int, cfg: GemmV5Config) -> tuple[int, int, i
     if k % k_step:
         raise ValueError(f"K={k} must be a multiple of tile_k * split_k ({k_step})")
     gx, gy, gz = n // cfg.tile_n, m // cfg.tile_m, cfg.split_k
+    if cfg.xcd_swizzle is not None and (gx, gy) != cfg.xcd_swizzle:
+        raise ValueError(f"grid {(gx, gy)} does not match xcd_swizzle={cfg.xcd_swizzle}")
     if gy > 65535 or gz > 65535:
         raise ValueError("grid Y or Z exceeds 65535")
     out_elem = 2 if (cfg.split_k == 1 and cfg.out_dtype == "bf16") else 4
@@ -346,9 +369,9 @@ def build_gemm_v5_tiled(cfg: GemmV5Config) -> KernelDef:
 
         # Global -> register -> LDS geometry: 16B (8 BF16) per lane.
         row_bytes = cfg.tile_k * 2
-        threads_per_row = row_bytes // 16  # 8 for K=64, 4 for K=32
+        threads_per_row = cfg.threads_per_row
         col_shift = threads_per_row.bit_length() - 1
-        rows_per_chunk = cfg.wgsize // threads_per_row
+        rows_per_chunk = cfg.rows_per_chunk
         a_chunks = cfg.tile_m // rows_per_chunk
         b_chunks = cfg.tile_n // rows_per_chunk
 
@@ -1009,9 +1032,9 @@ def build_gemm_v5_streamk(cfg: GemmV5Config) -> KernelDef:
         wn_s = scalar("wn_s", "s_and_b32", wave_s, cfg.waves_n - 1)
 
         row_bytes = cfg.tile_k * 2
-        threads_per_row = row_bytes // 16
+        threads_per_row = cfg.threads_per_row
         col_shift = threads_per_row.bit_length() - 1
-        rows_per_chunk = cfg.wgsize // threads_per_row
+        rows_per_chunk = cfg.rows_per_chunk
         a_chunks = cfg.tile_m // rows_per_chunk
         b_chunks = cfg.tile_n // rows_per_chunk
 

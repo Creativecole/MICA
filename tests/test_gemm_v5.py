@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from itertools import product
 from pathlib import Path
 
 import numpy as np
@@ -195,7 +196,38 @@ def test_gemm_v5_xcd_swizzle_matches_unswizzled():
     assert np.array_equal(c0, c1)
 
 
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+@pytest.mark.parametrize("double_buffer", [True, False])
+def test_gemm_v5_loads_cover_both_tiles(target, double_buffer):
+    grids = [(1, 4), (2, 2), (4, 1), (1, 8), (2, 4), (4, 2), (8, 1)]
+    for m, n, k, (wm, wn) in product((32, 64, 128, 256), (64, 128, 256), (32, 64), grids):
+        options = dict(tile_m=m, tile_n=n, tile_k=k, waves_m=wm, waves_n=wn,
+                       double_buffer=double_buffer, target=target)
+        chunk_elements = 64 * wm * wn * 8
+        if m * k % chunk_elements or n * k % chunk_elements:
+            with pytest.raises(ValueError):
+                GemmV5Config(**options)
+            continue
+        if m % (wm * 16) or n % (wn * 16):
+            continue
+        if (m + n) * k * 2 * (1 + double_buffer) > (65536 if target == "gfx942" else 163840):
+            continue
+        if 4 * m * n > 128 * wm * wn * 16**2:
+            continue
+        cfg = GemmV5Config(**options)
+        assert cfg.rows_per_chunk * k == chunk_elements
+        for rows in (m, n):
+            chunks, tail = divmod(rows, cfg.rows_per_chunk)
+            assert chunks > 0 and tail == 0
+
+
 def test_gemm_v5_config_validation():
+    with pytest.raises(ValueError, match="full 16-byte loads"):
+        GemmV5Config(tile_m=32, tile_n=128, tile_k=32)
+    with pytest.raises(ValueError, match="waves_m"):
+        GemmV5Config(waves_m=-2, waves_n=-2)
+    with pytest.raises(ValueError, match="xcd_swizzle"):
+        gemm_v5_grid(128, 128, 64, GemmV5Config(xcd_swizzle=(2, 1)))
     with pytest.raises(ValueError, match="LDS footprint"):
         GemmV5Config(tile_m=128, tile_n=256, tile_k=64, waves_m=2, waves_n=4, double_buffer=True, target="gfx942")
     with pytest.raises(ValueError, match="pingpong"):
