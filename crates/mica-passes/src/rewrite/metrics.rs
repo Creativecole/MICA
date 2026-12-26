@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use crate::{
     flow,
     rewrite::{
-        explicit_vm_lgkm_wait,
         latency::op_profile,
         lds::{analyze_flow_lds_conflicts, StaticLdsConflictReport},
         pressure::{analyze_register_pressure, RegisterPressureReport},
@@ -152,7 +151,8 @@ pub fn analyze_asm_metrics(asm_text: &str, target: Target) -> Result<StaticMetri
             }
             Some(OpClass::Wait) => {
                 m.waits += 1;
-                if let Some((vm, lgkm)) = explicit_vm_lgkm_wait(ins) {
+                if ins.mnemonic == "s_waitcnt" {
+                    let (vm, lgkm, _) = ins.wait_counts();
                     if let Some(v) = vm {
                         m.vmcnt_waits += 1;
                         while vm_q.len() > usize::from(v) {

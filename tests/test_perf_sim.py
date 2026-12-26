@@ -203,6 +203,8 @@ def test_perf_sim_distinguishes_hoisted_loads_and_lds_bank_conflicts(tmp_path: P
     assert r_pln["lds_conflicted_ops"] > 0
     assert r_pln["stalls"]["lds_bank_conflict_cycles"] > 0
     assert r_pln["total_cycles"] > r_swz["total_cycles"]
+    for report in (r_pln, r_swz):
+        assert sum(report["stalls"].values()) == report["stall_cycles"]
 
 
 @pytest.mark.parametrize("target", ["gfx942", "gfx950"])
@@ -242,3 +244,32 @@ def test_perf_sim_on_cached_pa_bf16() -> None:
     assert rep["calibrated_on_silicon"] is False
     assert rep["total_cycles"] > 0
     assert rep["issued_instructions"] > 0
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+@pytest.mark.parametrize("waves", [1, 4, 8])
+def test_each_issue_tick_counts_once(tmp_path, target, waves):
+    body = "v_mov_b32 v1, 1\nv_add_u32 v2, v1, v1\ns_endpgm"
+    report = simulate_perf(_build_co(tmp_path, "ticks", body, target), waves=waves)
+    assert report["issued_instructions"] == 3 * waves
+    assert 3 <= report["busy_cycles"] <= report["issued_instructions"]
+    assert report["busy_cycles"] + report["stall_cycles"] == report["total_cycles"]
+    assert sum(report["stalls"].values()) == report["stall_cycles"]
+    assert 0 < report["ipc_per_simd"] <= waves
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+@pytest.mark.parametrize("load, queue", [
+    ("global_load_dword v2, v0, s[4:5]", "vmcnt"),
+    ("s_load_dwordx2 s[4:5], s[0:1], 0x0", "lgkmcnt"),
+])
+def test_wait_fields_survive_export_counter_and_raw_encoding(tmp_path, target, load, queue):
+    from mica import analyze_binary
+
+    reports = []
+    for wait in (f"{queue}(0)", "vmcnt(0) expcnt(0) lgkmcnt(0)", "0x0"):
+        image = _build_co(tmp_path, "waits", f"{load}\ns_waitcnt {wait}\ns_endpgm", target)
+        report = simulate_perf(image, waves=1)
+        assert report["stalls"]["vmem_wait_cycles" if queue == "vmcnt" else "lgkm_wait_cycles"] > 0
+        assert analyze_binary(image)["metrics"][f"{queue}_waits"] == 1
+        reports.append(report["total_cycles"])
+    assert reports[0] == reports[1] == reports[2] > 3

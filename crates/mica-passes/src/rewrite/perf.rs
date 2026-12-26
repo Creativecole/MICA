@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     flow,
     rewrite::{
-        dep, explicit_vm_lgkm_wait,
+        dep,
         latency::{op_profile, ExecPipe},
         lds::analyze_flow_lds_conflicts_with_ops,
         pressure::{analyze_register_pressure, RegisterPressureReport},
@@ -70,7 +70,7 @@ pub struct StallBreakdown {
     pub valu_raw_cycles: u64,
     /// Cycles spent waiting on MFMA scoreboard readiness or MFMA pipe occupancy.
     pub mfma_stall_cycles: u64,
-    /// Extra cycles added by statically detected LDS bank conflicts.
+    /// Exposed delay from bank conflicts on an LGKM wait or a busy LDS pipe.
     pub lds_bank_conflict_cycles: u64,
     /// Cycles spent idling at `s_barrier` waiting for peer waves.
     pub barrier_wait_cycles: u64,
@@ -132,7 +132,7 @@ pub struct CycleStallReport {
     pub occupancy_limiter: String,
     /// Loop backedge iteration bound used during simulation.
     pub loop_iters: u32,
-    /// Total simulated shader clocks for all resident waves on one SIMD to retire.
+    /// Simulated shader clocks through the last issue on one SIMD, inclusive.
     pub total_cycles: u64,
     /// Cycles during which at least one wave issued an instruction.
     pub busy_cycles: u64,
@@ -153,12 +153,13 @@ pub struct CycleStallReport {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StallReason {
     VmemWait,
-    LgkmWait,
+    LgkmWait(u64),
     ValuRaw,
     Mfma,
     Barrier,
     Nop,
     PipeContention,
+    LdsPipe(u64),
 }
 
 struct SimWave {
@@ -170,7 +171,7 @@ struct SimWave {
     v_mfma: [bool; 256],
     a_mfma: [bool; 256],
     vm_done: VecDeque<u64>,
-    lgkm_done: VecDeque<u64>,
+    lgkm_done: VecDeque<(u64, u64)>,
     nop_until: u64,
     at_barrier: bool,
     halted: bool,
@@ -247,7 +248,15 @@ struct PreInstr {
 fn attribute_stall(stalls: &mut StallBreakdown, reason: StallReason, delta: u64) {
     match reason {
         StallReason::VmemWait => stalls.vmem_wait_cycles += delta,
-        StallReason::LgkmWait => stalls.lgkm_wait_cycles += delta,
+        StallReason::LgkmWait(extra) | StallReason::LdsPipe(extra) => {
+            let exposed = extra.min(delta);
+            stalls.lds_bank_conflict_cycles += exposed;
+            if matches!(reason, StallReason::LgkmWait(_)) {
+                stalls.lgkm_wait_cycles += delta - exposed;
+            } else {
+                stalls.pipe_contention_cycles += delta - exposed;
+            }
+        }
         StallReason::ValuRaw => stalls.valu_raw_cycles += delta,
         StallReason::Mfma => stalls.mfma_stall_cycles += delta,
         StallReason::Barrier => stalls.barrier_wait_cycles += delta,
@@ -261,6 +270,7 @@ fn next_ready(
     pi: &PreInstr,
     t: u64,
     pipe_free: &[u64; ExecPipe::PIPE_COUNT],
+    lds_pipe_extra: u64,
 ) -> (u64, StallReason) {
     if w.at_barrier {
         return (u64::MAX, StallReason::Barrier);
@@ -288,10 +298,16 @@ fn next_ready(
             let need = usize::from(l);
             if w.lgkm_done.len() > need {
                 let idx = w.lgkm_done.len() - need - 1;
-                let done = w.lgkm_done.iter().take(idx + 1).copied().max().unwrap_or(0);
+                let (done, base) = w
+                    .lgkm_done
+                    .iter()
+                    .take(idx + 1)
+                    .fold((0u64, ready), |(done, base), &(time, extra)| {
+                        (done.max(time), base.max(time - extra))
+                    });
                 if done > ready {
                     ready = done;
-                    reason = StallReason::LgkmWait;
+                    reason = StallReason::LgkmWait(done - base);
                 }
             }
         }
@@ -322,12 +338,12 @@ fn next_ready(
 
     let pf = pipe_free[pi.pipe.index()];
     if pf > ready {
-        ready = pf;
-        reason = if pi.pipe == ExecPipe::Mfma {
-            StallReason::Mfma
-        } else {
-            StallReason::PipeContention
+        reason = match pi.pipe {
+            ExecPipe::Mfma => StallReason::Mfma,
+            ExecPipe::Lds => StallReason::LdsPipe(lds_pipe_extra.min(pf - ready)),
+            _ => StallReason::PipeContention,
         };
+        ready = pf;
     }
     (ready, reason)
 }
@@ -386,7 +402,10 @@ pub fn simulate_asm_perf_with_pressure(
                 issue_cycles: u64::from(prof.issue_cycles),
                 result_latency: base_lat,
                 rw: dep::full_rw(ins),
-                wait: explicit_vm_lgkm_wait(ins),
+                wait: (mnem == "s_waitcnt").then(|| {
+                    let (vm, lgkm, _) = ins.wait_counts();
+                    (vm, lgkm)
+                }),
                 nop_states,
                 is_kernarg_sload,
                 is_branch,
@@ -407,41 +426,30 @@ pub fn simulate_asm_perf_with_pressure(
     let n_waves = waves_per_simd as usize;
     let mut waves: Vec<SimWave> = (0..n_waves).map(|_| SimWave::new(0)).collect();
     let mut pipe_free = [0u64; ExecPipe::PIPE_COUNT];
+    let mut lds_pipe_extra = 0;
     let mut stalls = StallBreakdown::default();
     let mut pipes = PipeUtilization::default();
     let mut t = 0u64;
     let mut stall_cycles = 0u64;
     let mut issued = 0u64;
+    let mut issued_this_tick = 0u8;
     let mut rr_next = 0usize;
     let n_instrs = pre.len();
 
     loop {
-        if waves.iter().all(|w| w.halted) {
-            break;
-        }
-        // Release all active waves parked at a barrier simultaneously.
-        if waves.iter().all(|w| w.halted || w.at_barrier) {
-            for w in &mut waves {
-                if !w.halted {
-                    w.at_barrier = false;
-                }
-            }
-            continue;
-        }
-
         let mut issued_wave: Option<usize> = None;
         let mut soonest: Option<(u64, StallReason)> = None;
         for off in 0..n_waves {
             let wi = (rr_next + off) % n_waves;
             let w = &waves[wi];
-            if w.halted {
+            if w.halted || issued_this_tick & (1 << wi) != 0 {
                 continue;
             }
             if w.pc >= n_instrs || w.steps >= cfg.max_steps_per_wave {
                 waves[wi].halted = true;
                 continue;
             }
-            let (rt, reason) = next_ready(w, &pre[w.pc], t, &pipe_free);
+            let (rt, reason) = next_ready(w, &pre[w.pc], t, &pipe_free, lds_pipe_extra);
             if rt <= t {
                 issued_wave = Some(wi);
                 break;
@@ -452,6 +460,22 @@ pub fn simulate_asm_perf_with_pressure(
         }
 
         let Some(wi) = issued_wave else {
+            // Different pipes can issue together, but a wave issues at most
+            // once per tick. Count the last issue even when it halts the SIMD.
+            if issued_this_tick != 0 {
+                issued_this_tick = 0;
+                t += 1;
+                continue;
+            }
+            if waves.iter().all(|w| w.halted) {
+                break;
+            }
+            if waves.iter().all(|w| w.halted || w.at_barrier) {
+                for wave in &mut waves {
+                    wave.at_barrier = false;
+                }
+                continue;
+            }
             let Some((next_t, reason)) = soonest else {
                 break;
             };
@@ -470,11 +494,12 @@ pub fn simulate_asm_perf_with_pressure(
         let pi = &pre[pc];
         w.steps += 1;
         issued += 1;
+        issued_this_tick |= 1 << wi;
         rr_next = (wi + 1) % n_waves;
 
         let lds_extra = (lds_per_op[pc] as u64) * 4;
-        if lds_extra > 0 {
-            stalls.lds_bank_conflict_cycles += lds_extra;
+        if pi.pipe == ExecPipe::Lds {
+            lds_pipe_extra = lds_extra;
         }
         let occ = pi.issue_cycles + lds_extra;
         pipe_free[pi.pipe.index()] = t + occ;
@@ -524,7 +549,7 @@ pub fn simulate_asm_perf_with_pressure(
                 | OpClass::ScratchStore,
             ) => w.vm_done.push_back(done_at),
             Some(OpClass::DsRead | OpClass::DsWrite | OpClass::Smem) => {
-                w.lgkm_done.push_back(done_at);
+                w.lgkm_done.push_back((done_at, lds_extra));
             }
             _ => {}
         }
@@ -571,7 +596,7 @@ pub fn simulate_asm_perf_with_pressure(
     }
 
     let total_cycles = t;
-    let busy_cycles = total_cycles.saturating_sub(stall_cycles);
+    let busy_cycles = total_cycles - stall_cycles;
     let ipc_per_simd = if total_cycles == 0 {
         0.0
     } else {
@@ -580,7 +605,7 @@ pub fn simulate_asm_perf_with_pressure(
     Ok(CycleStallReport {
         target: target.name().to_owned(),
         calibrated_on_silicon: false,
-        model_note: "uncalibrated CPU multi-wavefront scoreboard model; absolute cycles require MI300X/MI350X hardware calibration".to_owned(),
+        model_note: "uncalibrated CPU scoreboard through the final issue, one issue per wave per tick across independent pipes, VM and LGKM queues only".to_owned(),
         waves_per_simd,
         occupancy_limiter: limiter,
         loop_iters: cfg.loop_iters,
