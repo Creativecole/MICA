@@ -243,57 +243,79 @@ pub fn assemble_external(
     result
 }
 
+// The assembler triple changed independently of the AMDHSA target ID
+// embedded in .amdgcn_target, ELF metadata and offload bundles.
+fn assembler_triple(target: Target, banner: &str) -> &'static str {
+    let major = banner
+        .split_once("LLVM version ")
+        .and_then(|(_, version)| version.split('.').next()?.parse::<u32>().ok());
+    match (major, target) {
+        (Some(24..), Target::Gfx942) => "amdgpu9.42-amd-amdhsa",
+        (Some(24..), Target::Gfx950) => "amdgpu9.50-amd-amdhsa",
+        _ => "amdgcn-amd-amdhsa",
+    }
+}
+
 fn assemble_and_link(
     asm_path: &Path,
     out_co_path: &Path,
     target: mica_isa::Target,
     obj_path: &Path,
 ) -> Result<(), String> {
-    let clang_try = Command::new("clang")
-        .args([
-            "-x",
-            "assembler",
-            "-target",
-            "amdgcn-amd-amdhsa",
-            &format!("-mcpu={}", target.name()),
-            "-c",
-        ])
-        .arg(asm_path)
-        .arg("-o")
-        .arg(obj_path)
-        .output();
-
-    let assembled = match clang_try {
-        Ok(o) if o.status.success() => Ok(()),
-        _ => {
-            let mc = Command::new("llvm-mc")
-                .args([
-                    "-triple=amdgcn-amd-amdhsa",
-                    &format!("-mcpu={}", target.name()),
-                    "-filetype=obj",
-                ])
-                .arg(asm_path)
-                .arg("-o")
-                .arg(obj_path)
-                .output()
-                .map_err(|e| format!("failed to invoke llvm-mc/clang for AMDGPU: {e}"))?;
-            if mc.status.success() {
-                Ok(())
-            } else {
-                Err(format!(
-                    "llvm-mc failed: {}",
-                    String::from_utf8_lossy(&mc.stderr)
-                ))
-            }
-        }
+    // An explicit directory selects the entire toolchain, even when a host
+    // clang on PATH also supports AMDGPU.
+    let bin = std::env::var_os("MICA_LLVM_BIN").filter(|v| !v.is_empty());
+    let tool = |name: &str| match &bin {
+        Some(dir) => Path::new(dir).join(name),
+        None => name.into(),
     };
-    assembled?;
+    let cpu = format!("-mcpu={}", target.name());
+    let assembled = bin.is_none()
+        && Command::new("clang")
+            .args([
+                "-x",
+                "assembler",
+                "-target",
+                "amdgcn-amd-amdhsa",
+                &cpu,
+                "-c",
+            ])
+            .arg(asm_path)
+            .arg("-o")
+            .arg(obj_path)
+            .output()
+            .is_ok_and(|o| o.status.success());
 
-    let link = Command::new(if cfg!(windows) {
+    if !assembled {
+        let mc = tool("llvm-mc");
+        let version = Command::new(&mc)
+            .arg("--version")
+            .output()
+            .map_err(|e| format!("failed to invoke llvm-mc: {e}"))?;
+        if !version.status.success() {
+            return Err("llvm-mc --version failed".into());
+        }
+        let triple = assembler_triple(target, &String::from_utf8_lossy(&version.stdout));
+        let result = Command::new(mc)
+            .args([&format!("-triple={triple}"), &cpu, "-filetype=obj"])
+            .arg(asm_path)
+            .arg("-o")
+            .arg(obj_path)
+            .output()
+            .map_err(|e| format!("failed to invoke llvm-mc: {e}"))?;
+        if !result.status.success() {
+            return Err(format!(
+                "llvm-mc failed: {}",
+                String::from_utf8_lossy(&result.stderr)
+            ));
+        }
+    }
+
+    let link = Command::new(tool(if cfg!(windows) {
         "ld.lld.exe"
     } else {
         "ld.lld"
-    })
+    }))
     .arg("-shared")
     .arg(obj_path)
     .arg("-o")

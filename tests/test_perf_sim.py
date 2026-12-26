@@ -13,7 +13,7 @@ from kernels.gemm_v3_swizzle_db import build_gemm_v3_swizzle_db
 from mica import compile as mica_compile, simulate_perf
 from mica.binary import benchmark_binary
 from mica.roundtrip import optimize_binary
-from tests._llvm import require_llvm_tools
+from tests._llvm import mc_command, require_llvm_tools
 
 
 def _build_co(tmp_path: Path, name: str, body: str, target: str = "gfx942", lds: int = 0) -> bytes:
@@ -74,7 +74,7 @@ amdhsa.kernels:
     obj = tmp_path / f"{name}.o"
     co = tmp_path / f"{name}.co"
     subprocess.run(
-        [mc, "-triple=amdgcn-amd-amdhsa", f"-mcpu={target}", "-filetype=obj", "-o", str(obj)],
+        [*mc_command(mc, target), "-filetype=obj", "-o", str(obj)],
         input=asm,
         text=True,
         check=True,

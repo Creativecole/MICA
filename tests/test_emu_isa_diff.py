@@ -1,12 +1,11 @@
 """Broad CDNA 3/4 per-instruction randomized semantic differential suite for mica-emu.
 
-Compiles standalone AMDHSA v5 ELF64 `.co` probes via LLVM 22, runs `emulate_co(..., check_async=True)`,
+Compiles standalone AMDHSA v5 ELF64 `.co` probes via LLVM, runs `emulate_co(..., check_async=True)`,
 and compares outputs bit-for-bit against independent pure-Python / NumPy reference implementations.
 """
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -16,7 +15,7 @@ import pytest
 from kernels.gemm_v4_fp8_splitk import build_gemm_mxfp4_cdna4, gemm_mxfp4_grid
 from mica import compile as mica_compile
 from mica.emu import emulate_co
-from tests._llvm import require_llvm_tools
+from tests._llvm import mc_command, require_llvm_tools
 
 
 def _build_co(
@@ -94,7 +93,7 @@ amdhsa.kernels:
     obj = tmp_path / f"{name}_{target}.o"
     co = tmp_path / f"{name}_{target}.co"
     subprocess.run(
-        [mc, "-triple=amdgcn-amd-amdhsa", f"-mcpu={target}", "-filetype=obj", "-o", str(obj)],
+        [*mc_command(mc, target), "-filetype=obj", "-o", str(obj)],
         input=asm,
         text=True,
         check=True,

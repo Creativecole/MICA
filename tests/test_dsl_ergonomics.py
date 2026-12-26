@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import shutil
 import subprocess
 
 import numpy as np
@@ -21,6 +19,7 @@ from mica import (
     roundtrip_co,
     verify_equivalence,
 )
+from tests._llvm import mc_command, require_tool
 
 
 def _check_all(kernel, *, grid, args, target):
@@ -173,11 +172,7 @@ def test_val_hashable_and_typed_op_validation() -> None:
 
 
 def test_new_ops_match_llvm_mc_bytes() -> None:
-    llvm_mc = shutil.which("llvm-mc")
-    if llvm_mc is None:
-        if os.getenv("MICA_REQUIRE_LLVM") == "1":
-            pytest.fail("llvm-mc not found on PATH")
-        pytest.skip("llvm-mc not installed")
+    llvm_mc = require_tool("llvm-mc")
     cases = [
         ("gfx942", "s_setprio 0x1"),
         ("gfx942", "s_sleep 0x1"),
@@ -190,7 +185,7 @@ def test_new_ops_match_llvm_mc_bytes() -> None:
     for target, text in cases:
         ours = reencode_text(f"// {target}\n.text\n{text}\n")
         res = subprocess.run(
-            [llvm_mc, "-triple=amdgcn-amd-amdhsa", f"-mcpu={target}", "-show-encoding"],
+            [*mc_command(llvm_mc, target), "-show-encoding"],
             input=text + "\n",
             text=True,
             capture_output=True,
@@ -228,7 +223,7 @@ def test_new_ops_match_llvm_mc_bytes() -> None:
         co = compile(KernelDef(f"dpp_enc_{idx}", Args(), _body, wgsize=64, target=target)).emit_co()
         ours = roundtrip_co(co, target=target).text[:8]
         res = subprocess.run(
-            [llvm_mc, "-triple=amdgcn-amd-amdhsa", f"-mcpu={target}", "-show-encoding"],
+            [*mc_command(llvm_mc, target), "-show-encoding"],
             input=asm_text + "\n",
             text=True,
             capture_output=True,

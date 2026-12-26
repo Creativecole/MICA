@@ -1,4 +1,4 @@
-"""End-to-end LLVM 22 machine-code tests for Tier A CDNA 3/4 emulator capabilities.
+"""End-to-end LLVM machine-code tests for Tier A CDNA 3/4 emulator capabilities.
 
 Covers:
   A1: SCRATCH (sve=0/1, negative offsets, sub-dword, x4), FLAT unified aperture routing
@@ -13,7 +13,6 @@ Covers:
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -21,11 +20,7 @@ import numpy as np
 import pytest
 
 from mica.emu import emulate_co
-from tests._llvm import require_llvm_tools
-
-
-def _require_llvm() -> tuple[str, str]:
-    return require_llvm_tools()
+from tests._llvm import mc_command, require_llvm_tools
 
 
 def _build_co(
@@ -41,8 +36,8 @@ def _build_co(
     sgprs: int = 32,
     agprs: int = 0,
 ) -> bytes:
-    """Assemble and link a complete AMDHSA v5 ELF64 `.co` via LLVM 22."""
-    mc, lld = _require_llvm()
+    """Assemble and link a complete AMDHSA v5 ELF64 `.co` via LLVM."""
+    mc, lld = require_llvm_tools()
     accum_offset = ((vgprs + 3) // 4) * 4
     total_vgprs = accum_offset + agprs
     asm = f""".text
@@ -107,7 +102,7 @@ amdhsa.kernels:
     obj = tmp_path / f"{name}_{target}.o"
     co = tmp_path / f"{name}_{target}.co"
     subprocess.run(
-        [mc, "-triple=amdgcn-amd-amdhsa", f"-mcpu={target}", "-filetype=obj", "-o", str(obj)],
+        [*mc_command(mc, target), "-filetype=obj", "-o", str(obj)],
         input=asm,
         text=True,
         check=True,

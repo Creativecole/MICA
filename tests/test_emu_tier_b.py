@@ -1,10 +1,9 @@
-"""End-to-end LLVM 22 tests and 100% static ISA coverage check for Tier B CDNA 3/4 support."""
+"""End-to-end LLVM tests and 100% static ISA coverage check for Tier B CDNA 3/4 support."""
 
 from __future__ import annotations
 
 import json
 import re
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -12,13 +11,9 @@ import numpy as np
 import pytest
 
 from mica.emu import emulate_co
-from tests._llvm import require_llvm_tools
+from tests._llvm import mc_command, require_llvm_tools
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
-def _require_llvm() -> tuple[str, str]:
-    return require_llvm_tools()
 
 
 def _build_co(
@@ -39,7 +34,7 @@ def _build_co(
     extra_args_yaml: str = "",
     kernarg_size: int = 24,
 ) -> bytes:
-    mc, lld = _require_llvm()
+    mc, lld = require_llvm_tools()
     accum_offset = ((vgprs + 3) // 4) * 4
     total_vgprs = accum_offset + agprs
     asm = f""".text
@@ -104,7 +99,7 @@ amdhsa.kernels:
     obj = tmp_path / f"{name}_{target}.o"
     co = tmp_path / f"{name}_{target}.co"
     subprocess.run(
-        [mc, "-triple=amdgcn-amd-amdhsa", f"-mcpu={target}", "-filetype=obj", "-o", str(obj)],
+        [*mc_command(mc, target), "-filetype=obj", "-o", str(obj)],
         input=asm,
         text=True,
         check=True,
@@ -761,7 +756,7 @@ def test_review_fixes_scalar_smem_and_abi(tmp_path: Path, target: str) -> None:
         .size: 4
         .value_kind: hidden_grid_dims
 """
-    mc, lld = _require_llvm()
+    mc, lld = require_llvm_tools()
     full_asm = f""".text
 .amdgcn_target "amdgcn-amd-amdhsa--{target}"
 .globl tier_b_probe
@@ -821,7 +816,7 @@ amdhsa.kernels:
     obj = tmp_path / f"abi_{target}.o"
     co_path = tmp_path / f"abi_{target}.co"
     subprocess.run(
-        [mc, "-triple=amdgcn-amd-amdhsa", f"-mcpu={target}", "-filetype=obj", "-o", str(obj)],
+        [*mc_command(mc, target), "-filetype=obj", "-o", str(obj)],
         input=full_asm,
         text=True,
         check=True,

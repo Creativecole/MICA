@@ -1,7 +1,6 @@
 """Binary rewrite isolation across linked kernel symbols and offload members."""
 
 import json
-import shutil
 import struct
 import subprocess
 
@@ -65,9 +64,9 @@ def test_mismatched_or_overlapping_members():
 
 
 def _linked(tmp_path, target):
-    from tests._llvm import require_llvm_tools
+    from tests._llvm import mc_command, require_llvm_tools
 
-    require_llvm_tools()
+    mc, lld = require_llvm_tools()
     asm = "".join(f"""
 .text
 .p2align 8
@@ -87,9 +86,9 @@ def _linked(tmp_path, target):
 .end_amdhsa_kernel
 """ for name, value in (("first", 1), ("second", 2)))
     obj, co = tmp_path / "pair.o", tmp_path / "pair.co"
-    subprocess.run(["llvm-mc", "-triple=amdgcn-amd-amdhsa", f"-mcpu={target}", "-filetype=obj",
+    subprocess.run([*mc_command(mc, target), "-filetype=obj",
                     "-o", str(obj)], input=asm, text=True, check=True)
-    subprocess.run(["ld.lld", "-shared", "-o", str(co), str(obj)], check=True)
+    subprocess.run([lld, "-shared", "-o", str(co), str(obj)], check=True)
     return co.read_bytes()
 
 

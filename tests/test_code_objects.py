@@ -1,8 +1,6 @@
 """Independent ELF checks, CLI failure modes and AMDGPU LLVM differential tests."""
 
-import os
 import re
-import shutil
 import struct
 import subprocess
 
@@ -12,6 +10,7 @@ from inference_bench import bench_mi300x as bench
 from kernels.vadd import build_vadd
 from mica import _native, audit_code_object, compile, roundtrip_co
 from mica.audit import main
+from tests._llvm import mc_command, require_tool
 
 
 def sections(data):
@@ -111,15 +110,7 @@ def test_no_fake_benchmark(capsys):
 
 @pytest.fixture(scope="module")
 def llvm():
-    tools = [shutil.which(name) for name in ("llvm-mc", "llvm-objdump", "ld.lld")]
-    if not all(tools) or not all(
-        "amdgcn" in subprocess.check_output([tool, "--version"], text=True)
-        for tool in tools[:2]
-    ):
-        if os.environ.get("MICA_REQUIRE_LLVM") == "1":
-            pytest.fail("AMDGPU LLVM toolchain missing")
-        pytest.skip("requires AMDGPU llvm-mc, llvm-objdump and ld.lld")
-    return tools
+    return require_tool("llvm-mc"), require_tool("llvm-objdump"), require_tool("ld.lld")
 
 
 @pytest.mark.parametrize("target", ["gfx942", "gfx950"])
@@ -132,7 +123,7 @@ def test_llvm_equivalence(llvm, builder, target, tmp_path):
     kernel = compile(builder(target=target))
     native = kernel.save_co(tmp_path / "native.co")
     obj = tmp_path / "reference.o"
-    subprocess.run([mc, "-triple=amdgcn-amd-amdhsa", f"-mcpu={target}", "-filetype=obj",
+    subprocess.run([*mc_command(mc, target), "-filetype=obj",
                     "-o", obj], input=kernel.asm, text=True, check=True)
     ref, actual = sections(obj.read_bytes()), sections(native.read_bytes())
     code = actual[".text"][2]
@@ -151,7 +142,7 @@ def test_llvm_equivalence(llvm, builder, target, tmp_path):
     result = roundtrip_co(linked)
     assert result.rebuilt == linked
     assembled = subprocess.run(
-        [mc, "-triple=amdgcn-amd-amdhsa", f"-mcpu={target}", "-filetype=obj", "-o", "-"],
+        [*mc_command(mc, target), "-filetype=obj", "-o", "-"],
         input=result.assembly.encode(), capture_output=True, check=True,
     )
     assert sections(assembled.stdout)[".text"][2] == result.text == sections(linked)[".text"][2]
@@ -183,7 +174,7 @@ probe:
 """
     obj = tmp_path / "probe.o"
     image = tmp_path / "probe.co"
-    subprocess.run([mc, "-triple=amdgcn-amd-amdhsa", f"-mcpu={target}", "-filetype=obj",
+    subprocess.run([*mc_command(mc, target), "-filetype=obj",
                     "-o", obj], input=source, text=True, check=True)
     subprocess.run([linker, "-shared", obj, "-o", image], check=True)
     listing = tmp_path / "probe.s"
@@ -239,7 +230,7 @@ def test_emulate_llvm_linked_code_object(llvm, target, name):
 def assemble_probe(mc, tmp_path, target, asm):
     """Use LLVM instruction bytes with the three-pointer VADD launch layout."""
     obj = tmp_path / "probe.o"
-    subprocess.run([mc, "-triple=amdgcn-amd-amdhsa", f"-mcpu={target}", "-filetype=obj",
+    subprocess.run([*mc_command(mc, target), "-filetype=obj",
                     "-o", obj], input=asm, text=True, check=True)
     code = sections(obj.read_bytes())[".text"][2]
     kernel = compile(build_vadd(target=target, wgsize=64))
@@ -562,7 +553,7 @@ def test_mx_operand_widths_and_scale_selectors_match_llvm(llvm, tmp_path):
                         lines.append(f"v_mfma_scale_f32_{shape}_f8f6f4 {regs}, v32, v33{sel}{mods}")
     body = "\n".join(lines) + "\n"
     obj = tmp_path / "mx.o"
-    subprocess.run([llvm[0], "-triple=amdgcn-amd-amdhsa", "-mcpu=gfx950", "-filetype=obj",
+    subprocess.run([*mc_command(llvm[0], "gfx950"), "-filetype=obj",
                     "-o", obj], input=body, text=True, check=True)
     assert reencode_text("// gfx950\n.text\n" + body) == sections(obj.read_bytes())[".text"][2]
 

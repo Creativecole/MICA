@@ -70,7 +70,7 @@ class CompiledKernel:
         )
 
     def emit_llvm(self) -> bytes:
-        """Assemble and link with an AMDGPU-enabled LLVM toolchain on PATH."""
+        """Assemble and link with the AMDGPU tools in MICA_LLVM_BIN or on PATH."""
         with TemporaryDirectory(prefix="mica-") as directory:
             asm = self.save_asm(Path(directory) / "kernel.s")
             output = asm.with_suffix(".co")

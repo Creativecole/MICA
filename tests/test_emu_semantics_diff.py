@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -15,7 +14,7 @@ from kernels.rmsnorm import build_rmsnorm, rmsnorm_grid
 from kernels.vadd import build_vadd, vadd_grid
 from mica import compile as mica_compile
 from mica.emu import emulate_co
-from tests._llvm import require_llvm_tools
+from tests._llvm import mc_command, require_llvm_tools
 
 
 def _build_co(
@@ -96,7 +95,7 @@ amdhsa.kernels:
     obj = tmp_path / f"{name}_{target}.o"
     co = tmp_path / f"{name}_{target}.co"
     subprocess.run(
-        [mc, "-triple=amdgcn-amd-amdhsa", f"-mcpu={target}", "-filetype=obj", "-o", str(obj)],
+        [*mc_command(mc, target), "-filetype=obj", "-o", str(obj)],
         input=asm,
         text=True,
         check=True,
