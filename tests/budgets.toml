@@ -11,6 +11,18 @@ mica_seconds = 0.50
 # Heavy optional packages that top-level `import mica` must never eagerly load.
 forbidden_modules = ["numpy", "z3", "torch", "pytest", "scipy"]
 
+[compile_slo]
+# End-to-end warm median budgets (Python DSL build + Rust compile + native ELF emit_co, in ms).
+# Default `pytest` applies `ci_multiplier` so shared CI runners do not flake while still catching
+# quadratic pass regressions. Set `MICA_STRICT_SLO=1` or run `tools/bench_compile.py --check`
+# to enforce the strict local release budgets.
+samples = 5
+ci_multiplier = 5.0
+small_ms = 5.0
+medium_ms = 20.0
+large_ms = 80.0
+emit_co_ms = 10.0
+
 [file_lines]
 rust_default = 1000
 python_mica_default = 900
@@ -18,4 +30,4 @@ python_mica_default = 900
 [file_lines.ratchet]
 "crates/mica-emu/src/wave/alu_cdna.rs" = 1625
 "crates/mica-emu/src/wave/vector.rs" = 1363
-"crates/mica-verify/src/regalloc.rs" = 3463
+"crates/mica-verify/src/regalloc.rs" = 3452

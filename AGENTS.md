@@ -28,7 +28,7 @@ Python authors kernels and orchestrates tools. Rust implements IR snapshots, ISA
 | `inference_bench/` | Optional PyTorch linear op (`linear.py`), MI300X dry-run sweep, and `rocblas.cpp` / `hipblaslt.cpp` harnesses. |
 | `formal/` | Lean 4 layout/swizzle/regalloc proofs (`formal/lean`), spec locks (`formal/specs`), and negative fixtures. |
 | `tests/` | Unit, LLVM 22, property, mutation, formal, emulation, AITER regression, and binary rewrite fuzz suites. |
-| `tools/` | `check_binding`, `check_proof_policy`, `check_co_compat`, `run_emu_diff`, `run_aiter_*`, `optimize_waits_eval`, `bench_rewrite`, `mi300x`. |
+| `tools/` | `check_binding`, `check_proof_policy`, `check_co_compat`, `run_emu_diff`, `run_aiter_*`, `optimize_waits_eval`, `bench_rewrite`, `bench_compile`, `mi300x`. |
 
 ## Docs
 

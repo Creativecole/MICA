@@ -625,3 +625,60 @@ def test_all_python_sources_parse_cleanly() -> None:
             except SyntaxError as exc:
                 errors.append(f"{_rel(py_file)}: {exc}")
     assert errors == [], "\n".join(errors)
+
+
+def test_compile_time_slo_within_budget() -> None:
+    """Warm median build + compile + native ELF emission obeys `[compile_slo]` in `budgets.toml`."""
+    import os
+    import statistics
+    import time
+
+    from kernels.flash_attention import build_flash_attention
+    from kernels.gemm_v2_lds_mfma import build_gemm_v2_lds_mfma
+    from kernels.gemm_v3_swizzle_db import build_gemm_v3_swizzle_db
+    from kernels.gemm_v5_tiled import GemmV5Config, build_gemm_v5_tiled
+    from kernels.vadd import build_vadd
+    from mica import compile as mica_compile
+
+    slo = _load_toml(BUDGETS_PATH)["compile_slo"]
+    samples = int(slo["samples"])
+    strict = os.environ.get("MICA_STRICT_SLO") == "1"
+    mult = 1.0 if strict else float(slo["ci_multiplier"])
+    emit_ceiling = float(slo["emit_co_ms"]) * mult
+
+    cases = (
+        ("vadd", float(slo["small_ms"]), lambda: build_vadd(target="gfx942")),
+        ("flash_attention", float(slo["medium_ms"]), lambda: build_flash_attention(target="gfx942")),
+        ("gemm_v2", float(slo["medium_ms"]), lambda: build_gemm_v2_lds_mfma(target="gfx942")),
+        ("gemm_v3", float(slo["large_ms"]), lambda: build_gemm_v3_swizzle_db(target="gfx942")),
+        ("gemm_v5", float(slo["large_ms"]), lambda: build_gemm_v5_tiled(GemmV5Config(target="gfx942"))),
+    )
+
+    # Warm up native codec tables once before sampling.
+    mica_compile(build_vadd(target="gfx942")).emit_co()
+
+    violations: list[str] = []
+    for name, tier_ms, builder in cases:
+        totals_ms: list[float] = []
+        emits_ms: list[float] = []
+        for _ in range(samples):
+            t0 = time.perf_counter()
+            compiled = mica_compile(builder())
+            t1 = time.perf_counter()
+            compiled.emit_co()
+            t2 = time.perf_counter()
+            totals_ms.append((t2 - t0) * 1000.0)
+            emits_ms.append((t2 - t1) * 1000.0)
+        med_total = statistics.median(totals_ms)
+        med_emit = statistics.median(emits_ms)
+        ceiling = tier_ms * mult
+        if med_total > ceiling:
+            violations.append(
+                f"{name}: median total {med_total:.2f}ms exceeds ceiling {ceiling:.2f}ms "
+                f"(tier={tier_ms:.1f}ms, strict={strict})"
+            )
+        if med_emit > emit_ceiling:
+            violations.append(
+                f"{name}: median emit_co {med_emit:.2f}ms exceeds ceiling {emit_ceiling:.2f}ms"
+            )
+    assert violations == [], "compile-time SLO violations:\n" + "\n".join(violations)
