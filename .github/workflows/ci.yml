@@ -79,3 +79,38 @@ jobs:
           uv run --with torch python -m pytest tests/test_linear.py -ra
           uv run --no-sync python -m inference_bench.bench_mi300x --target gfx942 --dry-run
           uv run --no-sync python -m inference_bench.bench_mi300x --target gfx950 --dry-run
+
+  llvm-24:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      MICA_LLVM_BIN: /usr/lib/llvm-24/bin
+      MICA_REQUIRE_LLVM: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v5
+      - name: Install AMDGPU tools from apt.llvm.org
+        run: |
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key |
+            gpg --dearmor | sudo tee /usr/share/keyrings/llvm.gpg >/dev/null
+          # Development builds start in the unversioned suite.
+          suite=llvm-toolchain-noble
+          if curl -fsI "https://apt.llvm.org/noble/dists/$suite-24/InRelease" >/dev/null; then
+            suite="$suite-24"
+          fi
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ $suite main" |
+            sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends llvm-24 lld-24
+          "$MICA_LLVM_BIN/llvm-mc" --version | grep 'LLVM version 24\.'
+          "$MICA_LLVM_BIN/llvm-objdump" --version | grep 'LLVM version 24\.'
+          "$MICA_LLVM_BIN/ld.lld" --version | grep 'LLD 24\.'
+      - run: uv python install 3.12
+      - run: uv sync --locked --extra dev
+      - run: uv run --no-sync maturin develop --locked --release
+      - name: Check native encodings, CPU emulation and binary rewrites against LLVM 24
+        run: |
+          uv run --no-sync pytest -ra tests/test_llvm_toolchain.py tests/test_code_objects.py \
+            tests/test_dsl_ergonomics.py tests/test_emu_{isa_diff,semantics_diff,tier_a,tier_b}.py \
+            tests/test_perf_sim.py tests/test_rewrite_images.py

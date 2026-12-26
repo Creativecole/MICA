@@ -16,8 +16,20 @@ print(kernel.audit()["findings"])
 ```
 
 - `emit_co()` uses the native table-driven Rust encoder and ELF64 writer across all 20 CDNA 3/4 encoding families (no external `llvm-mc` or `ld.lld` required).
-- `emit_llvm()` invokes AMDGPU-enabled Clang or `llvm-mc`, then `ld.lld` from `PATH`. This is the default path for `HipModule.from_compiled()`. Pass `native=True` to test native loading.
+- `emit_llvm()` assembles and links with an external LLVM toolchain. This is the default path for `HipModule.from_compiled()`. Pass `native=True` to test native loading.
 - Use the argument specs from `KernelDef.build_ir()["args"]` with `pack_kernargs`. Scalar specs require their declared `dtype`; integer arguments reject floats and out-of-range values. Synchronize outstanding work before closing a `HipModule` or leaving its context manager.
+
+### Select an LLVM toolchain
+
+CI runs the full suite with LLVM 22 and the AMDGPU differential tests with LLVM 24. To select a version for a single command, point `MICA_LLVM_BIN` at its executable directory. For example, on a Linux installation with versioned LLVM directories, run
+
+```sh
+MICA_LLVM_BIN=/usr/lib/llvm-24/bin uv run --no-sync pytest -ra tests/test_code_objects.py
+```
+
+With this setting, `emit_llvm()` uses `llvm-mc` and `ld.lld` from that directory. The differential tests also use its `llvm-objdump`. A missing tool fails the operation. With the variable unset, `emit_llvm()` tries Clang first, then `llvm-mc`, and finds the linker on `PATH`. Set `MICA_REQUIRE_LLVM=1` to fail tests when tools are missing from `PATH`.
+
+LLVM 22 uses `amdgcn-amd-amdhsa` for assembly. MICA selects `amdgpu9.42-amd-amdhsa` or `amdgpu9.50-amd-amdhsa` for LLVM 24's `llvm-mc`. The AMDHSA target IDs in assembly and code objects stay the same.
 
 ## Typed DSL, Primitives, and Autotuning
 
@@ -167,7 +179,7 @@ assert reencode_text(result.assembly) == result.text
 assert result.rebuilt == original
 ```
 
-[`tests/test_roundtrip.py`](../tests/test_roundtrip.py) tests all five examples on both targets with an empty tool search path. [`tests/test_code_objects.py`](../tests/test_code_objects.py) compares exported listings against LLVM 22 and externally linked code objects.
+[`tests/test_roundtrip.py`](../tests/test_roundtrip.py) tests all five examples on both targets with an empty tool search path. [`tests/test_code_objects.py`](../tests/test_code_objects.py) checks exported listings and externally linked code objects with LLVM 22 and 24.
 
 ## Static Kernel Auditing
 

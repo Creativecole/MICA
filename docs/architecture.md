@@ -6,7 +6,7 @@ compiled physical IR directly.
 
 ```text
 KernelDef -> Program -> Snapshot -> waits -> allocation -> verify_regalloc -> hazards -> audit
-   -> AMDHSA assembly -> wait verification -> native ELF64 or LLVM 22
+   -> AMDHSA assembly -> wait verification -> native ELF64 or LLVM 22/24
 ```
 
 ## Compilation
@@ -36,7 +36,7 @@ physical-register dependencies again.
 | Component | Responsibility |
 | --- | --- |
 | [PyO3 bindings](../crates/mica-py/src) | Convert values, map errors and register exports. The [binding checker](../tools/binding-check/src/main.rs) checks syntax before macro expansion. Review custom macro bodies separately. |
-| [ISA tables](../crates/mica-isa/src/table.rs) | Share target-specific AMD operand and encoding data between encoder and decoder, with canonical mnemonic facts in [`facts.rs`](../crates/mica-isa/src/facts.rs). LLVM 22 supplies a second encoding and disassembly path in tests. |
+| [ISA tables](../crates/mica-isa/src/table.rs) | Share target-specific AMD operand and encoding data between encoder and decoder, with canonical mnemonic facts in [`facts.rs`](../crates/mica-isa/src/facts.rs). LLVM 22 and 24 supply a second encoding and disassembly path in tests. |
 | [Formal checks](formal-verification.md) | Check layout theorems, physical-IR address bounds and allocation witnesses. The Rust allocation validator has no dependency on the optimizer. |
 | [Binary rewrite](binary-rewrite.md) | Decode existing images, transform eligible kernels and verify the emitted bytes. Scheduling here has separate eligibility and equivalence checks. |
 | [Wave64 emulation](emulation.md) | Execute concrete inputs on the CPU. Replay can expose order-dependent results. Hardware timings and GPU correctness require a device run. |

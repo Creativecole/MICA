@@ -5,7 +5,7 @@ For people and agents changing MICA. User-facing installation and CLI usage are 
 ```text
 Python DSL (python/mica, kernels/)
   -> mica-ir -> mica-passes (waits, regalloc, hazards, audit)
-  -> mica-codegen (native ELF64 .co or LLVM 22)
+  -> mica-codegen (native ELF64 .co or LLVM 22/24)
   -> mica-audit | mica-emu (Wave64 CPU) | mica-passes/rewrite (+ equiv.rs)
 ```
 
@@ -27,7 +27,7 @@ Python authors kernels and orchestrates tools. Rust implements IR snapshots, ISA
 | `kernels/` | 13 native CDNA kernels: `vadd`, `gemm_v1..v5`, `decode_gemv`, `flash_attention`, `paged_attention`, `rmsnorm`, `rope`, `swiglu`, `moe_topk_router`. |
 | `inference_bench/` | Optional PyTorch linear op (`linear.py`), MI300X dry-run sweep, and `rocblas.cpp` / `hipblaslt.cpp` harnesses. |
 | `formal/` | Lean 4 layout/swizzle/regalloc proofs (`formal/lean`), spec locks (`formal/specs`), and negative fixtures. |
-| `tests/` | Unit, LLVM 22, property, mutation, formal, emulation, AITER regression, and binary rewrite fuzz suites. |
+| `tests/` | Unit, LLVM 22/24, property, mutation, formal, emulation, AITER regression, and binary rewrite fuzz suites. |
 | `tools/` | `check_binding`, `check_proof_policy`, `check_co_compat`, `run_emu_diff`, `run_aiter_*`, `optimize_waits_eval`, `bench_rewrite`, `bench_compile`, `mi300x`. |
 
 ## Docs
@@ -58,7 +58,7 @@ uv run --no-sync pytest -ra
 
 - Unset `CONDA_PREFIX` when running `maturin develop` inside an environment where Conda is active.
 - Run `uv run --no-sync python -m tools.check_proof_policy` (without `--skip-lean-kernel`) when Lean 4 is installed.
-- Set `MICA_REQUIRE_LLVM=1` to fail instead of skip when `llvm-mc`, `llvm-objdump`, or `ld.lld` are missing.
+- CI uses LLVM 22 for the full suite and LLVM 24 for differential tests. Set `MICA_LLVM_BIN` to the directory containing `llvm-mc`, `llvm-objdump` and `ld.lld` to select one installation. An explicit directory or `MICA_REQUIRE_LLVM=1` makes missing tools fail the relevant tests.
 - Optional suites: `MICA_AITER_CACHE=<dir> uv run --no-sync pytest tests/test_aiter_regression.py tests/test_mi300x_validation.py -ra` and `uv run --with torch python -m pytest tests/test_linear.py -ra`.
 
 ## Invariants
