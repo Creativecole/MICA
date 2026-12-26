@@ -541,3 +541,47 @@ fn cross_block_verifier_handles_multi_hop_branch_sink() {
     "#;
     assert!(verify_asm_equivalence(orig_live, cand_bad, Target::Gfx942).is_err());
 }
+
+#[test]
+fn sink_needs_an_overwrite_of_all_original_lanes_on_every_path() {
+    for target in [Target::Gfx942, Target::Gfx950] {
+        for other in [
+            "s_mov_b32 exec_lo, 1\nv_mov_b32 v2, 9\ns_mov_b64 exec, -1",
+            "s_and_saveexec_b64 s[8:9], 1\nv_mov_b32 v2, 9\ns_mov_b64 exec, s[8:9]",
+            "s_mov_b64 exec, 1\ns_branch .Lwrite\n.Lwrite:\nv_mov_b32 v2, 9\ns_mov_b64 exec, -1",
+            "s_cbranch_scc0 .Lwrite\ns_mov_b64 exec, 1\n.Lwrite:\nv_mov_b32 v2, 9\ns_mov_b64 exec, -1",
+            ".Lagain:\ns_mov_b64 exec, 1\nv_mov_b32 v2, 9\ns_cbranch_scc0 .Lagain\ns_mov_b64 exec, -1",
+            "v_writelane_b32 v2, 9, 1",
+        ] {
+            let asm = format!(
+                "s_cmp_eq_u32 s4, 0\nv_mov_b32 v2, 7\ns_cbranch_scc1 .Lother\n\
+                 v_add_u32 v2, 1, v2\ns_branch .Ljoin\n.Lother:\n{other}\n\
+                 .Ljoin:\nv_add_u32 v3, 1, v2\ns_endpgm"
+            );
+            let bad = asm.replace(
+                "v_mov_b32 v2, 7\ns_cbranch_scc1 .Lother",
+                "s_cbranch_scc1 .Lother\nv_mov_b32 v2, 7",
+            );
+            let opt = crate::rewrite::optimize_binary_asm(&asm, target).unwrap();
+            assert_eq!(opt.stats.cross_block_ops_moved, 0, "{other}");
+            let err = verify_asm_equivalence(&asm, &bad, target).unwrap_err();
+            assert!(err.contains("illegal cross-block move"), "{other}: {err}");
+        }
+    }
+}
+
+#[test]
+fn sink_requires_a_reviewed_operation_and_a_numbered_destination() {
+    for (producer, consumer) in [
+        ("v_readfirstlane_b32 s6, v0", "s_mov_b32 s7, s6"),
+        ("s_mov_b32 s6, exec_lo", "s_mov_b32 s7, s6"),
+        ("v_exp_f32 v2, v0", "v_mov_b32 v3, v2"),
+        ("v_writelane_b32 v2, 7, 0", "v_mov_b32 v3, v2"),
+    ] {
+        let orig = format!("{producer}\ns_cbranch_scc1 .Lend\n{consumer}\n.Lend:\ns_endpgm");
+        let bad = format!("s_cbranch_scc1 .Lend\n{producer}\n{consumer}\n.Lend:\ns_endpgm");
+        let opt = crate::rewrite::optimize_binary_asm(&orig, Target::Gfx942).unwrap();
+        assert_eq!(opt.stats.cross_block_ops_moved, 0, "{producer}");
+        assert!(verify_asm_equivalence(&orig, &bad, Target::Gfx942).is_err());
+    }
+}

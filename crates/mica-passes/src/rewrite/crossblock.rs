@@ -1,9 +1,12 @@
-//! Phase 7 cross-block binary rewrite passes: LICM, linear superblock scheduling, and branch sinking.
+//! Cross-block binary rewrite passes: LICM, linear superblock scheduling, and branch sinking.
 //!
 //! Every transformation preserves wait/hazard validity via full CFG `is_verified_clean` checks
 //! and avoids `s_clause` bundles and `s_set_gpr_idx_*` regions.
 
-use mica_isa::{asm::ParsedInstruction, lookup_op, OpClass, Target};
+use mica_isa::{
+    asm::{ParsedInstruction, ParsedOperand, RegFile},
+    lookup_op, OpClass, Target,
+};
 
 use super::{
     clause_protected, dep, is_verified_clean, items_to_flow,
@@ -11,78 +14,112 @@ use super::{
     schedule, Item, WaitOptStats,
 };
 
+// Only full-width writes to numbered registers are candidates. New opcodes,
+// partial writes, lane permutations and conditional destinations need a proof
+// before they can participate in motion or kill an earlier definition.
 fn is_pure_movable_op(ins: &ParsedInstruction, rw: &dep::FullRw) -> bool {
-    if rw.is_fence || rw.writes.is_empty() || rw.spec_writes != 0 {
-        return false;
-    }
-    if (rw.spec_reads & !dep::SPEC_EXEC) != 0 {
-        return false;
-    }
-    let class = lookup_op(&ins.mnemonic, ins.has_lds_mod()).map(|s| s.class);
-    if !matches!(class, Some(OpClass::Valu | OpClass::Salu)) {
+    if rw.is_fence
+        || rw.spec_writes != 0
+        || rw.spec_reads & !dep::SPEC_EXEC != 0
+        || !ins.mods.is_empty()
+        || ins.op_neg | ins.op_abs | ins.op_sext != 0
+        || ins
+            .operands
+            .iter()
+            .any(|o| matches!(o, ParsedOperand::Named(_) | ParsedOperand::Symbol(_)))
+    {
         return false;
     }
     let m = ins.mnemonic.as_str();
-    if m.ends_with("_dpp") || m.ends_with("_sdwa") || m.contains("_dpp_") || m.contains("_sdwa_") {
-        return false;
-    }
-    !(m.starts_with("v_readfirstlane")
-        || m.starts_with("v_readlane")
-        || m.starts_with("v_writelane")
-        || m.starts_with("v_accvgpr")
-        || m.starts_with("v_cmp")
-        || m.starts_with("s_cmp")
-        || m.starts_with("s_cselect")
-        || m.starts_with("v_cndmask")
-        || m.starts_with("v_add_co")
-        || m.starts_with("v_sub_co")
-        || m.starts_with("v_addc_co")
-        || m.starts_with("v_subb_co")
-        || m.starts_with("s_addc")
-        || m.starts_with("s_subb")
-        || m.starts_with("s_getpc")
-        || m.starts_with("s_setpc")
-        || m.starts_with("s_swappc"))
+    let base = m
+        .strip_suffix("_e32")
+        .or_else(|| m.strip_suffix("_e64"))
+        .unwrap_or(m);
+    let (dst, width, arity) = match base {
+        "s_mov_b32" => (RegFile::S, 1, 2),
+        "s_mov_b64" => (RegFile::S, 2, 2),
+        "s_mul_i32" => (RegFile::S, 1, 3),
+        "v_mov_b32" => (RegFile::V, 1, 2),
+        "v_add_u32" | "v_sub_u32" | "v_subrev_u32" | "v_mul_lo_u32" | "v_mul_hi_u32"
+        | "v_lshlrev_b32" | "v_lshrrev_b32" | "v_ashrrev_i32" | "v_and_b32" | "v_or_b32"
+        | "v_xor_b32" | "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" => {
+            (RegFile::V, 1, 3)
+        }
+        _ => return false,
+    };
+    ins.operands.len() == arity
+        && matches!(ins.operands[0], ParsedOperand::Reg { file, count, .. } if file == dst && count == width)
+        && rw.writes.len() == usize::from(width)
 }
 
 fn is_valu(ins: &ParsedInstruction) -> bool {
     lookup_op(&ins.mnemonic, ins.has_lds_mod()).is_some_and(|s| s.class == OpClass::Valu)
 }
 
-fn compute_instr_live_in(f: &crate::flow::Flow, rws: &[dep::FullRw]) -> Vec<RegBits> {
-    let n = f.instrs.len();
-    let mut defs = vec![RegBits::default(); n];
-    let mut uses = vec![RegBits::default(); n];
-    for (i, rw) in rws.iter().enumerate() {
-        for r in &rw.writes {
-            defs[i].set(r.file, r.idx);
-        }
-        for r in &rw.reads {
-            uses[i].set(r.file, r.idx);
-        }
-    }
-    let mut live_in = vec![RegBits::default(); n];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for i in (0..n).rev() {
-            if !f.reachable[i] {
-                continue;
-            }
-            let mut live_out = RegBits::default();
-            for &s in &f.succs[i] {
-                if f.reachable[s] {
-                    live_out.union_with(&live_in[s]);
+#[derive(Default)]
+struct BlockEffects {
+    uses: RegBits,
+    kills: RegBits,
+    vector_reads: RegBits,
+    changes_exec: bool,
+}
+
+// Only headers and branch successors are queried. A vector kill is valid for
+// the lanes active at block entry until the first EXEC write. Beyond that
+// point, even a full-width overwrite can leave some of those lanes untouched.
+fn block_entry_liveness(f: &crate::flow::Flow, rws: &[dep::FullRw]) -> Vec<RegBits> {
+    let cfg = f.block_cfg();
+    let effects: Vec<_> = cfg
+        .blocks
+        .iter()
+        .map(|b| {
+            let mut effect = BlockEffects::default();
+            for (ins, rw) in f.instrs[b.start..b.end].iter().zip(&rws[b.start..b.end]) {
+                for r in &rw.reads {
+                    if !effect.kills.has(r.file, r.idx) {
+                        effect.uses.set(r.file, r.idx);
+                    }
+                    if r.file != RegFile::S {
+                        effect.vector_reads.set(r.file, r.idx);
+                    }
+                }
+                effect.changes_exec |= rw.spec_writes & dep::SPEC_EXEC != 0;
+                if is_pure_movable_op(ins, rw) {
+                    for r in &rw.writes {
+                        if r.file == RegFile::S || !effect.changes_exec {
+                            effect.kills.set(r.file, r.idx);
+                        }
+                    }
                 }
             }
-            let next = RegBits::transfer(&defs[i], &uses[i], &live_out);
-            if next != live_in[i] {
-                live_in[i] = next;
-                changed = true;
+            effect
+        })
+        .collect();
+    let mut live = vec![RegBits::default(); f.instrs.len()];
+    let mut all_vector_reads = vec![RegBits::default(); cfg.blocks.len()];
+    loop {
+        let mut changed = false;
+        for &id in cfg.rpo.iter().rev() {
+            let block = &cfg.blocks[id];
+            let effect = &effects[id];
+            let mut out = RegBits::default();
+            let mut reads = effect.vector_reads;
+            for &s in &block.succs {
+                out.union_with(&live[cfg.blocks[s].start]);
+                reads.union_with(&all_vector_reads[s]);
+                if effect.changes_exec {
+                    out.union_with(&all_vector_reads[s]);
+                }
             }
+            let next = RegBits::transfer(&effect.kills, &effect.uses, &out);
+            changed |= live[block.start] != next || all_vector_reads[id] != reads;
+            live[block.start] = next;
+            all_vector_reads[id] = reads;
+        }
+        if !changed {
+            return live;
         }
     }
-    live_in
 }
 
 fn instr_positions(items: &[Item]) -> Vec<usize> {
@@ -126,7 +163,7 @@ pub(super) fn hoist_loop_invariant_ops(
         let cfg = items_to_flow(items)?;
         let n = cfg.instrs.len();
         let rws: Vec<dep::FullRw> = cfg.instrs.iter().map(dep::full_rw).collect();
-        let live_in = compute_instr_live_in(&cfg, &rws);
+        let live_in = block_entry_liveness(&cfg, &rws);
         let positions = instr_positions(items);
         let protected = clause_protected(items);
         let mut hoisted = false;
@@ -426,7 +463,7 @@ pub(super) fn sink_pure_ops_into_single_pred_arm(
         let cfg = items_to_flow(items)?;
         let n = cfg.instrs.len();
         let rws: Vec<dep::FullRw> = cfg.instrs.iter().map(dep::full_rw).collect();
-        let live_in = compute_instr_live_in(&cfg, &rws);
+        let live_in = block_entry_liveness(&cfg, &rws);
         let positions = instr_positions(items);
         let protected = clause_protected(items);
         let mut sunk = false;
@@ -440,7 +477,7 @@ pub(super) fn sink_pure_ops_into_single_pred_arm(
             }
             let s0 = cfg.succs[br][0];
             let s1 = cfg.succs[br][1];
-            if s0 == s1 || s0 == br || s1 == br {
+            if s0 == s1 || s0 == br || s1 == br || s0 == 0 || s1 == 0 {
                 continue;
             }
 

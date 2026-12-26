@@ -22,7 +22,7 @@ pub(super) struct IndepRegMask {
 
 impl IndepRegMask {
     #[inline]
-    fn set_range(&mut self, file: RegFile, start: u16, count: u16) {
+    pub(super) fn set_range(&mut self, file: RegFile, start: u16, count: u16) {
         for k in 0..count {
             let idx = usize::from(start) + usize::from(k);
             let word = idx / 64;

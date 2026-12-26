@@ -90,6 +90,33 @@ pub struct WaitOptStats {
     pub nop_wait_states_saved: usize,
 }
 
+impl std::ops::AddAssign<&Self> for WaitOptStats {
+    fn add_assign(&mut self, rhs: &Self) {
+        // Exhaustive so adding a counter also requires defining how ELF slices combine.
+        *self = Self {
+            before_instrs: self.before_instrs + rhs.before_instrs,
+            after_instrs: self.after_instrs + rhs.after_instrs,
+            before_waits: self.before_waits + rhs.before_waits,
+            after_waits: self.after_waits + rhs.after_waits,
+            waits_eliminated: self.waits_eliminated + rhs.waits_eliminated,
+            waits_merged: self.waits_merged + rhs.waits_merged,
+            instructions_sunk: self.instructions_sunk + rhs.instructions_sunk,
+            branch_waits_moved: self.branch_waits_moved + rhs.branch_waits_moved,
+            load_slots_hoisted: self.load_slots_hoisted + rhs.load_slots_hoisted,
+            scheduled_ops_moved: self.scheduled_ops_moved + rhs.scheduled_ops_moved,
+            cross_block_ops_moved: self.cross_block_ops_moved + rhs.cross_block_ops_moved,
+            licm_ops_hoisted: self.licm_ops_hoisted + rhs.licm_ops_hoisted,
+            hazard_slots_filled: self.hazard_slots_filled + rhs.hazard_slots_filled,
+            waits_relaxed: self.waits_relaxed + rhs.waits_relaxed,
+            alias_queries: self.alias_queries + rhs.alias_queries,
+            no_alias_proven: self.no_alias_proven + rhs.no_alias_proven,
+            nops_removed: self.nops_removed + rhs.nops_removed,
+            nops_shrunk: self.nops_shrunk + rhs.nops_shrunk,
+            nop_wait_states_saved: self.nop_wait_states_saved + rhs.nop_wait_states_saved,
+        };
+    }
+}
+
 /// Result of optimizing explicit waits in canonical AMDGCN assembly.
 #[derive(Clone, Debug)]
 pub struct WaitRewrite {

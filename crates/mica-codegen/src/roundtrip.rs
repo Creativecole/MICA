@@ -333,29 +333,6 @@ pub fn repair_waits(image: &[u8]) -> Result<Vec<u8>, String> {
     Ok(result)
 }
 
-fn add_stats(
-    total: &mut mica_passes::rewrite::WaitOptStats,
-    part: &mica_passes::rewrite::WaitOptStats,
-) {
-    total.before_instrs += part.before_instrs;
-    total.after_instrs += part.after_instrs;
-    total.before_waits += part.before_waits;
-    total.after_waits += part.after_waits;
-    total.waits_eliminated += part.waits_eliminated;
-    total.waits_merged += part.waits_merged;
-    total.instructions_sunk += part.instructions_sunk;
-    total.branch_waits_moved += part.branch_waits_moved;
-    total.load_slots_hoisted += part.load_slots_hoisted;
-    total.scheduled_ops_moved += part.scheduled_ops_moved;
-    total.hazard_slots_filled += part.hazard_slots_filled;
-    total.waits_relaxed += part.waits_relaxed;
-    total.alias_queries += part.alias_queries;
-    total.no_alias_proven += part.no_alias_proven;
-    total.nops_removed += part.nops_removed;
-    total.nops_shrunk += part.nops_shrunk;
-    total.nop_wait_states_saved += part.nop_wait_states_saved;
-}
-
 fn rewrite_image(
     image: &[u8],
     pass: fn(&str, Target) -> Result<mica_passes::rewrite::WaitRewrite, String>,
@@ -384,7 +361,7 @@ fn rewrite_image(
             original.target,
         )?;
         result[slice.file_offset..slice.file_offset + slice.len].copy_from_slice(&code);
-        add_stats(&mut total_stats, &rewritten.stats);
+        total_stats += &rewritten.stats;
     }
     Ok(WaitOptArtifact {
         image: result,

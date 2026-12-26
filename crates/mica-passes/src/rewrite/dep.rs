@@ -40,10 +40,8 @@ fn writes_implicit_scc(mnem: &str) -> bool {
     mnem.starts_with("s_cmp_")
         || mnem.starts_with("s_cmpk_")
         || mnem.starts_with("s_bitcmp")
-        || mnem.starts_with("s_and_saveexec_")
-        || mnem.starts_with("s_andn2_saveexec_")
-        || mnem.starts_with("s_or_saveexec_")
-        || mnem.starts_with("s_xor_saveexec_")
+        || mnem.contains("_saveexec_")
+        || mnem.contains("_wrexec_")
         || matches!(
             mnem,
             "s_add_u32"
@@ -204,12 +202,7 @@ pub(crate) fn full_rw(ins: &ParsedInstruction) -> FullRw {
     }
 
     // Implicit EXEC accesses.
-    if mnem.starts_with("v_cmpx_")
-        || mnem.starts_with("s_and_saveexec_")
-        || mnem.starts_with("s_andn2_saveexec_")
-        || mnem.starts_with("s_or_saveexec_")
-        || mnem.starts_with("s_xor_saveexec_")
-    {
+    if mnem.starts_with("v_cmpx_") || mnem.contains("_saveexec_") || mnem.contains("_wrexec_") {
         spec_reads |= SPEC_EXEC;
         spec_writes |= SPEC_EXEC;
     }

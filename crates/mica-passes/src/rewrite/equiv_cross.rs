@@ -6,45 +6,75 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use mica_isa::{asm::ParsedInstruction, lookup_op, OpClass, Target};
+use mica_isa::{
+    asm::{ParsedInstruction, ParsedOperand, RegFile},
+    lookup_op, OpClass, Target,
+};
 
 use super::{
     equiv::{verify_block_pair, NormBlock},
     equiv_indep::{indep_rw, IndepRegMask, IndepRw, IND_EXEC},
 };
 
+// Review each opcode here independently of the scheduler. XML operand
+// directions alone cannot establish full-lane writes or absence of side effects.
 fn indep_is_pure_movable(ins: &ParsedInstruction, rw: &IndepRw) -> bool {
-    if rw.is_fence || rw.writes.is_empty() || rw.spec_writes != 0 {
+    let Some((ParsedOperand::Reg { file, start, count }, inputs)) = ins.operands.split_first()
+    else {
         return false;
-    }
-    if (rw.spec_reads & !IND_EXEC) != 0 {
-        return false;
-    }
-    let class = lookup_op(&ins.mnemonic, ins.has_lds_mod()).map(|s| s.class);
-    if !matches!(class, Some(OpClass::Valu | OpClass::Salu)) {
+    };
+    if rw.is_fence
+        || rw.spec_writes != 0
+        || rw.spec_reads & !IND_EXEC != 0
+        || ins.op_neg != 0
+        || ins.op_abs != 0
+        || ins.op_sext != 0
+        || !ins.mods.is_empty()
+        || !inputs.iter().all(|o| {
+            matches!(
+                o,
+                ParsedOperand::Reg { .. } | ParsedOperand::Int(_) | ParsedOperand::Float(_)
+            )
+        })
+    {
         return false;
     }
     let m = ins.mnemonic.as_str();
-    if m.ends_with("_dpp") || m.ends_with("_sdwa") || m.contains("_dpp_") || m.contains("_sdwa_") {
+    let base = m
+        .strip_suffix("_e64")
+        .or_else(|| m.strip_suffix("_e32"))
+        .unwrap_or(m);
+    let plain = match (*file, *count, inputs.len()) {
+        (RegFile::S, 2, 1) => base == "s_mov_b64",
+        (RegFile::S, 1, 1) => base == "s_mov_b32",
+        (RegFile::S, 1, 2) => base == "s_mul_i32",
+        (RegFile::V, 1, 1) => base == "v_mov_b32",
+        (RegFile::V, 1, 2) => matches!(
+            base,
+            "v_add_f32"
+                | "v_sub_f32"
+                | "v_subrev_f32"
+                | "v_mul_f32"
+                | "v_and_b32"
+                | "v_or_b32"
+                | "v_xor_b32"
+                | "v_ashrrev_i32"
+                | "v_lshlrev_b32"
+                | "v_lshrrev_b32"
+                | "v_mul_hi_u32"
+                | "v_mul_lo_u32"
+                | "v_add_u32"
+                | "v_sub_u32"
+                | "v_subrev_u32"
+        ),
+        _ => false,
+    };
+    if !plain {
         return false;
     }
-    !(m.starts_with("v_readfirstlane")
-        || m.starts_with("v_readlane")
-        || m.starts_with("v_writelane")
-        || m.starts_with("v_accvgpr")
-        || m.starts_with("v_cmp")
-        || m.starts_with("s_cmp")
-        || m.starts_with("s_cselect")
-        || m.starts_with("v_cndmask")
-        || m.starts_with("v_add_co")
-        || m.starts_with("v_sub_co")
-        || m.starts_with("v_addc_co")
-        || m.starts_with("v_subb_co")
-        || m.starts_with("s_addc")
-        || m.starts_with("s_subb")
-        || m.starts_with("s_getpc")
-        || m.starts_with("s_setpc")
-        || m.starts_with("s_swappc"))
+    let mut expected = IndepRegMask::default();
+    expected.set_range(*file, *start, *count);
+    !expected.is_empty() && rw.writes == expected
 }
 
 fn indep_is_valu(ins: &ParsedInstruction) -> bool {
@@ -70,42 +100,49 @@ fn build_preds(blocks: &[NormBlock]) -> Vec<Vec<usize>> {
     preds
 }
 
-fn compute_block_live_in(blocks: &[NormBlock], rws: &[Vec<IndepRw>]) -> Vec<IndepRegMask> {
-    let n = blocks.len();
-    let mut gen = vec![IndepRegMask::default(); n];
-    let mut kill = vec![IndepRegMask::default(); n];
-    for bid in 0..n {
-        let mut killed = IndepRegMask::default();
-        let mut used = IndepRegMask::default();
-        for rw in &rws[bid] {
-            let mut r = rw.reads;
-            r.subtract(&killed);
-            used.union_with(&r);
-            killed.union_with(&rw.writes);
+// Follow the moved definition forward on every path, including backedges.
+// After an EXEC change, no vector write is guaranteed to cover the original
+// lanes. A join visited with a different mask must be explored again.
+fn read_before_overwrite(
+    blocks: &[NormBlock],
+    rws: &[Vec<IndepRw>],
+    entry: usize,
+    writes: IndepRegMask,
+    vector: bool,
+) -> bool {
+    let mut seen = vec![[IndepRegMask::default(); 2]; blocks.len()];
+    let mut work = vec![(entry, true, writes)];
+    while let Some((id, mut same_exec, mut remaining)) = work.pop() {
+        let visited = &mut seen[id][usize::from(same_exec)];
+        remaining.subtract(visited);
+        if remaining.is_empty() {
+            continue;
         }
-        gen[bid] = used;
-        kill[bid] = killed;
-    }
-    let mut live_in = vec![IndepRegMask::default(); n];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for bid in (0..n).rev() {
-            let mut out = IndepRegMask::default();
-            for &s in &blocks[bid].succs {
-                if s < n {
-                    out.union_with(&live_in[s]);
+        visited.union_with(&remaining);
+        for (ins, rw) in blocks[id].ops.iter().zip(&rws[id]) {
+            if rw.reads.intersects(&remaining) {
+                return true;
+            }
+            if vector && rw.spec_writes & IND_EXEC != 0 {
+                same_exec = false;
+            }
+            if same_exec && rw.writes.intersects(&remaining) && indep_is_pure_movable(ins, rw) {
+                remaining.subtract(&rw.writes);
+                if remaining.is_empty() {
+                    break;
                 }
             }
-            out.subtract(&kill[bid]);
-            out.union_with(&gen[bid]);
-            if out != live_in[bid] {
-                live_in[bid] = out;
-                changed = true;
-            }
+        }
+        if !remaining.is_empty() {
+            work.extend(
+                blocks[id]
+                    .succs
+                    .iter()
+                    .map(|&next| (next, same_exec, remaining)),
+            );
         }
     }
-    live_in
+    false
 }
 
 fn multiset_eq(a: &[String], b: &[String]) -> bool {
@@ -192,7 +229,6 @@ fn validate_licm_move(
     blocks: &[NormBlock],
     preds: &[Vec<usize>],
     rws: &[Vec<IndepRw>],
-    live_in: &[IndepRegMask],
     src_b: usize,
     src_pos: usize,
     dst_b: usize,
@@ -242,7 +278,9 @@ fn validate_licm_move(
             }
         }
     }
-    if rw.reads.intersects(&loop_writes) || rw.writes.intersects(&live_in[src_b]) {
+    if rw.reads.intersects(&loop_writes)
+        || read_before_overwrite(blocks, rws, src_b, rw.writes, indep_is_valu(ins))
+    {
         return false;
     }
     if indep_is_valu(ins) && loop_writes_exec {
@@ -256,7 +294,6 @@ fn validate_sink_move(
     blocks: &[NormBlock],
     preds: &[Vec<usize>],
     rws: &[Vec<IndepRw>],
-    live_in: &[IndepRegMask],
     src_b: usize,
     src_pos: usize,
     dst_b: usize,
@@ -310,7 +347,8 @@ fn validate_sink_move(
         } else {
             return false;
         };
-        if other == next || other == u || rw.writes.intersects(&live_in[other]) {
+        if other == next || other == u || read_before_overwrite(blocks, rws, other, rw.writes, is_v)
+        {
             return false;
         }
         let start = if h == 0 { src_pos + 1 } else { 0 };
@@ -441,7 +479,6 @@ pub(super) fn verify_cross_block_blocks(
         .map(|b| (0..b.ops.len()).map(Some).collect())
         .collect();
     while !pending.is_empty() {
-        let live_in = compute_block_live_in(&adj, &adj_rws);
         let mut matched_idx: Option<(usize, usize, bool)> = None;
         for (p_idx, (src_b, orig_pos, text)) in pending.iter().enumerate() {
             let Some(cur_pos) = adj_orig[*src_b].iter().position(|&x| x == Some(*orig_pos)) else {
@@ -455,11 +492,11 @@ pub(super) fn verify_cross_block_blocks(
                 ));
             };
             for (q_idx, &dst_b) in q.iter().enumerate() {
-                if validate_licm_move(&adj, &preds, &adj_rws, &live_in, *src_b, cur_pos, dst_b) {
+                if validate_licm_move(&adj, &preds, &adj_rws, *src_b, cur_pos, dst_b) {
                     matched_idx = Some((p_idx, q_idx, true));
                     break;
                 }
-                if validate_sink_move(&adj, &preds, &adj_rws, &live_in, *src_b, cur_pos, dst_b) {
+                if validate_sink_move(&adj, &preds, &adj_rws, *src_b, cur_pos, dst_b) {
                     matched_idx = Some((p_idx, q_idx, false));
                     break;
                 }
