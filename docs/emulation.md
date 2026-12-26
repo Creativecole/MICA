@@ -16,12 +16,15 @@ x = array("f", range(n))
 y = array("f", [2]) * n
 z = array("f", [0]) * n
 kernel = compile(build_vadd(target="gfx942"))
-report = kernel.emulate(grid=vadd_grid(n), args=(x, y, z, n))
+report = kernel.emulate(
+    grid=vadd_grid(n), args=(x, y, z, n),
+    check_async=True, async_schedules=4, async_seed=7,
+)
 assert z == array("f", range(2, n + 2))
 assert report["waves"] == 8 and report["stores"] == n
 ```
 
-For saved images, call `mica.emu.emulate_co(image_bytes, symbol="vadd_f32", grid=vadd_grid(n), args=(x, y, z, n))`. Pass writable, contiguous numeric buffers and raw 32-bit integer scalars. Buffers are copied back only on success. Identical byte ranges share storage; partial overlaps are rejected.
+For saved images, call `mica.emu.emulate_co(image_bytes, symbol="vadd_f32", grid=vadd_grid(n), args=(x, y, z, n))`. Pass writable, C-contiguous numeric buffers and 32-bit integer or floating-point scalars. Identical byte ranges share storage. Partial overlaps are rejected. Python copies the results back only after every requested execution succeeds.
 
 ### Decode GEMV
 
@@ -75,7 +78,20 @@ for build, grid, step in (
 
 ### Asynchronous Replay (`check_async=True`)
 
-Passing `check_async=True` to `kernel.emulate` or `emulate_co` runs a second schedule on private buffers with reversed workgroup and wave order and deferred global stores held until VM retirement or program exit. It checks overlapping DS and VM-to-LDS accesses and scalar reads against VM stores within a wave. Any conflict or differing final byte raises `ValueError` before Python copies buffers back. Counters and traces reflect the first run. Two sampled schedules cannot rule out all races.
+Both `kernel.emulate` and `mica.emu.emulate_co` use the forward schedule as
+the reference. The returned trace and counters describe this run.
+
+| Option | Effect |
+| --- | --- |
+| `check_async=True` | Add a reverse workgroup and wave order. Global stores can remain pending until VM retirement or exit. |
+| `async_schedules=N` | Add 0 to 64 seeded schedules with shuffled workgroups, wave interleaving and barrier publication. |
+| `async_seed=S` | Set an unsigned 64-bit seed for reproducible randomized runs. |
+
+These options compose. The example above requests six executions. The Rust runner
+can overlap the first replay with the forward run. It compares every buffer
+against the forward result and resets one scratch copy for each further replay.
+A conflict or byte mismatch raises `ValueError` before caller memory changes.
+Passing a finite set of schedules leaves other interleavings untested.
 
 ```sh
 uv run python -m tools.run_emu_diff --target gfx942 --check-async -o replay.json
@@ -115,7 +131,7 @@ This checks device 0 architecture, launches the identical native image and input
 
 ```sh
 uv run python -m tools.check_co_compat *.co -o compatibility.json
-uv run python -m tools.check_co_compat --manifest tools/aiter_samples.json --download --cache-dir /tmp/mica_aiter_cache -o aiter_compat.json
+uv run python -m tools.check_co_compat --manifest tools/aiter_samples.json --download --cache-dir target/aiter -o aiter_compat.json
 uv run pytest tests/test_code_objects.py -k emulate_llvm
 ```
 
@@ -155,8 +171,8 @@ uv run python -m tools.trace_view wave0.json wave1.json -o aiter.html
 Multi-family suite (6 families, 27 `.co` files, 31 runs across `gfx942` and `gfx950`), checking NumPy references, trailing guards, and input SHA-256 hashes:
 
 ```sh
-uv run python -m tools.run_aiter_kernels --case all --download --cache-dir /tmp/mica_aiter_cache -o aiter_regression.json
-MICA_AITER_CACHE=/tmp/mica_aiter_cache uv run pytest tests/test_aiter_regression.py -v
+uv run python -m tools.run_aiter_kernels --case all --download --cache-dir target/aiter -o aiter_regression.json
+MICA_AITER_CACHE=target/aiter uv run pytest tests/test_aiter_regression.py -v
 ```
 
 | Family | Target | Binaries | Reference check |
@@ -170,9 +186,8 @@ MICA_AITER_CACHE=/tmp/mica_aiter_cache uv run pytest tests/test_aiter_regression
 
 ## Supported Extensions and Coverage
 
-- **Seeded randomized async replay (`emulate_co(..., check_async=True, async_schedules=N, async_seed=S)`):** in addition to forward and reverse delayed-store replay, `async_schedules` (0..64) executes seeded random wave-interleaving quanta (`1..=8` instructions), shuffled workgroup order, and shuffled barrier-publish order, rejecting launches whose final buffer bytes differ across any schedule.
 - **Semantic differential suite ([`tests/test_emu_semantics_diff.py`](../tests/test_emu_semantics_diff.py), [`tests/test_emu_isa_diff.py`](../tests/test_emu_isa_diff.py)):** covers FP32/FP16 boundaries (`+0/-0`, `Inf`, `NaN`, subnormals, `clamp`, `mul:2`, `abs`/`neg`), randomized Wave64 integer/carry/shift/bitfield/permute/align/SAD ops, scalar ALU/bit/select/`mul_hi`, FP64/packed-FP16/`dot2`/VOP3 `mul:4`/`div:2`/`clamp`, DPP16 and SDWA modifiers, CDNA 4 MXFP4 scaled MFMA, `EXEC`/`VCC`/`SCC` combinations, `ds_bpermute_b32`/`v_mov_b32_dpp` shuffles, multi-schedule replay on `vadd`/`gemm_v2`/`rmsnorm`/`flash_attention`, and an intentionally racy multi-wave negative control.
-- **100% static CDNA 3/4 ISA coverage gate ([`tests/test_emu_tier_b.py`](../tests/test_emu_tier_b.py)):** verifies every non-privileged mnemonic in the embedded `gfx942` and `gfx950` AMD XML ISA tables has execution dispatch coverage across `crates/mica-emu/src/{lib,program,wave}.rs` and `wave/*.rs`.
+- **Static CDNA 3/4 dispatch coverage ([`tests/test_emu_tier_b.py`](../tests/test_emu_tier_b.py)):** verifies every non-privileged mnemonic in the embedded `gfx942` and `gfx950` AMD XML ISA tables has a dispatch entry in `crates/mica-emu/src/{lib,program,wave}.rs` and `wave/*.rs`. This check does not test every operand combination.
 - **Tier A & Tier B LLVM 22 end-to-end suites ([`tests/test_emu_tier_a.py`](../tests/test_emu_tier_a.py), [`tests/test_emu_tier_b.py`](../tests/test_emu_tier_b.py)):** cover `SCRATCH` and `FLAT` memory apertures, `MTBUF`/format/DMA transfers, full `DS` and global/LDS atomics, generalized `DPP16`/`SDWA`, `VOP3SD`/FP64 arithmetic, `s_call_b64`/`s_setpc_b64`/`s_swappc_b64`/fork-join control flow, `SOPK`/SMEM ops, sparse `SMFMAC`, `MX` conversions, `HW_REG_MODE`, and full AMDHSA ABI register initialization.
 - **ABI v4 & legacy extensions:** padded kernargs (`by_value` `pad` / `*_pad` slots of 4, 8, or 12 bytes, zero-filled), SMEM global loads, `global_* ... off` 64-bit VGPR pointers, `buffer_load_short_d16`, `s_set_gpr_idx_on`/`off` (mode 8 on `v_writelane_b32`), FP32 `abs`/`neg` modifiers, and unpublished-LDS poison propagation.
 - **Known limits:** `bwd_hd256_odo_bf16_group.co` bounds rows only against `total_q`, so tiles crossing a batch boundary redundantly write identical row values. Static ISA dispatch coverage does not substitute for numerical verification against physical MI300X/MI350X silicon on arbitrary edge inputs.

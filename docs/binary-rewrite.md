@@ -1,72 +1,134 @@
-# Binary Rewriting and Optimization
+# Rewriting AMDGPU code objects
 
-`crates/mica-passes/src/rewrite/` optimizes single-kernel AMDGPU `.co` binaries in place while keeping ELF file size fixed via `s_code_end` tail padding. Rewrites are checked by an independent CFG/DAG equivalence verifier and CPU `check_async=True` replay. GPU timing and stall reduction remain unverified until MI300X measurement.
-
-## CLI and Python API
+Start with the `vadd.co` produced by the [README example](../README.md#example).
+The optimizer writes a new file of the same length. The verifier accepts two
+images, including a candidate produced outside MICA.
 
 ```sh
-mica optimize original.co -o optimized.co [--waits-only] [--json]
-mica verify --equivalence original.co optimized.co [--case CASE] [--seed SEED] [--json]
-mica benchmark original.co optimized.co [--case gemm_v2] [--aiter-case CASE --aiter-cache target/aiter] [--gpu] [--json]
-uv run python -m tools.compact_aiter --cache target/aiter -o target/emu-reports/compact.json
-uv run python -m tools.optimize_waits_eval --aiter-cache target/aiter -o target/emu-reports/optimize-waits.json
-uv run python -m tools.optimize_waits_eval --binary --aiter-cache target/aiter -o target/emu-reports/optimize-binary.json
+uv run --no-sync mica optimize vadd.co -o scheduled.co
+uv run --no-sync mica verify --equivalence vadd.co scheduled.co --case vadd --seed 7
+uv run --no-sync mica benchmark vadd.co scheduled.co --case vadd --json
 ```
 
-Python entry points: `mica.compact_waits(image)`, `mica.optimize_waits(image)`, `mica.optimize_binary(image)`, `mica.analyze_binary(image)`, `mica.simulate_perf(image, *, loop_iters=8, waves=None)`, `mica.verify_equivalence(original, candidate)`, and opt-in `mica.repair_waits(image)` (strengthens explicit `vmcnt`/`lgkmcnt` counters or `s_nop 0` slots at fixed offsets on rejected baselines; separate from equivalence-preserving optimization and makes no equivalence claim about racy original inputs).
+## Reading a result
 
-## Pipeline and Invariants
+The JSON field `verified` records acceptance of the static rewrite. Inspect
+`checks` to see which additional tests ran. A missing experiment is `NOT_RUN`.
 
-`compact_waits` folds consecutive explicit wait regions. `optimize_waits` runs fixed-point CFG-aware wait elimination, wait-count relaxation, intra-block wait sinking, and adjacent wait merging gated by `verify_flow_waits` and `audit_flow_hazards` on a zero-reparse `Flow` IR. `optimize_binary` adds:
+| Check | Evidence for a passing result |
+| --- | --- |
+| `static_equivalence` | Preserved image layout and control flow, allowed instruction motion, and clean wait and hazard checks. |
+| `cpu_differential` | Both images produced identical bytes in every distinct buffer for the supplied launch. |
+| `reference` | A named case also passed its numerical reference, input and guard checks. |
+| `hardware` | A supported GPU benchmark executed on the requested target and checked the results before timing. |
 
-- **Dependency tracking (`dep.rs`):** explicit and implicit register dependencies (`SCC`, `VCC`, `EXEC`, `M0`) plus control/sync fences.
-- **Alias analysis (`alias.rs`):** `Kernarg`, `Global`, `Lds`, `Scratch`, and `Unknown` address spaces; intra-block value-versioned base and constant-offset interval checks (with `o >= xor_mask` wraparound guards); cross-lane SIMT `NoAlias` rules for wave-uniform addresses and power-of-2 stride-aligned residue intervals on `Lds` and same-`saddr` `global_*` (disabled under narrowed `EXEC` or lane-varying `buffer_*` descriptors); per-lane `Scratch` base checks; and `v_xor_b32` constant-mask separation.
-- **Target latency model (`latency.rs`):** CDNA 3 (`gfx942`) and CDNA 4 (`gfx950`) issue-pipe (`Valu`, `Trans`, `Salu`, `Mfma`, `Vmem`, `Lds`, `Smem`, `Branch`) and latency profiles feeding the DAG scheduler and stall-cycle proxy.
-- **Static LDS bank-conflict analyzer (`lds.rs`):** forward abstract-interpretation pass over Wave64 lane IDs (`v0 = [0..63]`) and wave-uniform SGPRs resolving `ds_read*`/`ds_write*` per-lane addresses to exact 32-bank (`gfx942`) / 64-bank (`gfx950`) phase conflict reports.
-- **DAG list scheduling (`schedule.rs`):** latency-aware, pressure-guarded hoisting of loads preserving same-queue FIFO issue order, avoiding peak live VGPR/SGPR regressions, and keeping `s_clause` atomic bundles intact while optimizing surrounding ops.
-- **Cross-block scheduling (`crossblock.rs`):** loop-invariant code motion (LICM) hoisting pure VALU/SALU ops from single-entry loop headers into unique preheaders, linear superblock DAG scheduling across single-predecessor fallthrough labels, and pure-op sinking into single-predecessor conditional branch arms when dead on the sibling arm.
-- **Wait, hazard-slot, and NOP passes (`waits.rs`, `schedule.rs`, `binary.rs`):** redundant wait elimination, intra-block wait sinking, adjacent wait merging, `fill_nop_slots`, cross-basic-block wait motion across single-predecessor unconditional and asymmetric conditional branches, and `s_nop` removal and binary-search wait-state shrinking checked against a local 16-state `HazardModel`.
-- **Pressure and metrics (`pressure.rs`, `metrics.rs`):** CFG backward liveness peak register pressure and occupancy estimation enriched with ELF kernel descriptor allocations and LDS size, plus static stall-cycle proxy metrics.
-- **Multi-wavefront performance simulator (`perf.rs`):** uncalibrated CPU scoreboard simulator modeling resident waves per SIMD, round-robin issue across execution pipes, RAW/WAW register scoreboards, `s_waitcnt` queue retirement, L2/HBM VMEM latency tiers, barriers, `s_nop` wait states, and per-op LDS bank-conflict penalties. Exposed as `mica.simulate_perf(...)` and embedded under `perf_sim` in `mica benchmark` reports. Always sets `calibrated_on_silicon: false` until calibrated on physical MI300X/MI350X counters.
+`optimize` and `verify --equivalence` without a case run the static checks.
+A successful static comparison says nothing about the algorithm computing
+the intended answer. For instance, two identical kernels can both omit a store.
 
-Preconditions: one full-text kernel without relocations or indirect control flow. Raw wait immediates and `expcnt` stay strict fences.
+Use `verify_equivalence(original, candidate, case="vadd")` for a named case.
+For your own launch, pass `emulate={"symbol": name, "grid": grid, "args": args}`.
+The latter compares the results without a reference. MICA snapshots the
+arguments once, preserves identical aliases, rejects partial overlap and
+leaves caller storage untouched. Both images run with `check_async=True`.
+See [replay options](emulation.md#asynchronous-replay-check_asynctrue).
 
-## Independent Equivalence Verifier
+## Accepted layouts
 
-`mica.verify_equivalence` ([`crates/mica-passes/src/rewrite/equiv.rs`](../crates/mica-passes/src/rewrite/equiv.rs)) checks:
+The [ELF reader](../crates/mica-audit/src/elf.rs) locates disjoint, word-aligned
+kernel ranges in a linked ELF or an uncompressed Clang offload bundle.
+Multi-kernel images need descriptors with matching entry addresses. Text
+outside the ranges must be recognized padding. Relocations affecting code,
+additional entry points, unsupported indirect control flow or a rejected
+kernel stop the entire rewrite.
 
-1. Byte identity of all non-`.text` ELF sections and metadata.
-2. CFG basic-block, edge, and terminator equality.
-3. FIFO non-sync instruction multiset matching within each block.
-4. Preservation of register, special-register, fence, and alias dependency edges.
-5. Zero errors from wait and hazard audits.
+Each kernel stays at its original offset. Shorter code receives trailing
+`s_code_end` words. Growth fails. The verifier compares every byte outside
+the kernel ranges, including host bundle members, metadata and padding.
+`analyze_binary` and `simulate_perf` operate on one selected text section.
+Use a standalone kernel for per-kernel estimates and execution.
 
-Boundaries: `equiv.rs` derives register and memory dependencies independently via `equiv_indep.rs` (backed by embedded AMD XML ISA operand directions), `equiv_alias.rs` (independent cross-lane SIMT, wave-uniform, stride-aligned, `EXEC`-narrowing, `Smem`, and per-lane `Scratch` checks), and `equiv_cross.rs` (independent fixpoint validation of linear superblock scheduling, LICM preheader hoists, and single-predecessor branch sinks), without sharing `dep.rs`/`alias.rs`/`crossblock.rs` code. Its alias-blind `PendingMemBits` dataflow tracks `ds_read`/`ds_write`, `vmem_load`/`vmem_store`, `scratch_load`/`scratch_store`, `smem_read`/`smem_store`, `s_scratch_*`, VMEM-to-LDS DMA, `flat_*` dual-queue accesses, barriers, and cache/GWS fences (`buffer_inv`, `buffer_wbl2`, `s_dcache_*`, `s_icache_inv`, `s_atc_probe*`, `ds_gws_*`). It does not prove cross-block memory-op motion, software pipelining across backedges, dead-code elimination, or silicon timing.
+## Choosing a pass
 
-## Fuzzing and Negative Mutations
+| Python function | Changes |
+| --- | --- |
+| `compact_waits` | Fold consecutive explicit wait regions in a single full-text kernel. |
+| `optimize_waits` | Eliminate redundant waits, sink waits within blocks and merge adjacent waits. Also available as `optimize --waits-only`. |
+| `optimize_binary` | Add threshold relaxation, scheduling, cross-block motion, hazard-slot filling and NOP reduction. |
 
-[`tests/test_binary_rewrite_fuzz.py`](../tests/test_binary_rewrite_fuzz.py) covers:
+The [full pass](../crates/mica-passes/src/rewrite.rs) first removes dead waits
+and excess NOPs to expose longer scheduling regions. A dependency DAG orders
+register conflicts, potential memory aliases, control transfers and fences.
+Latency estimates guide the order. Register pressure limits local changes.
+Raw wait immediates and waits containing `expcnt` remain fences for rewriting.
 
-- 48 deterministic fuzz kernels (24 seeds each on `gfx942` and `gfx950` across 8 kernel families: over-strong waits, DPP/`readfirstlane` hazards, SCC carry chains, conditional branches, cross-lane LDS shuffles, stride-aligned LDS, counted loops, and DMA+barrier double buffers) verified through `optimize_binary`, `roundtrip_co`, `audit_code_object`, `verify_equivalence`, and dual-schedule `emulate_co(..., check_async=True)`.
-- 26 negative mutation cases rejected by `verify_equivalence`, including cross-lane LDS/global swaps, insufficient-stride and wraparound swaps, `EXEC`-narrowed aligned swaps, `ds_sub_u32` before barrier, SMEM store/load global WAR/RAW, `flat_store`/`flat_load` dual-queue drains, cache fences (`buffer_wbl2`, `s_dcache_wb`), and `expcnt` edits.
+`repair_waits` is a separate, explicit operation for rejected inputs. It can
+strengthen counter fields or replace an existing `s_nop 0` at a fixed offset.
+Only the repaired image can serve as the baseline for a subsequent rewrite.
+Repair makes no equivalence claim about the original.
 
-## Evaluation Results (Seed 7, CPU)
+## Independent equivalence verifier
 
-`tools.optimize_waits_eval --binary --aiter-cache target/aiter` passed **47/47** runs (16 native MICA launches and 31 AITER runs across 27 unique `.co` files) with bit-identical dual-wave-order `check_async=True` replay, passing NumPy references, and zero audit errors:
+[The verifier](../crates/mica-passes/src/rewrite/equiv.rs) reconstructs the CFG,
+including blocks containing only synchronization. It matches repeated
+instructions in occurrence order and checks dependency edges. It obtains
+operand directions from AMD ISA tables and uses its own register and alias
+analysis. Pending memory operations flow across branches and loop backedges.
 
-| Binary / Set | Static Instrs | Waits | Notable Rewrite Counts | Time (`opt` / `eq`) |
-| --- | --- | --- | --- | --- |
-| 27 cached AITER `.co` | `22,220 -> 22,003` (-217) | `516 -> 499` (16 elim, 1 merged, 107 sunk) | 55 hazard slots filled, 5,320 load slots hoisted, 3,691 ops moved, 41,011/41,043 `NoAlias`, 200 `s_nop` removed, 87 shrunk, 417 wait states saved | — |
-| `pa_bf16_pertokenFp8_gqa8_2tg_4w.co` (`gfx942`) | `2,787 -> 2,750` | `80 -> 80` (1 sunk) | 523 load slots hoisted, 669 ops moved, 13 hazard slots filled, 13,414/13,422 `NoAlias`, 37 `s_nop` removed, 17 shrunk, 71 wait states saved | `0.122 s` / `0.025 s` |
-| `pa_bf16_pertokenFp8_gqa8_2tg_4w.co` (`gfx950`) | `2,547 -> 2,510` | `80 -> 80` (21 sunk) | 159 load slots hoisted, 621 ops moved, 13 hazard slots filled, 4,030/4,038 `NoAlias`, 37 `s_nop` removed, 17 shrunk, 69 wait states saved | `0.109 s` / `0.023 s` |
-| `a16w8gemm_bf16_fp8_n8192_k2048_m1.co` (`gfx950`) | `171 -> 168` | `8 -> 7` (1 elim, 3 sunk) | 34 load slots hoisted, 25 ops moved, 36/36 `NoAlias`, 2 `s_nop` removed, 1 shrunk, 7 wait states saved | `0.004 s` / `0.002 s` |
-| `mhc_seam_gates_b40.co` (`gfx942`) | `266 -> 258` | `3 -> 3` | 14 load slots hoisted, 47 ops moved, 3 hazard slots filled, 1,640/1,640 `NoAlias`, 8 `s_nop` removed, 3 shrunk, 13 wait states saved | `0.006 s` / `0.002 s` |
+For an ordinary block the non-synchronization instruction multiset must
+match. [Cross-block checks](../crates/mica-passes/src/rewrite/equiv_cross.rs)
+handle three additional cases.
 
-`tools.bench_rewrite --aiter-cache target/aiter --repeat 1` verified 35/80 cached binaries (`hardware=NOT_RUN`).
+- Contiguous fallthrough blocks can form one scheduling region when each
+  internal edge is the sole way in and out.
+- A loop-header operation can move to a unique preheader when its inputs
+  are invariant, its destination has one definition and the relevant lane
+  mask is stable.
+- A pure operation can sink into a single-predecessor branch arm if the
+  other arm cannot read its result. Each hop is checked independently.
 
-## Limits and Caveats
+A masked vector write preserves inactive lanes. If an arm changes `EXEC`,
+writes lane 0 and restores the mask, lanes 1 through 63 can still read the
+old value. The scheduler tracks this with backward dataflow. The verifier
+follows the moved definition forward through the sibling paths. Both
+restrict such motion to explicitly reviewed full-width operations.
 
-- `mica benchmark --gpu` timings and actual GPU stall reductions are unverified until MI300X runs.
-- Large kernels (`pa_bf16` at 2,547–2,787 instructions) run in `0.109–0.122 s` for `optimize_binary` and `0.023–0.025 s` for `verify_equivalence` on CPU.
-- Cross-block motion covers single-entry LICM (pure VALU/SALU), linear fallthrough superblock scheduling, single-predecessor wait motion, and single-predecessor conditional branch sinking; software pipelining across loop backedges and cross-block memory-op motion are not implemented.
-- Relocations, indirect jumps, and rejected baseline binaries are skipped conservatively (opt-in `repair_waits` handles fixed-offset counter/NOP repairs separately).
+`cross_block_ops_moved` counts transformations across all passes and kernels.
+`cross_block_moves` in the verification report counts net changes of block
+membership. An operation can move more than once.
+
+## CPU measurements
+
+Run both evaluations against the [pinned AITER cache](emulation.md).
+The first command requires launch inputs and references. The second checks
+every cached file, including images the optimizer must reject.
+
+```sh
+uv run --no-sync python -m tools.optimize_waits_eval --binary --seed 7 --aiter-cache target/aiter -o target/replay.json
+uv run --no-sync python -m tools.bench_rewrite --repeat 3 --analyze-barriers --aiter-cache target/aiter -o target/rewrite.json
+```
+
+The reports record Git revision and working-tree state, the native module
+digest, AITER revision and a portable command. At AITER revision `04fea636`,
+the seed-7 replay suite covers 16 native launches and 31 AITER launches
+on 27 distinct AITER images. Read `summary.aiter.static` for edits per unique
+input and `summary.aiter.dynamic` for instruction counts across all launches.
+The two renormalization settings of a top-k kernel count as two launches.
+
+The full-cache check returns 1 if any image is rejected and writes the
+reasons to `results`. The CPU baseline accepted 35 of 80 originals. The four
+successful optional repairs remain separate. `optimize_ms` and `verify_ms`
+are median host processing times. Use `--filter` to time a subset.
+
+## Timing limits
+
+`simulate_perf` models one issue per wave per clock. Independent pipes can
+issue together. The clock includes the final issue. Every clock counts once
+as busy or stalled, and the stall reasons partition the stalled clocks.
+The scoreboard models VM and LGKM fields in combined and immediate waits.
+It has no separate export queue. Pipe occupancy can overlap across pipes.
+
+The model is uncalibrated. `mica benchmark --gpu --case ...` requires ROCm
+and a matching GPU. With `--aiter-case`, MICA replays the matching pinned
+image on CPU and reports only device readiness for `--gpu`. Follow the
+[MI300X guide](roofline-guide.md) for hardware timing and counters.

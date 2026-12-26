@@ -105,7 +105,10 @@ Argument order is `x, w, y, n, row_bytes` with `row_bytes=4*K` (replacing the ol
 
 ### Additional GEMM & LLM Kernels
 
-Beyond the five baseline kernels covered by Phase 1 Z3 address proofs, `kernels/` ships eight additional native CDNA 3/4 kernels verified under CPU Wave64 emulation (`tests/test_gemm_v5.py`, `tests/test_llm_kernels.py`, `tests/test_property_diff.py`):
+The address and allocation checks cover one registered launch contract per
+generator on each target. [Formal verification](formal-verification.md)
+lists the variants and assumptions. The CPU tests exercise additional
+configurations, including fused epilogues and Stream-K.
 
 | Kernel | File | Summary |
 | --- | --- | --- |
@@ -117,6 +120,27 @@ Beyond the five baseline kernels covered by Phase 1 Z3 address proofs, `kernels/
 | `rope` | [`kernels/rope.py`](../kernels/rope.py) | Half-split NeoX/Llama rotary position embedding (RoPE) in FP32. |
 | `swiglu` | [`kernels/swiglu.py`](../kernels/swiglu.py) | Fused FP32 SwiGLU activation (`out = (gate * sigmoid(gate)) * up`). |
 | `moe_topk_router` | [`kernels/moe_topk_router.py`](../kernels/moe_topk_router.py) | Wave64 MoE softmax + deterministic top-k router (`num_experts <= 64`). |
+
+### GEMM v5 load geometry
+
+Each thread loads 16 bytes, or eight BF16 values. A workgroup consumes
+`wgsize * 8 // tile_k` rows per load. Both `tile_m` and `tile_n` must be
+multiples of this count. The tiled and Stream-K builders share the check.
+
+With four waves and `tile_k=32`, a load spans 64 rows. A 32-row A tile cannot
+fill the load. For a 32 × 128 tile, use the `skinny_32x128` preset with
+`tile_k=64`. If `xcd_swizzle=(gx, gy)` is set, the runtime grid must match it.
+
+```python
+from kernels.gemm_v5_tiled import GEMM_V5_PRESETS, build_gemm_v5_tiled, gemm_v5_grid
+from mica import compile, roundtrip_co
+
+cfg = GEMM_V5_PRESETS["skinny_32x128"]
+assert cfg.rows_per_chunk == 32
+assert gemm_v5_grid(64, 256, 128, cfg) == (2, 2, 1)
+image = compile(build_gemm_v5_tiled(cfg)).emit_co()
+assert roundtrip_co(image).rebuilt == image
+```
 
 ## Bit-for-Bit Round Trip
 

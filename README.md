@@ -1,34 +1,30 @@
 # MICA
 
-**Machine Instruction Compiler & Analyzer for AMD CDNA GPUs.**
+Write a CDNA kernel in Python, run its machine code on the CPU, and inspect the binary.
 
-MICA is an instruction-level Python DSL and 100% safe Rust toolchain (`#![forbid(unsafe_code)]`,
-minimal core dependencies, zero Python runtime dependencies) targeting AMD CDNA 3 (**gfx942** /
-MI300X) and CDNA 4 (**gfx950** / MI350X).
+MICA compiles an instruction-level Python DSL to AMDGPU ELF code objects. The Rust
+backend lowers waits, assigns registers and pads hardware hazards. The default
+compiler preserves the order of your instructions.
 
-> [!NOTE]
-> Both `gfx942` and `gfx950` targets are CPU-verified (including LLVM 22 differential suites and a
-> [100% static CDNA 3/4 ISA dispatch gate](tests/test_emu_tier_b.py)); physical silicon timings and
-> hardware counters remain `NOT_RUN` until executed on MI300X/MI350X hardware.
-
-| Layer | Capabilities & enforced guarantees | Reference |
-| --- | --- | --- |
-| **Compiler & DSL** | Exact-order Python DSL, CFG `s_waitcnt` lowering, aligned `v`/`s`/`a` regalloc, CDNA hazard padding, table-driven 20-family ELF64 emitter | [architecture][arch] · [kernels][kernels] |
-| **Formal Verification** | Lean 4 layout/swizzle/regalloc proofs, Z3 BitVec address safety, independent `mica-verify` TCB (zero dep on `mica-passes`), [proof-policy gate](tools/check_proof_policy.py) | [formal-verification][formal] · [threat-model][threat] |
-| **Wave64 Emulator** | Pure-Rust CPU interpreter, `check_async` dual-wave-order replay, dynamic hazards, MFMA/MX models, structured traces | [emulation][emulation] |
-| **Binary Rewriter** | Alias/latency/LDS-bank-aware DAG scheduler, wait/NOP compaction, independent CFG+DAG equivalence verifier (`equiv.rs`) | [binary-rewrite][rewrite] · [roofline-guide][roofline] |
+Targets are CDNA 3 (`gfx942`) and CDNA 4 (`gfx950`). CPU and LLVM checks cover
+both targets. Correctness and performance on physical GPUs remain unverified.
 
 ## Install
 
+From a checkout with Python 3.12+, Rust 1.86+ and [uv][uv] installed, run
+
 ```sh
 uv sync --locked --extra dev
-uv run maturin develop --release
+uv run --no-sync maturin develop --locked --release
 ```
 
-Requires Rust 1.86+, Python 3.12+, and [uv](https://docs.astral.sh/uv/). Optional extras: LLVM 22
-(`llvm-mc`, `llvm-objdump`, `ld.lld`), Lean 4 + Z3 (`--extra verify`), and PyTorch (`--with torch`).
+The example uses NumPy from the development environment. The native emitter
+and Wave64 emulator run without ROCm or LLVM.
 
 ## Example
+
+Save this as `vadd.py` and run `uv run --no-sync python vadd.py`. The last
+workgroup has one active lane, so the example exercises the tail mask.
 
 ```python
 import numpy as np
@@ -61,32 +57,27 @@ vadd = KernelDef("vadd_f32", Args(x="ptr", y="ptr", z="ptr", n="u32"), body, wgs
 kernel = compile(vadd)
 kernel.emulate(grid=(cdiv(n, 256), 1, 1), args=(x, y, z, n), check_async=True)
 assert np.array_equal(z, x + y)
+kernel.save_co("vadd.co")
 ```
 
-`compile` lowers waits, allocates registers, pads hazards, audits invariants, and emits a native
-`.co` (`kernel.save_co("vadd.co")`). `emulate(..., check_async=True)` executes the emitted machine
-code on CPU across two opposite wave orders with deferred global stores.
-
-The same `.co` binary works directly from the CLI:
+The example checks the output after two wave orders agree. To audit the saved
+image, schedule a copy and replay a second input against NumPy, run
 
 ```sh
-uv run mica vadd.co --strict
-uv run mica optimize vadd.co -o vadd_opt.co
-uv run mica verify --equivalence vadd.co vadd_opt.co --case vadd
+uv run --no-sync mica vadd.co --strict
+uv run --no-sync mica optimize vadd.co -o vadd_opt.co
+uv run --no-sync mica verify --equivalence vadd.co vadd_opt.co --case vadd
 ```
+
+`optimize` requires a new output path. Without `--case`, the last command
+runs [static equivalence checks][rewrite] only. Each rewrite report distinguishes
+those checks from CPU replay, the reference comparison and GPU execution.
 
 ## Development
 
-```sh
-cargo test --workspace --exclude mica-py
-uv run python -m tools.check_binding
-uv run pytest -ra
-```
-
-Lasting invariants live in [AGENTS.md][agents]; architectural laws (crate DAG, external-dep
-allowlist, zero `unsafe`, file-size ratchets) and executable doc tests live in
-[test_architecture.py](tests/test_architecture.py) and [test_docs.py](tests/test_docs.py). Full
-documentation is indexed in [docs/][docs].
+[AGENTS.md][agents] lists the build commands, test suites and crate boundaries.
+The [documentation index][docs] links to kernel contracts, [CPU execution][emu],
+[formal verification][formal] and hardware measurement instructions.
 
 ## Acknowledgments
 
@@ -94,16 +85,13 @@ Inspired by [rumisle/thin](https://github.com/rumisle/thin).
 
 ## License
 
-Apache License 2.0 ([LICENSE][license]); third-party attributions in [NOTICE][notice].
+MICA uses the [Apache License 2.0][license]. See [NOTICE][notice] for third-party credits.
 
-[license]: LICENSE
-[notice]: NOTICE
+[uv]: https://docs.astral.sh/uv/
 [agents]: AGENTS.md
-[docs]: docs
-[arch]: docs/architecture.md
-[kernels]: docs/kernels.md
-[emulation]: docs/emulation.md
+[docs]: docs/README.md
+[emu]: docs/emulation.md
 [rewrite]: docs/binary-rewrite.md
 [formal]: docs/formal-verification.md
-[threat]: docs/verification-threat-model.md
-[roofline]: docs/roofline-guide.md
+[license]: LICENSE
+[notice]: NOTICE

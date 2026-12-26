@@ -1,51 +1,45 @@
-# Formal Verification in MICA
+# Formal verification
 
-MICA adds an independent verification layer over three core subsystems: tensor layout and XOR swizzle algebra (`python/mica/layout.py`), GPU address arithmetic and bounds safety (five CDNA kernels and `crates/mica-passes/src/checks.rs`), and register allocation translation validation (`crates/mica-passes/src/regalloc.rs` checked independently by `crates/mica-verify`).
+Run `mica verify --all` from a source checkout to check layout theorems,
+address safety and register allocation. The default report has 54 results.
 
-This infrastructure is designed so that future code edits must satisfy explicit, independently checked mathematical specifications rather than relying solely on unit tests or self-reported compiler pass status.
-
-## Verification Taxonomy
-
-MICA separates six distinct levels of assurance and forbids treating a weaker level as a stronger one:
-
-| Level | Meaning in MICA | Examples |
+| Check | Input and scope | Successful result |
 | --- | --- | --- |
-| **Testing** | Concrete execution on selected inputs. Falsifies bugs; never establishes universal truth. | `tests/test_vadd.py`, `tests/test_gemm_v1.py`, CPU simulators. |
-| **Static Analysis** | Heuristic or abstract-interpretation checks over IR/ASM/ELF. May over-approximate or miss unmodeled patterns. | `mica-passes/src/checks.rs`, `mica-audit`. |
-| **Bounded Model Checking** | Exhaustive exploration up to an explicit bound (finite sizes or unroll depth). | Exhaustive finite-domain layout/swizzle checks and LDS phase bank checks. |
-| **SMT Verification** | Bit-vector constraint solving (`Preconditions ∧ ¬SafetyProperty` UNSAT) over all inputs in a modeled domain. | Z3 BitVec address arithmetic and buffer bounds verification over compiled physical IR. |
-| **Machine-Checked Theorem** | Proof verified by a proof-assistant kernel (Lean 4) with audited axiom dependencies. | Lean 4 theorems in `formal/lean/Mica/` over arbitrary shapes, strides, bit positions, and allocations. |
-| **Hardware Validation** | Execution and counter measurement on physical AMD Instinct CDNA 3 (`gfx942`) / CDNA 4 (`gfx950`) silicon. | Opt-in ROCm GPU tests (`MICA_GPU=gfx942`), `rocprofv3` hardware bank-conflict counters. |
+| Lean 4 | Required [theorems](../formal/specs/required_theorems.json), definitions and permitted axioms | 1 `PROVED` |
+| Layout bridge | Concrete Python layout fixtures checked by Lean | 1 `CHECKED` |
+| Z3 | Compiled physical IR for 13 launch contracts on `gfx942` and `gfx950` | 26 `PROVED` |
+| Rust register validator and Z3 | Virtual IR, physical IR, assignments and resource reports for the same 13 kernels on both targets | 26 `CHECKED` |
 
-Key non-equivalences:
+A successful address proof covers active accesses under the recorded
+preconditions. It says nothing about numerical accuracy, timing or the
+intent of the Python source. For a rewritten ELF, use the separate
+[binary equivalence checks](binary-rewrite.md).
 
-- Unit tests passing is not a formal proof.
-- Finite enumeration is not a proof for arbitrary inputs.
-- SMT `UNKNOWN`, `TIMEOUT`, or solver errors are never treated as passing.
-- Proving a mathematical model correct does not prove the Python or Rust implementation matches the model without an explicit bridge.
-- Proving memory/address safety or register non-interference does not prove floating-point numerical accuracy.
-- Proving an IR-level property does not prove the final ELF64 machine code unless lowering and encoding are also verified.
+## Launch contracts
 
-## Verification Goals
+The [contract registry](../python/mica/address/contracts/__init__.py) lists
+accepted overrides. The [coverage manifest](../formal/specs/coverage_manifest.json)
+defines the required kernels and targets. Each certificate records the
+compiler options, input bindings, preconditions, obligations and coverage.
 
-1. **Module 1 — Layout and XOR Swizzle (`formal/lean/Mica/Layout.lean`, `formal/lean/Mica/Swizzle.lean`, `python/mica/layout.py`)**
-   - Prove universal properties of affine layouts, row-major and column-major bijectivity, padded 2D layouts, 2D tiling equivalence, greedy radix injectivity, element byte alignment, and invalid layout rejection.
-   - Prove universal properties of bitwise XOR swizzles: injectivity and exact invertibility for all `base != shift` (both disjoint and overlapping bit windows), exact involution iff bit windows are disjoint (`bits = 0` or `|base - shift| >= bits`), alignment preservation, non-injectivity when `bits > 0 ∧ base = shift`, and `bytes_required` upper-bound coverage.
-   - Formally verify the CDNA 3 (`gfx942`, 32 banks) and CDNA 4 (`gfx950`, 64 banks) LDS bank-conflict models for `gemm_v3` `Swizzle(4, 3, 7)` while explicitly bounding the claim to the phase/bank model.
-   - Connect `python/mica/layout.py` to Lean 4 via a compiled Lean certificate checker (`lake exe mica-layout-check`) and systematic differential verification.
+| Contract keys | Scope |
+| --- | --- |
+| `vadd`, `gemm_v1`, `decode_gemv` | Default launches. The extended run also checks workgroup sizes 192, 192 and 64 respectively. |
+| `gemm_v2`, `gemm_v3`, `gemm_v4`, `gemm_v5` | Default tiled kernels. The v5 proof covers a 128 × 128 × 64 tile, a 2 × 2 wave grid and double buffering. Other presets require separate proofs. |
+| `flash_attention`, `paged_attention` | Default attention shapes with the host constraints below. |
+| `rmsnorm`, `rope`, `swiglu`, `moe_topk_router` | The registered launch and buffer contract for each operator. |
 
-2. **Module 2 — Address Arithmetic and Overflow Safety (`formal/lean/Mica/Address.lean`, `python/mica/verify_address.py`)**
-   - Model AMDGPU CDNA 32-bit unsigned/signed, 24-bit signed/unsigned multiply, 64-bit pointer + carry, shift, mask, XOR, EXEC mask, and MUBUF descriptor suppression semantics in Z3 `BitVec`.
-   - Prove `Preconditions` are satisfiable (vacuity check) before proving `Preconditions ∧ ¬SafetyProperty` is `UNSAT`.
-   - Verify actual compiled physical IR emitted by MICA for all 13 kernels (`vadd_f32`, `gemm_v1_naive`, `gemm_v2_lds_mfma`, `gemm_v3_swizzle_db`, `decode_gemv_stream`, `swiglu_f32`, `moe_topk_router_f32`, `gemm_fp8_splitk`, `flash_attn_f32`, `rope_f32`, `rmsnorm_f32`, `paged_attn_f32`, `gemm_v5_128x128x64_w2x2`) on both `gfx942` and `gfx950`, including disjoint sequential loops (`rmsnorm_f32`), zero-trip double-buffered loops with drain reconvergence (`gemm_v5`), and non-kernarg scalar loads (`paged_attn_f32`, conditional on host invariants `1 <= context_lens[seq] <= max_blocks * 16` and `0 <= block_tables[seq, b] < num_blocks`).
-   - Reject all negative address patterns (4 GiB wrap, mismatched `s_mul_hi_u32`, overwritten high half, wrong carry from `s_add_i32`, 24-bit multiply truncation, extreme strides, partial workgroups, illegal dimensions, zero-length buffers, end-of-access overflow, bypassed bounds branch) with replayable concrete counterexamples.
+All buffers must fit in the 64-bit address space and satisfy their declared
+capacities. For paged attention the caller must also ensure
+`1 <= context_lens[seq] <= max_blocks * 16` and
+`0 <= block_tables[seq, b] < num_blocks` for each accessed entry.
+The [operator contracts](../python/mica/address/contracts/operators.py) and
+[GEMM contracts](../python/mica/address/contracts/gemm.py) give the exact
+dimensions, strides and grids.
 
-3. **Module 3 — Register Allocation Translation Validation (`crates/mica-verify/`, `formal/lean/Mica/RegAlloc.lean`)**
-   - Independently validate every compiled `(virtual_ir, physical_ir, allocation_report)` triple without depending on `crates/mica-passes`.
-   - Independently reconstruct CFG, backward liveness (including branch joins, loop backedges, partial slice writes, multi-dst, and read-modify-write ops), and forward in-flight async load tracking.
-   - Verify all 17 allocation invariants: completeness, register file match, hardware bounds (including unified VGPR+AGPR limit), tuple contiguity, alignment (including pinned values), pinned preservation, entry-live protection, explicit physical register disjointness, half-open interval non-overlap, special register preservation, async load in-flight protection, exact IR rewrite correspondence, and resource report consistency.
-   - Prove in Lean 4 (`Mica/RegAlloc.lean`) that the core checker predicates imply half-open interval non-interference, bounds/alignment/pinned preservation, and operand rewrite soundness.
-   - Reject all injected register allocation mutations (14 mutation classes, including 16-unwaited async saturation, explicit physical register clobber, and RMW bitset clobber) with pinpoint diagnostics.
+The extended run calls `verify_all_kernels(include_variants=True)` and checks
+32 address cases. It includes the 26 defaults. A parameter outside a kernel's
+contract is rejected so a default certificate cannot stand in for a variant.
 
 ## Formal Specifications
 
@@ -65,7 +59,7 @@ For `Swizzle(bits, base, shift)` with `bits, base, shift >= 0`:
 - Transform: `S(x) = x` if `bits = 0`, else `x ^ (((x >> shift) & ((1 << bits) - 1)) << base)`.
 - Validity precondition: `bits = 0 ∨ base != shift`. When `bits > 0 ∧ base = shift`, bits `[base, base + bits)` are zeroed (`b ^ b = 0`), causing aliasing.
 - Disjoint bit windows (`bits = 0 ∨ base + bits <= shift ∨ shift + bits <= base`): `S` is an involution (`S(S(x)) = x`).
-- Overlapping bit windows (`0 < |base - shift| < bits`): `S` is still bijective over `Nat` (an upper- or lower-triangular invertible linear map over `GF(2)` with unit diagonal), NOT an involution. Its exact two-sided inverse `S^{-1}` recovers bits iteratively from the unperturbed side in at most `bits` steps.
+- Overlapping bit windows (`0 < |base - shift| < bits`): `S` is still bijective over `Nat` (an upper- or lower-triangular invertible linear map over `GF(2)` with unit diagonal), but applying it twice need not restore the input. Its exact two-sided inverse `S^{-1}` recovers bits iteratively from the unperturbed side in at most `bits` steps.
 - Alignment preservation: if `elem_bytes = 2^k` and `k <= base` (or `bits = 0`), then `elem_bytes | x` implies `elem_bytes | S(x)`.
 - Capacity bound: `bytes_required >= max_{i valid} (S(byte_offset(i)) + elem_bytes)`. Note that `S` can set bits above `cosize * elem_bytes` (e.g., `Layout.row_major(2)`, `Swizzle(1, 3, 1)`, `elem_bytes = 2` maps offsets to `{0, 10}` requiring `12` bytes, not `4`).
 
@@ -108,24 +102,6 @@ For every virtual value `v` with `(file, dwords, align, pinned, entry_live)` and
 - Rewrite preservation: every virtual instruction rewrites 1-to-1 (or up to hazard `s_nop` insertions when validating post-hazard IR) to physical IR with exact operand mapping and no remaining virtual operands.
 - Resource consistency: reported `allocated_dwords` and `peak_live_dwords` match independently recomputed maxima.
 
-## Trusted Computing Base
-
-See [verification-threat-model.md](verification-threat-model.md) for the complete TCB enumeration, known holes, and reward-hacking defenses. Summary:
-
-1. **Lean 4 kernel (`v4.37.1`)** and its standard axioms (`propext`, `Classical.choice`, `Quot.sound`).
-2. **Z3 SMT solver (`z3-solver==4.16.0.0`)** for BitVec unsatisfiability queries.
-3. **Independent Rust validator (`crates/mica-verify`)** and Rust toolchain (`rustc`, `cargo`, `sha2`).
-4. **Shared data structures (`crates/mica-ir`, `crates/mica-isa`)**: IR serialization schema and ISA op classification tables (`OP_TABLE`, `Target::spec`).
-5. **Formal specifications and locked theorem signatures (`formal/specs/`, `formal/lean/Mica/SpecLock.lean`, `formal/lean/Mica/AuditAxioms.lean`)**.
-6. **Hardware semantic assumptions** (CDNA MUBUF bounds suppression, LDS bank striping, 24-bit multiply semantics, AMDHSA ABI register conventions).
-
-Untrusted components checked by the TCB:
-
-- `crates/mica-passes/src/regalloc.rs` (checked by `crates/mica-verify`)
-- `crates/mica-passes/src/checks.rs` (superseded for formal claims by Z3 IR verification)
-- `python/mica/layout.py` (checked against Lean 4 checker and differential oracle)
-- Kernel builders in `kernels/*.py` (compiled IR verified by Z3 and `mica-verify`)
-
 ## Proof Obligations
 
 | ID | Module | Property | Backend | Artifact / Entry |
@@ -136,97 +112,58 @@ Untrusted components checked by the TCB:
 | `LAYOUT-04` | Layout | 2D tile decomposition exact address equivalence | Lean 4 | `Mica.Layout.tile2D_equiv` |
 | `LAYOUT-05` | Layout | Greedy sorted-stride span-dominance injectivity and boolean predicate equivalence (`SwizzledLayout` fast path) | Lean 4 | `Mica.Layout.radix_sorted_injective`, `radixSortedOkBool_eq_true_iff` |
 | `LAYOUT-06` | Layout | Byte offset alignment and capacity bound; zero/negative stride witnesses | Lean 4 | `Mica.Layout.byteOffset_aligned`, `zeroStride_aliases`, `negativeStride_not_nonneg` |
-| `SWIZZLE-01` | Swizzle | Universal injectivity and exact two-sided invertibility for ALL `base != shift` | Lean 4 | `Mica.Swizzle.swizzle_injective_of_ne`, `swizzle_left_inv`, `swizzle_right_inv` |
+| `SWIZZLE-01` | Swizzle | Universal injectivity and exact two-sided invertibility for all `base != shift` | Lean 4 | `Mica.Swizzle.swizzle_injective_of_ne`, `swizzle_left_inv`, `swizzle_right_inv` |
 | `SWIZZLE-02` | Swizzle | Exact involution when bit windows disjoint; counterexample when overlapping | Lean 4 | `Mica.Swizzle.swizzle_involution_of_disjoint`, `swizzle_not_involution_when_overlapping` |
 | `SWIZZLE-03` | Swizzle | Alignment preservation (`2^k \| x -> 2^k \| swizzle(x)` for `k <= base`) | Lean 4 | `Mica.Swizzle.swizzle_preserves_alignment` |
 | `SWIZZLE-04` | Swizzle | Historical counterexamples (`Swizzle(1,3,1)` span 12; `Swizzle(1,1,1)` bit erasure) | Lean 4 | `Mica.Swizzle.swizzle_counterexample_span_12`, `swizzle_erases_bits_when_eq` |
 | `SWIZZLE-05` | Swizzle | Composed `SwizzledLayout` injectivity and `bytes_required` coverage | Lean 4 | `Mica.Swizzle.swizzledLayout_injective`, `swizzledLayout_bytesRequired_covers` |
 | `LDS-01` | LDS Banks | `gemm_v3` `Swizzle(4,3,7)` conflict-free under `gfx942` (32-bank) and `gfx950` (64-bank) phase models | Lean 4 + Python | `Mica.Swizzle.gemm_v3_gfx942_conflict_free`, `gemm_v3_gfx950_conflict_free` |
 | `ADDR-00` | Address | BitVec arithmetic soundness lemmas (`mul64`, `addc64`, `mul24`, `mubuf`, `s_add_i32` counterexample) | Lean 4 | `Mica.Address.*` |
-| `ADDR-01..13` | Address | Compiled physical IR bounds, alignment, no-wrap, and inductive loop proofs for all 13 kernels × `{gfx942, gfx950}` | Z3 BitVec | `python/mica/verify_address.py`, `python/mica/verify_address_kernels.py`, `python/mica/verify_address_extra.py` |
-| `ADDR-NEG` | Address | 13 negative address cases (`SAT` + pure-Python replay) plus 11 live IR adversarial exploit controls | Z3 BitVec | `tests/test_formal_address.py`, `tests/test_formal_negative.py` |
+| `ADDR-01..13` | Address | Compiled physical IR bounds, alignment, no-wrap, and inductive loop proofs for the 13 default contracts × `{gfx942, gfx950}` | Z3 BitVec | [Address verifier](../python/mica/verify_address.py) |
+| `ADDR-NEG` | Address | 13 negative address cases (`SAT` + pure-Python replay) plus 11 IR mutation controls | Z3 BitVec | `tests/test_formal_address.py`, `tests/test_formal_negative.py` |
 | `REG-01` | RegAlloc | Soundness of half-open interval, bounds, alignment, pinning, and rewrite checker | Lean 4 | `Mica.RegAlloc.checkAllocation_sound_*` |
 | `REG-02` | RegAlloc | Independent Rust translation validation of all 13 kernels × `{gfx942, gfx950}` + Z3 cross-check | Rust (`mica-verify`) + Z3 | `crates/mica-verify/src/regalloc.rs` |
 | `REG-MUT` | RegAlloc | Rejection of 14 allocation, rewrite, loop, async-load (incl. saturation), explicit-phys, RMW, and resource-report mutations | Rust + Python | `tools/run_formal_mutants.py`, `tests/test_formal_regalloc.py` |
 
-## Supported Domains and Unsupported Cases
+## Reading a report
 
-### Supported
-- Affine layouts of arbitrary finite rank with positive integer shapes.
-- Bitwise XOR swizzles over arbitrary non-negative `(bits, base, shift)` parameters.
-- Z3 BitVec address verification for all 13 kernels (`vadd_f32`, `gemm_v1_naive`, `gemm_v2_lds_mfma`, `gemm_v3_swizzle_db`, `decode_gemv_stream`, `swiglu_f32`, `moe_topk_router_f32`, `gemm_fp8_splitk`, `flash_attn_f32`, `rope_f32`, `rmsnorm_f32`, `paged_attn_f32`, `gemm_v5_128x128x64_w2x2`) on `gfx942` and `gfx950`, including global MUBUF, LDS, and non-kernarg SMEM loads.
-- Independent register allocation translation validation (`mica-verify` + Z3 cross-check) for all 13 kernels on `gfx942` and `gfx950`.
-- `paged_attn_f32` address safety is proved conditional on host table invariants `1 <= context_lens[seq] <= max_blocks * 16` and `0 <= block_tables[seq, b] < num_blocks`.
-- Arbitrary MICA IR programs with structured labels/branches, `Virt`/`VirtSlice`/`Phys`/`Named` operands, V/S/A register files, pinned values, and async queues (`vmcnt`, `lgkmcnt`).
+The [verifier](../python/mica/verify_address.py) checks that the input domain
+is nonempty, [executes](../python/mica/address/control_flow.py) the physical
+instructions symbolically and [builds obligations](../python/mica/address/obligations.py)
+for each access. A satisfiable violation produces a counterexample. An
+unsupported control-flow shape or opcode leaves the proof incomplete.
 
-### Unsupported / Explicitly Out of Scope (Phase 1)
-- Arbitrary unstructured / data-dependent dynamic loops in the Z3 IR symbolic executor (returns `UNSUPPORTED` rather than passing).
-- Floating-point numerical accuracy and rounding semantics (`v_mfma_*`, `v_add_f32`, `v_mul_f32`).
-- Formal equivalence between MICA physical IR and emitted ELF64 binary bytes (covered by bit-for-bit roundtrip testing and LLVM 22 differential testing, not formal proof).
-- Formal verification of the Python DSL frontend lowering (`python/mica/dsl.py` -> IR JSON).
-- Real silicon memory-model / LDS arbitration / cache-coherence behavior (requires hardware validation).
+| Exit | Meaning for formal verification |
+| --- | --- |
+| 0 | Every result is `PROVED` or `CHECKED`. |
+| 1 | At least one result is `FAILED`, including a contradictory launch contract. |
+| 2 | No results, or an incomplete run such as `UNKNOWN`, `TIMEOUT`, `UNSUPPORTED` or `UNAVAILABLE` with no failure. |
 
-## Verification Pipeline and Proof-Carrying Artifacts
+Inspect the [artifact schema](../formal/specs/proof_artifact_schema.json)
+and [trust boundaries](verification-threat-model.md) before reusing a
+certificate. Rebuild after changing a bound source, the spec or the input
+program. `--check-cert` compares a certificate with live inputs.
 
-Every formal verification run emits a machine-readable JSON certificate conforming to [proof_artifact_schema.json](../formal/specs/proof_artifact_schema.json) (`schema_version = "mica.proof.v1"`).
+## Reproduction
 
-Allowed statuses:
-
-- `PROVED`: Formally discharged by Lean 4 kernel or Z3 `UNSAT` (with `preconditions_satisfiable = true`).
-- `CHECKED`: Accepted by an executable independent validator (`mica-verify` or Lean certificate checker).
-- `CONDITIONAL`: Valid only under explicitly enumerated unverified external preconditions (e.g., host launch contract or hardware model assumptions). Never accepted by `--check-cert` or required verification policy gates.
-- `FAILED`: Counterexample found (`SAT`) or invariant violated.
-- `UNKNOWN`: Solver returned `unknown`. Never treated as pass.
-- `UNSUPPORTED`: Encountered unmodeled instruction, control flow, or target feature. Never treated as pass.
-- `TIMEOUT`: Solver exceeded its configured time limit. Never treated as pass.
-- `UNAVAILABLE`: Required backend tool (Lean 4 or Z3) is missing. Required CI/CLI checks fail with exit code 2.
-
-Artifact binding:
-
-- SHA-256 digests bind the certificate to canonicalized IR JSON, rendered `.s` assembly, ELF64 `.co` bytes (when emitted), kernel ABI arguments, target architecture, compilation options, specification manifest, preconditions, and verifier code hash.
-- Any modification to those inputs invalidates an existing certificate.
-- Certificate verification (`mica verify --check-cert`) recomputes every digest against live artifacts and never accepts an arbitrary static JSON file as proof on its own.
-
-## Known Limitations and Initial Trust Baseline
-
-- **Initial Trust Baseline**: This branch introduces the initial formal specifications, locked theorem statements, proof policy, and CI workflows. An automated agent cannot self-certify that its own initial specifications match human engineering intent; **human maintainer review of `formal/specs/`, `formal/lean/Mica/SpecLock.lean`, `crates/mica-verify/`, `tools/check_proof_policy.py`, and `.github/workflows/formal-verification.yml` is mandatory before merging and before enabling required status checks**.
-- **Repository Configuration Needed**: GitHub branch protection rules, required status checks, and `CODEOWNERS` enforcement cannot be configured from inside a pull request. Maintainers must configure those settings on GitHub (see [verification-threat-model.md](verification-threat-model.md#required-manual-github-configuration)).
-- **Host vs Device Contract Split**: Kernel SMT proofs prove memory safety *conditional on* the launch contract enforced by the host grid helpers (`vadd_grid`, `gemm_grid`, `gemm_v2_grid`, `gemm_v3_grid`, `decode_grid`) plus the 64-bit allocator non-wraparound precondition (`base + byte_capacity <= 2^64`). Calling a raw kernel with unchecked arguments bypasses those preconditions.
-
-## Reproduction Commands
-
-### Standard MICA Workflow (no Lean or Z3 required)
-
-```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --exclude mica-py --all-targets -- -D warnings
-cargo test --locked --workspace --exclude mica-py
-uv sync --locked --extra dev
-uv run python -m tools.check_binding
-uv run maturin develop --release
-MICA_REQUIRE_LLVM=1 uv run pytest -ra
-uv run python -m inference_bench.bench_mi300x --target gfx942 --dry-run
-uv run python -m inference_bench.bench_mi300x --target gfx950 --dry-run
-```
-
-### Full Formal Verification Workflow (with Lean 4 `v4.37.1` and `z3-solver`)
+Use the [pinned Lean toolchain](../formal/lean/lean-toolchain) and a Rust
+toolchain that can build the workspace. Run from the repository root.
 
 ```sh
 uv sync --locked --extra dev --extra verify
-uv run maturin develop --release
+env -u CONDA_PREFIX uv run --no-sync maturin develop --locked --release
+(cd formal/lean && lake build && .lake/build/bin/mica-layout-check --self-test)
+mkdir -p target/formal
+uv run --no-sync mica verify --all --json -o target/formal/report.json
+uv run --no-sync python -m tools.check_proof_policy --report target/formal/report.json
+uv run --no-sync python -m tools.run_formal_mutants -o target/formal/mutants.json
+MICA_REQUIRE_FORMAL=1 uv run --no-sync pytest tests/test_formal_*.py -ra
+```
 
-# 1. Lean 4 build, theorem lock, axiom audit, and concrete layout checker
-(cd formal/lean && lake build && lake env lean Mica/AuditAxioms.lean)
+To reproduce and check one certificate, use the same kernel and target
+for both commands.
 
-# 2. Full formal verification CLI (Lean + Z3 Address + Rust RegAlloc + Certificates)
-uv run mica verify --all --json -o formal/artifacts/verification_report.json
-
-# 3. Anti-reward-hacking proof policy audit
-uv run python -m tools.check_proof_policy --report formal/artifacts/verification_report.json
-
-# 4. Negative mutation and counterexample suite
-uv run python -m tools.run_formal_mutants
-
-# 5. Formal pytest suites
-uv run pytest tests/test_formal_layout.py tests/test_formal_address.py tests/test_formal_regalloc.py tests/test_formal_negative.py -ra
+```sh
+uv run --no-sync mica verify --kernel vadd --address --target gfx942 --json -o target/vadd.json
+uv run --no-sync mica verify --check-cert target/vadd.json --kernel vadd --target gfx942
 ```

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import re
+import shlex
 from pathlib import Path
 
 import pytest
@@ -195,11 +196,24 @@ def test_all_doc_python_blocks_parse_cleanly() -> None:
 def test_readme_example_executes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The front-page `README.md` example compiles and passes async Wave64 emulation."""
     monkeypatch.chdir(tmp_path)
-    blocks = _python_blocks(ROOT / "README.md")
+    readme = ROOT / "README.md"
+    blocks = _python_blocks(readme)
     assert len(blocks) >= 1, "expected runnable Python example in README.md"
     for idx, code in enumerate(blocks):
         ns: dict = {"__name__": "__main__"}
         exec(compile(code, f"README.md#block{idx}", "exec"), ns)
+
+    from mica.audit import main
+
+    assert (tmp_path / "vadd.co").read_bytes() == ns["kernel"].emit_co()
+    example = _markdown_section(readme.read_text(encoding="utf-8"), "Example")
+    commands = [shlex.split(line) for block in _FENCE_RE.finditer(example)
+                if block.group(1) == "sh" for line in block.group(2).splitlines() if line.strip()]
+    assert len(commands) == 3
+    for command in commands:
+        assert command[:4] == ["uv", "run", "--no-sync", "mica"]
+        assert main(command[4:]) == 0, command
+    assert (tmp_path / "vadd_opt.co").is_file()
 
 
 _EMU_BLOCKS = _python_blocks(ROOT / "docs" / "emulation.md")
@@ -285,3 +299,16 @@ def test_all_docs_are_indexed_in_readme_and_agents() -> None:
             missing_agents.append(rel_root)
     assert missing_readme == [], f"docs missing from docs/README.md: {missing_readme}"
     assert missing_agents == [], f"docs missing from AGENTS.md Docs table: {missing_agents}"
+
+
+def test_formal_launch_table_lists_the_address_contracts_once():
+    from mica.verify_address import SUPPORTED_KERNELS
+
+    text = (ROOT / "docs/formal-verification.md").read_text(encoding="utf-8")
+    keys = [
+        key
+        for row in _markdown_section(text, "Launch contracts").splitlines()
+        if row.startswith("| ")
+        for key in re.findall(r"`([a-z0-9_]+)`", row.split("|")[1])
+    ]
+    assert sorted(keys) == sorted(SUPPORTED_KERNELS)
