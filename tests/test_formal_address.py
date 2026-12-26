@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections import Counter
 
 import pytest
 
@@ -11,10 +12,12 @@ from mica.verify_address import (
     NEGATIVE_CASE_IDS,
     SUPPORTED_KERNELS,
     SUPPORTED_TARGETS,
+    VARIANT_WGSIZES,
     _import_z3,
     check_preconditions_vacuity,
     replay_address_counterexample,
     run_negative_case,
+    verify_all_kernels,
     verify_kernel_address_safety,
     verify_physical_ir_unsupported_check,
 )
@@ -50,6 +53,27 @@ def test_kernel_address_safety_proved_on_compiled_ir(kernel_key: str, target: st
     assert cov["total_memory_ops"] > 0
     assert cov["proved_memory_ops"] == cov["total_memory_ops"]
     assert cov["unmodeled_ops"] == 0
+
+
+def test_extended_address_proofs() -> None:
+    """Check the nightly batch against the target coverage declared in the manifest."""
+    _require_z3()
+    manifest = json.loads((ROOT / "formal/specs/coverage_manifest.json").read_text(encoding="utf-8"))
+    expected = Counter()
+    for key in manifest["required_kernels"]:
+        targets = manifest["kernel_targets"].get(key, manifest["required_targets"])
+        expected.update(targets)
+        if key in VARIANT_WGSIZES:
+            expected.update(targets)
+
+    proofs = verify_all_kernels(include_variants=True)
+    assert Counter(p["target"] for p in proofs) == expected
+    for proof in proofs:
+        case = (proof["kernel_symbol"], proof["target"])
+        assert proof["status"] == "PROVED", (case, proof["status"], proof["counterexamples"])
+        assert proof["preconditions_satisfiable"] is True, case
+    # A repeated default proof must not fill a missing variant's slot.
+    assert len({p["input_artifact"]["sha256"] for p in proofs}) == len(proofs)
 
 
 @pytest.mark.parametrize("target", SUPPORTED_TARGETS)

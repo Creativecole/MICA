@@ -232,17 +232,6 @@ jobs:
       - run: uv sync --locked --extra dev --extra verify
       - run: uv run --no-sync maturin develop --locked --release
       - name: Verify kernel parameter variants (non-power-of-two wgsize & single-wave decode)
-        run: |
-          uv run --no-sync python - <<'PY'
-          from mica.verify_address import SUPPORTED_KERNELS, SUPPORTED_TARGETS, VARIANT_WGSIZES, verify_all_kernels
-          from mica.verify_artifact import load_coverage_manifest
-          manifest = load_coverage_manifest()
-          kt = manifest.get("kernel_targets", {})
-          arts = verify_all_kernels(include_variants=True)
-          expected = sum(len(kt.get(k, SUPPORTED_TARGETS)) for k in SUPPORTED_KERNELS) + len(SUPPORTED_TARGETS) * len(VARIANT_WGSIZES)
-          assert len(arts) == expected, f"got {len(arts)}, expected {expected}"
-          for a in arts:
-              assert a["status"] == "PROVED", f"variant failed: {a['kernel_symbol']} {a['target']}: {a['status']}"
-              assert a["preconditions_satisfiable"] is True
-          print(f"Extended variant proofs: {len(arts)}/{expected} PROVED")
-          PY
+        env:
+          MICA_REQUIRE_FORMAL: "1"
+        run: uv run --no-sync pytest tests/test_formal_address.py::test_extended_address_proofs -ra
