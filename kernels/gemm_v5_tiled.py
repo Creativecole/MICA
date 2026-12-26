@@ -15,6 +15,7 @@ from mica.ops import O
 from mica.primitives import xcd_swizzle_2d
 
 __all__ = [
+    "build_gemm_v5_grouped", "gemm_v5_grouped_plan",
     "GEMM_V5_PRESETS", "GemmV5Config", "build_gemm_v5_tiled", "gemm_v5_grid",
     "build_gemm_v5_splitk_reduce", "gemm_v5_reduce_grid", "gemm_v5_streamk_plan",
     "build_gemm_v5_streamk", "build_gemm_v5_streamk_fixup",
@@ -31,12 +32,47 @@ def build_gemm_v5_tiled(cfg: GemmV5Config) -> KernelDef:
     have shape [rows, K/32] and store E8M0 bytes. Each byte of A/B packs two
     E2M1 values, low nibble first.
     """
+    return _build_tiled(cfg, grouped=False)
+
+
+def _check_grouped(cfg):
+    if cfg.split_k != 1 or cfg.epilogue != "none" or cfg.input_dtype not in ("bf16", "fp8"):
+        raise ValueError("grouped GEMM requires unsplit BF16 or FP8 and no bias epilogue")
+
+
+def gemm_v5_grouped_plan(group_sizes, n: int, k: int, cfg: GemmV5Config) -> dict:
+    """Map each padded M tile to one expert. Empty experts consume no tiles.
+
+    Inputs are packed in expert order at row_offsets[e]. B is [E,N,K].
+    All groups share N and K. The returned table holds one uint32 per M tile.
+    """
+    _check_grouped(cfg)
+    sizes = tuple(group_sizes)
+    if not sizes or any(type(m) is not int or m < 0 for m in sizes) or not any(sizes):
+        raise ValueError("group_sizes must be nonnegative counts with at least one live row")
+    offsets = [0]
+    for m in sizes:
+        offsets.append(offsets[-1] + m + (-m) % cfg.tile_m)
+    grid = gemm_v5_grid(offsets[-1], n, k, cfg)
+    experts = [e for e, m in enumerate(sizes) for _ in range((m + cfg.tile_m - 1) // cfg.tile_m)]
+    return dict(grid=grid, row_offsets=offsets, tile_experts=experts)
+
+
+def build_gemm_v5_grouped(cfg: GemmV5Config) -> KernelDef:
+    """Launch all experts using (a, b, c, tile_experts, padded_m, n, k_tiles, stride_bytes)."""
+    _check_grouped(cfg)
+    return _build_tiled(cfg, grouped=True)
+
+
+def _build_tiled(cfg: GemmV5Config, *, grouped: bool) -> KernelDef:
     has_bias = cfg.split_k == 1 and cfg.epilogue != "none"
     scaled = cfg.input_dtype == "mxfp4"
     pointers = dict(a="ptr", b="ptr")
     if scaled:
         pointers.update(scale_a="ptr", scale_b="ptr")
     pointers["c"] = "ptr"
+    if grouped:
+        pointers["tile_experts"] = "ptr"
     if has_bias:
         pointers["bias"] = "ptr"
     args = Args(**pointers, m="u32", n="u32", k_tiles="u32", stride_bytes="u32")
@@ -66,6 +102,14 @@ def build_gemm_v5_tiled(cfg: GemmV5Config) -> KernelDef:
         if cfg.xcd_swizzle is not None:
             gx_s, gy_s = cfg.xcd_swizzle
             wg_x, wg_y = xcd_swizzle_2d(b, wg_x, wg_y, gx=gx_s, gy=gy_s)
+
+        if grouped:
+            expert = b.S.u32()
+            tile_offset = scalar("tile_offset", "s_lshl_b32", wg_y, 2)
+            b.emit("s_load_dword", dsts=[expert], srcs=[ptr["tile_experts"], tile_offset])
+            matrix_bytes = scalar("matrix_bytes", "s_mul_i32", n, stride)
+            b.wait(expert)
+            wt = b.ptr_offset(wt, expert, matrix_bytes, tag="expert_weight")
 
         ra = b.make_buffer_rsrc("ra", a, scalar("size_a", "s_mul_i32", m, stride))
         rb = b.make_buffer_rsrc("rb", wt, scalar("size_b", "s_mul_i32", n, stride))
@@ -386,7 +430,7 @@ def build_gemm_v5_tiled(cfg: GemmV5Config) -> KernelDef:
         b.endpgm()
 
     return KernelDef(
-        cfg.name,
+        cfg.name + ("_grouped" if grouped else ""),
         args,
         body,
         wgsize=cfg.wgsize,

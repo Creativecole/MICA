@@ -37,6 +37,40 @@ def test_tiled_fp8(target, tk, db, sk):
         np.testing.assert_allclose(result[part], lut[a[:, sl]] @ lut[b[:, sl]].T, atol=2e-5, rtol=1e-5)
 
 
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+@pytest.mark.parametrize("kind", ["bf16", "fp8"])
+def test_grouped_gemm_unequal_and_empty_experts(target, kind):
+    from kernels import build_gemm_v5_grouped, gemm_v5_grouped_plan
+    from mica.emu import bf16_bits
+
+    cfg = GemmV5Config(tile_m=64, tile_n=64, input_dtype=kind, target=target)
+    n, k = 128, 128
+    plan = gemm_v5_grouped_plan([1, 0, 65, 4], n, k, cfg)
+    assert plan["row_offsets"] == [0, 64, 64, 192, 256]
+    assert plan["tile_experts"] == [0, 2, 2, 3]
+    rng = np.random.default_rng(80)
+    m = plan["row_offsets"][-1]
+
+    def data(shape):
+        if kind == "bf16":
+            x = rng.integers(-2, 3, shape).astype(np.float32)
+            return bf16_bits(x), x
+        x = rng.integers(32, 57, shape, dtype=np.uint8)
+        decode = _decode_e4m3_fnuz if target == "gfx942" else _decode_e4m3_ocp
+        return x, np.array([decode(i) for i in range(256)], np.float32)[x]
+
+    a, af = data((m, k))
+    b, bf = data((4, n, k))
+    ids = np.array(plan["tile_experts"], np.uint32)
+    args = (a, b, np.full((m, n), np.nan, np.float32), ids, m, n, 2, a.strides[0])
+    got = _execute(build_gemm_v5_grouped(cfg), plan["grid"], args)[2]
+    for i, expert in enumerate(ids):
+        rows = slice(i * 64, (i + 1) * 64)
+        np.testing.assert_allclose(got[rows], af[rows] @ bf[expert].T, rtol=1e-5, atol=1e-5)
+    with pytest.raises(ValueError, match="group_sizes"):
+        gemm_v5_grouped_plan([0, 0], n, k, cfg)
+
+
 @pytest.mark.parametrize("steps,db,sk", [(1, True, 1), (2, True, 1), (3, False, 1), (3, True, 2)])
 def test_tiled_mxfp4(steps, db, sk):
     from tests.test_llm_kernels import _decode_e2m1
