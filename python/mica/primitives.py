@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Callable
 
 from mica.dsl import Builder, LdsRegion, Val
+from mica.tile import BufferView, LdsTile
 
 
 def _s_const(b: Builder, value: int) -> Val | int:
@@ -324,7 +325,9 @@ def wg_reduce_max(b: Builder, val: Val, *, use_dpp: bool = False, name: str | No
 
 
 __all__ = [
+    "BufferView",
     "DoubleBufferPipeline",
+    "LdsTile",
     "wave_reduce_max",
     "wave_reduce_max_dpp",
     "wave_reduce_sum",

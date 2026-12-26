@@ -12,7 +12,9 @@ from mica.dsl import Args, Builder, KernelDef, LaneCond, LdsRegion, ScalarCond, 
 from mica.layout import BankConflictReport, Layout, Swizzle, SwizzledLayout, analyze_lds_banks
 from mica.ops import O, OpCall
 from mica.primitives import (
+    BufferView,
     DoubleBufferPipeline,
+    LdsTile,
     wave_reduce_max,
     wave_reduce_max_dpp,
     wave_reduce_sum,
@@ -76,6 +78,7 @@ def __getattr__(name: str) -> Any:
 __all__ = [
     "Args",
     "BankConflictReport",
+    "BufferView",
     "Builder",
     "CompileError",
     "CompiledKernel",
@@ -84,6 +87,7 @@ __all__ = [
     "LaneCond",
     "Layout",
     "LdsRegion",
+    "LdsTile",
     "O",
     "OpCall",
     "RooflinePoint",
