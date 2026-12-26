@@ -120,10 +120,22 @@ fn check_ir_lds_races(snap: &Snapshot, diags: &mut Vec<Diag>) {
                 continue;
             }
             if let Some(other) = &prev.lds_access {
-                if other.region == acc.region
-                    && (acc.is_write || other.is_write)
-                    && ranges_may_overlap(acc.byte_range, other.byte_range)
-                {
+                let overlap = match (acc.abs_range, other.abs_range) {
+                    (Some((a0, a1)), Some((b0, b1))) => a0 < b1 && b0 < a1,
+                    _ => {
+                        other.region == acc.region
+                            && ranges_may_overlap(acc.byte_range, other.byte_range)
+                    }
+                };
+                if (acc.is_write || other.is_write) && overlap {
+                    let detail = if other.region == acc.region {
+                        format!("on region '{}'", acc.region)
+                    } else {
+                        format!(
+                            "between overlapping LDS union regions '{}' and '{}'",
+                            acc.region, other.region
+                        )
+                    };
                     diags.push(Diag {
                         severity: Severity::Error,
                         kind: DiagKind::LdsRace,
@@ -132,8 +144,7 @@ fn check_ir_lds_races(snap: &Snapshot, diags: &mut Vec<Diag>) {
                         line: ins.source_line.map(|l| l as usize),
                         instr_text: ins.render(&prog.values).trim().to_owned(),
                         message: format!(
-                            "potential cross-wavefront LDS race on region '{}' with instr {prev_idx} on a path without s_barrier",
-                            acc.region
+                            "potential cross-wavefront LDS race {detail} with instr {prev_idx} on a path without s_barrier"
                         ),
                     });
                     break;
@@ -570,6 +581,128 @@ mod tests {
         assert!(
             diags_s.iter().any(|d| d.kind == DiagKind::AddrOverflow32),
             "s_lshl_b32 must propagate taint and prevent false pairing when low product is not consumed"
+        );
+    }
+
+    #[test]
+    fn catches_overlapping_lds_union_arms_and_allows_barrier_or_disjoint() {
+        use mica_ir::{Instr, LdsAccess, Program};
+
+        let make_prog = |with_barrier: bool, second_abs: (u32, u32)| -> Program {
+            let mut instrs = vec![Instr {
+                mnemonic: "ds_write_b32".to_owned(),
+                dsts: vec![],
+                srcs: vec![
+                    Operand::Phys {
+                        file: RegFile::V,
+                        start: 0,
+                        count: 1,
+                    },
+                    Operand::Phys {
+                        file: RegFile::V,
+                        start: 1,
+                        count: 1,
+                    },
+                ],
+                mods: vec![],
+                label: None,
+                wait_directive: None,
+                store_order: false,
+                lds_access: Some(LdsAccess {
+                    region: "arm_a".to_owned(),
+                    is_write: true,
+                    byte_range: Some((0, 512)),
+                    abs_range: Some((0, 512)),
+                }),
+                comment: None,
+                source_line: Some(1),
+            }];
+            if with_barrier {
+                instrs.push(Instr {
+                    mnemonic: "s_barrier".to_owned(),
+                    dsts: vec![],
+                    srcs: vec![],
+                    mods: vec![],
+                    label: None,
+                    wait_directive: None,
+                    store_order: false,
+                    lds_access: None,
+                    comment: None,
+                    source_line: Some(2),
+                });
+            }
+            instrs.push(Instr {
+                mnemonic: "ds_read_b32".to_owned(),
+                dsts: vec![Operand::Phys {
+                    file: RegFile::V,
+                    start: 2,
+                    count: 1,
+                }],
+                srcs: vec![Operand::Phys {
+                    file: RegFile::V,
+                    start: 0,
+                    count: 1,
+                }],
+                mods: vec![],
+                label: None,
+                wait_directive: None,
+                store_order: false,
+                lds_access: Some(LdsAccess {
+                    region: "arm_b".to_owned(),
+                    is_write: false,
+                    byte_range: Some((0, 512)),
+                    abs_range: Some(second_abs),
+                }),
+                comment: None,
+                source_line: Some(3),
+            });
+            instrs.push(Instr {
+                mnemonic: "s_endpgm".to_owned(),
+                dsts: vec![],
+                srcs: vec![],
+                mods: vec![],
+                label: None,
+                wait_directive: None,
+                store_order: false,
+                lds_access: None,
+                comment: None,
+                source_line: Some(4),
+            });
+            Program {
+                name: "union_race".to_owned(),
+                target: Target::Gfx942,
+                wgsize: 128,
+                lds_bytes: 1024,
+                args: vec![],
+                values: vec![],
+                instrs,
+                user_sgpr_count: 2,
+                workgroup_ids: [true, false, false],
+            }
+        };
+
+        // Overlapping physical byte range across distinct union arms without barrier -> LdsRace.
+        let snap_race = Snapshot::build(make_prog(false, (256, 768))).unwrap();
+        let diags_race = audit_program(&snap_race, StaticAuditOptions::default());
+        assert!(
+            diags_race.iter().any(|d| d.kind == DiagKind::LdsRace),
+            "overlapping union arms without s_barrier must trigger LdsRace, got {diags_race:?}"
+        );
+
+        // Same overlapping union arms separated by s_barrier -> clean.
+        let snap_bar = Snapshot::build(make_prog(true, (256, 768))).unwrap();
+        let diags_bar = audit_program(&snap_bar, StaticAuditOptions::default());
+        assert!(
+            !diags_bar.iter().any(|d| d.kind == DiagKind::LdsRace),
+            "s_barrier must separate LDS union epochs, got {diags_bar:?}"
+        );
+
+        // Disjoint physical byte ranges without barrier -> clean.
+        let snap_disjoint = Snapshot::build(make_prog(false, (512, 1024))).unwrap();
+        let diags_disjoint = audit_program(&snap_disjoint, StaticAuditOptions::default());
+        assert!(
+            !diags_disjoint.iter().any(|d| d.kind == DiagKind::LdsRace),
+            "disjoint physical LDS ranges must not trigger LdsRace, got {diags_disjoint:?}"
         );
     }
 }

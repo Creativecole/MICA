@@ -2,10 +2,22 @@
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import Callable, Sequence
 
+from mica.atoms import (
+    CooperativeCopy2D,
+    CopyCoords,
+    MFMAAtom,
+    MFMA_16X16X16_BF16,
+    MFMA_16X16X32_BF16,
+    MFMA_16X16X32_FP8,
+    MFMA_16X16X128_FP4,
+    MFMA_32X32X8_BF16,
+    MFMA_32X32X16_BF16,
+    MfmaCoords,
+)
 from mica.dsl import Builder, LdsRegion, Val
-from mica.tile import BufferView, LdsTile
+from mica.tile import AddrExpr, BufferView, LdsPointer, LdsTile
 
 
 def _s_const(b: Builder, value: int) -> Val | int:
@@ -324,10 +336,42 @@ def wg_reduce_max(b: Builder, val: Val, *, use_dpp: bool = False, name: str | No
     return _wg_reduce_f32(b, val, "v_max_f32", use_dpp=use_dpp, name=name)
 
 
+def interleave(
+    primary: Sequence[Callable[[], None]],
+    secondary: Sequence[Callable[[], None]],
+) -> None:
+    """Evenly interleave `secondary` emitter thunks across `primary` (e.g. loads across MFMAs)."""
+    n_p, n_s = len(primary), len(secondary)
+    if n_p == 0:
+        for fn in secondary:
+            fn()
+        return
+    s_idx = 0
+    for p_idx, p_fn in enumerate(primary):
+        target = ((p_idx + 1) * n_s + n_p - 1) // n_p
+        p_fn()
+        while s_idx < target:
+            secondary[s_idx]()
+            s_idx += 1
+
+
 __all__ = [
+    "AddrExpr",
     "BufferView",
+    "CooperativeCopy2D",
+    "CopyCoords",
     "DoubleBufferPipeline",
+    "LdsPointer",
     "LdsTile",
+    "MFMAAtom",
+    "MFMA_16X16X16_BF16",
+    "MFMA_16X16X32_BF16",
+    "MFMA_16X16X32_FP8",
+    "MFMA_16X16X128_FP4",
+    "MFMA_32X32X8_BF16",
+    "MFMA_32X32X16_BF16",
+    "MfmaCoords",
+    "interleave",
     "wave_reduce_max",
     "wave_reduce_max_dpp",
     "wave_reduce_sum",

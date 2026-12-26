@@ -51,6 +51,9 @@ pub struct LdsAccess {
     pub is_write: bool,
     /// Optional byte offset range `(start, end_exclusive)` within the region.
     pub byte_range: Option<(u32, u32)>,
+    /// Optional absolute LDS byte interval `(start, end_exclusive)` for union overlap checking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abs_range: Option<(u32, u32)>,
 }
 
 /// One immutable IR row: either a label, a wait directive, or a machine instruction.

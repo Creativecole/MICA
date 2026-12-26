@@ -15,7 +15,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
 
-from mica import _dsl_values
+from mica import _control_flow, _dsl_values
+from mica._control_flow import LoopHandle
 from mica._dsl_values import (
     Args,
     ArgSpec,
@@ -42,13 +43,14 @@ __all__ = [
     "KernelDef",
     "LaneCond",
     "LdsRegion",
+    "LoopHandle",
     "ScalarCond",
     "Val",
     "ValSlice",
     "cdiv",
 ]
 
-_DSL_INTERNAL_FILES = frozenset({__file__, _dsl_values.__file__})
+_DSL_INTERNAL_FILES = frozenset({__file__, _dsl_values.__file__, _control_flow.__file__})
 
 
 def _caller_line() -> int | None:
@@ -139,6 +141,9 @@ class Builder:
         self._instrs: list[dict[str, Any]] = []
         self._lds_cursor = 0
         self._lds_regions: dict[str, LdsRegion] = {}
+        self._lds_scopes: list[dict[str, Any]] = []
+        self._open_if: list[Any] = [None]
+        self._settling_if = False
         self._label_seq = 0
         self._tmp_seq = 0
         self.V = _RegFactory(self, "V")
@@ -215,19 +220,17 @@ class Builder:
         """Allocates a 4-aligned 4-SGPR buffer resource descriptor."""
         return self._alloc(name, "S", dwords=4, align=4)
 
+    def lds_union(self, *, align: int = 16):
+        """Scoped LDS union: arms share the same base offset; overlap without barrier is rejected."""
+        return _control_flow.lds_union_ctx(self, align=align)
+
+    def lds_struct(self, *, align: int = 16):
+        """Scoped sequential LDS group (opens a fresh arm when nested inside `lds_union`)."""
+        return _control_flow.lds_struct_ctx(self, align=align)
+
     def alloc_lds(self, name: str, size_bytes: int, align: int = 16) -> LdsRegion:
         """Reserves a static named LDS buffer region."""
-        if name in self._lds_regions:
-            raise ValueError(f"duplicate LDS region '{name}'")
-        if size_bytes <= 0:
-            raise ValueError(f"LDS region '{name}' size_bytes must be positive, got {size_bytes}")
-        if align <= 0 or (align & (align - 1)) != 0:
-            raise ValueError(f"LDS region '{name}' align must be a positive power of two, got {align}")
-        off = ((self._lds_cursor + align - 1) // align) * align
-        reg = LdsRegion(name=name, offset=off, size=size_bytes)
-        self._lds_regions[name] = reg
-        self._lds_cursor = off + size_bytes
-        return reg
+        return _control_flow.alloc_lds_scoped(self, name, size_bytes, align=align)
 
     def load_arg(self, arg_name: str, dst: Val | None = None) -> Val:
         """Emits an `s_load_dword` / `s_load_dwordx2` from the kernarg pointer for `arg_name`."""
@@ -279,6 +282,7 @@ class Builder:
         store_order: bool = False,
     ) -> None:
         """Appends one explicit instruction (or typed `OpCall`) to the kernel stream."""
+        _control_flow.settle_if_chain(self)
         if not isinstance(mnemonic, str):
             op = mnemonic
             mnemonic = op.mnemonic
@@ -305,6 +309,7 @@ class Builder:
 
     def label(self, name: str | None = None) -> str:
         """Defines a control-flow label at the current instruction position."""
+        _control_flow.settle_if_chain(self)
         if name is None:
             name = f".Lbb_{self._label_seq}"
             self._label_seq += 1
@@ -326,6 +331,7 @@ class Builder:
 
     def wait(self, *vals: Val) -> None:
         """Emits a high-level wait directive lowered to minimal exact `s_waitcnt` by Rust."""
+        _control_flow.settle_if_chain(self)
         self._instrs.append(
             {
                 "mnemonic": "__wait__",
@@ -343,6 +349,7 @@ class Builder:
 
     def wait_lds(self, region: LdsRegion) -> None:
         """Waits until all outstanding VMEM-to-LDS DMAs / DS writes targeting `region` complete."""
+        _control_flow.settle_if_chain(self)
         self._instrs.append(
             {
                 "mnemonic": "__wait__",
@@ -360,6 +367,7 @@ class Builder:
 
     def wait_queue(self, counter: str, count: int = 0) -> None:
         """Emits an explicit `s_waitcnt <counter>(<count>)` directive."""
+        _control_flow.settle_if_chain(self)
         self._instrs.append(
             {
                 "mnemonic": "__wait__",
@@ -526,6 +534,7 @@ class Builder:
         """Masks EXEC to lanes satisfying `cond` and restores EXEC on exit."""
         if not isinstance(cond, LaneCond):
             raise TypeError(f"b.lanes() requires a LaneCond, got {type(cond).__name__}")
+        _control_flow.settle_if_chain(self)
         saved = self._tmp("S", dtype="b64", dwords=2)
         self._emit_vcmp(cond)
         self.emit("s_and_saveexec_b64", dsts=[saved], srcs=["vcc"])
@@ -534,26 +543,66 @@ class Builder:
             end_lbl = f".Llanes_end_{self._label_seq}"
             self._label_seq += 1
             self.emit("s_cbranch_execz", srcs=[end_lbl])
-        yield saved
+        self._open_if.append(None)
+        try:
+            yield saved
+        finally:
+            _control_flow.settle_if_chain(self)
+            self._open_if.pop()
         if end_lbl is not None:
             self.label(end_lbl)
         self.emit("s_mov_b64", dsts=["exec"], srcs=[saved])
+
+    def when(self, cond: ScalarCond | Callable[[], ScalarCond], *, name: str = "when"):
+        """Structured scalar `when` / `elif_` / `otherwise` conditional branch."""
+        return _control_flow.when_ctx(self, cond, name=name)
+
+    def elif_(self, cond: ScalarCond | Callable[[], ScalarCond]):
+        """Adds an `elif` arm to an immediately preceding `b.when()` or `b.elif_()`."""
+        return _control_flow.elif_ctx(self, cond)
+
+    def otherwise(self):
+        """Adds the `else` arm to an immediately preceding `b.when()` or `b.elif_()`."""
+        return _control_flow.otherwise_ctx(self)
+
+    def for_range(
+        self,
+        count: Val | int,
+        *,
+        start: Val | int = 0,
+        step: Val | int = 1,
+        skip_zero: bool = True,
+        name: str = "for",
+    ):
+        """Counted scalar loop yielding a `LoopHandle` with `i`, `break_when`, and `continue_when`."""
+        return _control_flow.for_range_ctx(self, count, start=start, step=step, skip_zero=skip_zero, name=name)
+
+    def exit_when(self, cond: ScalarCond, label: str = ".L_exit") -> None:
+        """Branches to `label` when uniform `ScalarCond` evaluates true."""
+        _control_flow.exit_when_emit(self, cond, label=label)
 
     @contextmanager
     def if_scc(self, cond: ScalarCond) -> Iterator[None]:
         """Runs the body only when uniform `ScalarCond` evaluates true."""
         if not isinstance(cond, ScalarCond):
             raise TypeError(f"b.if_scc() requires a ScalarCond, got {type(cond).__name__}")
+        _control_flow.settle_if_chain(self)
         end_lbl = f".Lif_end_{self._label_seq}"
         self._label_seq += 1
         self._emit_scmp(cond)
         self.emit("s_cbranch_scc0", srcs=[end_lbl])
-        yield
+        self._open_if.append(None)
+        try:
+            yield
+        finally:
+            _control_flow.settle_if_chain(self)
+            self._open_if.pop()
         self.label(end_lbl)
 
     @contextmanager
     def loop(self, count: Val | int, *, skip_zero: bool = True) -> Iterator[Val]:
         """Counted scalar loop decrementing `ctr` down to zero."""
+        _control_flow.settle_if_chain(self)
         ctr = self._tmp("S", dtype="u32")
         self.emit("s_mov_b32", dsts=[ctr], srcs=[count])
         head_lbl = f".Lloop_{self._label_seq}"
@@ -564,7 +613,12 @@ class Builder:
             self.emit("s_cmp_eq_u32", srcs=[ctr, 0])
             self.emit("s_cbranch_scc1", srcs=[end_lbl])
         self.label(head_lbl)
-        yield ctr
+        self._open_if.append(None)
+        try:
+            yield ctr
+        finally:
+            _control_flow.settle_if_chain(self)
+            self._open_if.pop()
         self.emit("s_sub_u32", dsts=[ctr], srcs=[ctr, 1])
         self.emit("s_cmp_lg_u32", srcs=[ctr, 0])
         self.emit("s_cbranch_scc1", srcs=[head_lbl])
@@ -584,6 +638,7 @@ class Builder:
             raise ValueError(f"countdown_loop step must be a positive int, got {step!r}")
         if isinstance(count, bool):
             raise TypeError("countdown_loop count cannot be bool")
+        _control_flow.settle_if_chain(self)
         ctr = self._tmp("S", dtype="u32")
         seq = self._label_seq
         self._label_seq += 1
@@ -593,7 +648,12 @@ class Builder:
         if skip_zero:
             self.emit("s_cbranch_scc1", srcs=[end_lbl])
         self.label(head_lbl)
-        yield ctr
+        self._open_if.append(None)
+        try:
+            yield ctr
+        finally:
+            _control_flow.settle_if_chain(self)
+            self._open_if.pop()
         self.emit("s_sub_u32", dsts=[ctr], srcs=[ctr, step])
         self.emit("s_cbranch_scc0", srcs=[head_lbl])
         if skip_zero:
@@ -766,6 +826,7 @@ class Builder:
 
     def to_ir_dict(self) -> dict[str, Any]:
         """Serializes this builder's program into the `mica_ir::Program` JSON schema."""
+        _control_flow.settle_all_if_chains(self)
         target_variant = "Gfx942" if self.target.lower() == "gfx942" else "Gfx950"
         return {
             "name": self.name,

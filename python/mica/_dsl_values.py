@@ -420,13 +420,31 @@ class LdsRegion:
     offset: int
     size: int
 
+    def _abs_range(self, byte_range: tuple[int, int] | None) -> list[int]:
+        if byte_range is None:
+            return [self.offset, self.offset + self.size]
+        lo, hi = byte_range
+        if lo < 0 or hi <= lo or hi > self.size:
+            raise ValueError(f"LDS byte_range {(lo, hi)} out of bounds for region '{self.name}' (size {self.size})")
+        return [self.offset + lo, self.offset + hi]
+
     def write(self, byte_range: tuple[int, int] | None = None) -> dict[str, Any]:
         """Produces an LDS write access annotation for an instruction."""
-        return {"region": self.name, "is_write": True, "byte_range": list(byte_range) if byte_range else None}
+        return {
+            "region": self.name,
+            "is_write": True,
+            "byte_range": list(byte_range) if byte_range else None,
+            "abs_range": self._abs_range(byte_range),
+        }
 
     def read(self, byte_range: tuple[int, int] | None = None) -> dict[str, Any]:
         """Produces an LDS read access annotation for an instruction."""
-        return {"region": self.name, "is_write": False, "byte_range": list(byte_range) if byte_range else None}
+        return {
+            "region": self.name,
+            "is_write": False,
+            "byte_range": list(byte_range) if byte_range else None,
+            "abs_range": self._abs_range(byte_range),
+        }
 
 
 def _to_operand(x: Any) -> dict[str, Any]:

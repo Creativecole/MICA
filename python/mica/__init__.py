@@ -8,13 +8,26 @@ from typing import Any
 
 from mica.binary import benchmark_binary, verify_equivalence
 from mica.compiler import CompileError, CompiledKernel, compile
-from mica.dsl import Args, Builder, KernelDef, LaneCond, LdsRegion, ScalarCond, Val, cdiv
+from mica.dsl import Args, Builder, KernelDef, LaneCond, LdsRegion, LoopHandle, ScalarCond, Val, cdiv
 from mica.layout import BankConflictReport, Layout, Swizzle, SwizzledLayout, analyze_lds_banks
 from mica.ops import O, OpCall
 from mica.primitives import (
+    AddrExpr,
     BufferView,
+    CooperativeCopy2D,
+    CopyCoords,
     DoubleBufferPipeline,
+    LdsPointer,
     LdsTile,
+    MFMAAtom,
+    MFMA_16X16X16_BF16,
+    MFMA_16X16X32_BF16,
+    MFMA_16X16X32_FP8,
+    MFMA_16X16X128_FP4,
+    MFMA_32X32X8_BF16,
+    MFMA_32X32X16_BF16,
+    MfmaCoords,
+    interleave,
     wave_reduce_max,
     wave_reduce_max_dpp,
     wave_reduce_sum,
@@ -77,18 +90,31 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "AddrExpr",
     "Args",
     "BankConflictReport",
     "BufferView",
     "Builder",
     "CompileError",
     "CompiledKernel",
+    "CooperativeCopy2D",
+    "CopyCoords",
     "DoubleBufferPipeline",
     "KernelDef",
     "LaneCond",
     "Layout",
+    "LdsPointer",
     "LdsRegion",
     "LdsTile",
+    "LoopHandle",
+    "MFMAAtom",
+    "MFMA_16X16X16_BF16",
+    "MFMA_16X16X32_BF16",
+    "MFMA_16X16X32_FP8",
+    "MFMA_16X16X128_FP4",
+    "MFMA_32X32X8_BF16",
+    "MFMA_32X32X16_BF16",
+    "MfmaCoords",
     "O",
     "OpCall",
     "RooflinePoint",
@@ -99,6 +125,7 @@ __all__ = [
     "WaitOptResult",
     "autotune_kernel",
     "gemm_config_space",
+    "interleave",
     "wave_reduce_max",
     "wave_reduce_max_dpp",
     "wave_reduce_sum",

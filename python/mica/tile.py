@@ -7,6 +7,8 @@ hidden barriers, implicit reordering, or implicit register spills.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from mica.dsl import Builder, LdsRegion, Val, ValSlice
 from mica.layout import Layout, Swizzle, SwizzledLayout
 from mica.ops import O
@@ -14,6 +16,97 @@ from mica.ops import O
 
 def _is_pow2(n: int) -> bool:
     return n > 0 and (n & (n - 1)) == 0
+
+
+def _split_hw_offset(b: Builder, vaddr: Val, const_offset: int, max_imm: int) -> tuple[Val, int]:
+    """Fold `const_offset` into hardware immediate `[0, max_imm]`, spilling overflow into `v_add_u32`."""
+    if const_offset < 0:
+        raise ValueError(f"effective byte offset must be non-negative, got {const_offset}")
+    if const_offset <= max_imm:
+        return vaddr, const_offset
+    rem = const_offset & max_imm
+    hi = const_offset - rem
+    return _v_op(b, "v_add_u32", hi, vaddr), rem
+
+
+def _swizzle_period(sw: Swizzle) -> int:
+    return 1 << max(sw.shift + sw.bits, sw.base + sw.bits)
+
+
+@dataclass(frozen=True)
+class AddrExpr:
+    """Lazy VGPR byte-address expression `base + const_offset` for hardware `offset:` folding."""
+
+    b: Builder
+    base: Val
+    const_offset: int = 0
+
+    def __add__(self, delta: int | Val) -> AddrExpr:
+        if isinstance(delta, bool):
+            raise TypeError("AddrExpr offset cannot be bool")
+        if isinstance(delta, int):
+            return AddrExpr(self.b, self.base, self.const_offset + delta)
+        if isinstance(delta, Val):
+            return AddrExpr(self.b, _v_op(self.b, "v_add_u32", delta, self.base), self.const_offset)
+        return NotImplemented
+
+    def __radd__(self, delta: int) -> AddrExpr:
+        if isinstance(delta, bool):
+            raise TypeError("AddrExpr offset cannot be bool")
+        if isinstance(delta, int):
+            return AddrExpr(self.b, self.base, self.const_offset + delta)
+        return NotImplemented
+
+    def __sub__(self, delta: int) -> AddrExpr:
+        if isinstance(delta, bool):
+            raise TypeError("AddrExpr offset cannot be bool")
+        if isinstance(delta, int):
+            return AddrExpr(self.b, self.base, self.const_offset - delta)
+        return NotImplemented
+
+    def materialize(self, *, name: str | None = None) -> Val:
+        """Emit an explicit VGPR value for `base + const_offset`."""
+        if self.const_offset == 0:
+            if name is None:
+                return self.base
+            return _v_op(self.b, "v_mov_b32", self.base, name=name)
+        return _v_op(self.b, "v_add_u32", self.const_offset, self.base, name=name)
+
+
+@dataclass(frozen=True)
+class LdsPointer:
+    """Lazy stage-relative LDS pointer with constant `(dr, dc_bytes)` folding into `ds_* offset:`."""
+
+    tile: LdsTile
+    base: Val
+    stage: int = 0
+    const_offset: int = 0
+
+    def at(self, dr: int = 0, dc_bytes: int = 0) -> LdsPointer:
+        """Advance pointer by `(dr, dc_bytes)` with zero emitted ALU when swizzle-safe."""
+        if isinstance(dr, bool) or isinstance(dc_bytes, bool):
+            raise TypeError("LdsPointer.at offsets cannot be bool")
+        delta = dr * self.tile.row_stride + dc_bytes
+        sw = self.tile.swizzle
+        if sw is not None and delta != 0:
+            period = _swizzle_period(sw)
+            if delta % period != 0:
+                raise ValueError(
+                    f"LdsPointer.at({dr}, {dc_bytes}) byte delta {delta} crosses swizzle {sw} "
+                    f"(must be a multiple of {period}); recompute tile.addr(...)"
+                )
+        new_off = self.const_offset + delta
+        if new_off < 0:
+            raise ValueError(f"LdsPointer byte offset must be non-negative, got {new_off}")
+        return LdsPointer(self.tile, self.base, stage=self.stage, const_offset=new_off)
+
+    def __add__(self, delta: int) -> LdsPointer:
+        if isinstance(delta, bool) or not isinstance(delta, int):
+            return NotImplemented
+        return self.at(0, delta)
+
+    def with_stage(self, stage: int) -> LdsPointer:
+        return LdsPointer(self.tile, self.base, stage=stage, const_offset=self.const_offset)
 
 
 def _v_op(b: Builder, op: str, *srcs: Val | ValSlice | int, name: str | None = None) -> Val:
@@ -171,24 +264,48 @@ class BufferView:
         """Compute explicit 32-bit VGPR byte offset `row * row_stride_bytes + col_bytes`."""
         return _v_row_col_addr(self._b, row, self.row_stride_bytes, col_bytes, name=name)
 
+    def addr_expr(
+        self,
+        row: Val | int,
+        col_bytes: Val | int = 0,
+        *,
+        const_offset: int = 0,
+        name: str | None = None,
+    ) -> AddrExpr:
+        """Build a lazy [`AddrExpr`] that folds constant byte deltas into MUBUF `offset:`."""
+        if isinstance(col_bytes, int) and not isinstance(col_bytes, bool) and col_bytes >= 0:
+            if isinstance(row, int) and isinstance(self.row_stride_bytes, int):
+                base = _v_op(self._b, "v_mov_b32", 0, name=name)
+                return AddrExpr(self._b, base, row * self.row_stride_bytes + col_bytes + const_offset)
+            base = _v_row_col_addr(self._b, row, self.row_stride_bytes, 0, name=name)
+            return AddrExpr(self._b, base, col_bytes + const_offset)
+        base = _v_row_col_addr(self._b, row, self.row_stride_bytes, col_bytes, name=name)
+        return AddrExpr(self._b, base, const_offset)
+
+    def _resolve_vaddr(self, vaddr: Val | AddrExpr, offset: int) -> tuple[Val, int]:
+        if isinstance(vaddr, AddrExpr):
+            return _split_hw_offset(self._b, vaddr.base, vaddr.const_offset + offset, 0xFFF)
+        return _split_hw_offset(self._b, vaddr, offset, 0xFFF)
+
     def load(
         self,
         dst: Val | ValSlice,
-        vaddr: Val,
+        vaddr: Val | AddrExpr,
         *,
         dwords: int = 4,
         offset: int = 0,
         soffset: Val | int = 0,
         comment: str | None = None,
     ) -> None:
-        """Emit an explicit `buffer_load_*` using a precomputed VGPR byte address."""
+        """Emit an explicit `buffer_load_*` using a VGPR or lazy [`AddrExpr`] byte address."""
+        eff_vaddr, eff_offset = self._resolve_vaddr(vaddr, offset)
         self._b.emit(
             O.buffer_load(
                 dst,
-                vaddr,
+                eff_vaddr,
                 self.rsrc,
                 dwords=dwords,
-                offset=offset,
+                offset=eff_offset,
                 soffset=soffset,
                 comment=comment,
             )
@@ -197,21 +314,22 @@ class BufferView:
     def store(
         self,
         src: Val | ValSlice,
-        vaddr: Val,
+        vaddr: Val | AddrExpr,
         *,
         dwords: int = 4,
         offset: int = 0,
         soffset: Val | int = 0,
         comment: str | None = None,
     ) -> None:
-        """Emit an explicit `buffer_store_*` using a precomputed VGPR byte address."""
+        """Emit an explicit `buffer_store_*` using a VGPR or lazy [`AddrExpr`] byte address."""
+        eff_vaddr, eff_offset = self._resolve_vaddr(vaddr, offset)
         self._b.emit(
             O.buffer_store(
                 src,
-                vaddr,
+                eff_vaddr,
                 self.rsrc,
                 dwords=dwords,
-                offset=offset,
+                offset=eff_offset,
                 soffset=soffset,
                 comment=comment,
             )
@@ -301,10 +419,14 @@ class LdsTile:
         else:
             self.stage_bytes = rows * self.row_stride
 
-        self._regions = tuple(
-            b.alloc_lds(f"{name}_s{i}" if stages > 1 else name, self.stage_bytes, align=align)
-            for i in range(stages)
-        )
+        if stages > 1:
+            with b.lds_struct(align=align):
+                self._regions = tuple(
+                    b.alloc_lds(f"{name}_s{i}", self.stage_bytes, align=align)
+                    for i in range(stages)
+                )
+        else:
+            self._regions = (b.alloc_lds(name, self.stage_bytes, align=align),)
 
     @property
     def regions(self) -> tuple[LdsRegion, ...]:
@@ -327,34 +449,73 @@ class LdsTile:
         term = masked if sw.base == 0 else _v_op(self._b, "v_lshlrev_b32", sw.base, masked)
         return _v_op(self._b, "v_xor_b32", raw, term, name=name)
 
-    def _ds_addr(self, vaddr: Val, offset: int) -> tuple[Val, int]:
-        # DS has a 16-bit byte immediate even on targets with larger LDS.
-        if offset > 0xFFFF:
-            vaddr = _v_op(self._b, "v_add_u32", offset & ~0xFFFF, vaddr)
-            offset &= 0xFFFF
-        return vaddr, offset
+    def pointer(
+        self,
+        row: Val | int,
+        col_bytes: Val | int = 0,
+        *,
+        stage: int = 0,
+        const_offset: int = 0,
+        name: str | None = None,
+    ) -> LdsPointer:
+        """Build a lazy [`LdsPointer`] for `stage` supporting constant `.at(dr, dc_bytes)` folding."""
+        if (
+            self.swizzle is None
+            and isinstance(col_bytes, int)
+            and not isinstance(col_bytes, bool)
+            and col_bytes >= 0
+        ):
+            base = self.addr(row, 0, name=name)
+            return LdsPointer(self, base, stage=stage, const_offset=col_bytes + const_offset)
+        base = self.addr(row, col_bytes, name=name)
+        return LdsPointer(self, base, stage=stage, const_offset=const_offset)
+
+    def _resolve_ds(
+        self,
+        vaddr: Val | AddrExpr | LdsPointer,
+        stage: int | None,
+        offset: int,
+    ) -> tuple[LdsRegion, Val, int]:
+        if isinstance(vaddr, LdsPointer):
+            if vaddr.tile is not self:
+                raise ValueError(
+                    f"LdsPointer belongs to tile {vaddr.tile.name!r}, not {self.name!r}"
+                )
+            eff_stage = vaddr.stage if stage is None else stage
+            base = vaddr.base
+            extra = vaddr.const_offset
+        elif isinstance(vaddr, AddrExpr):
+            eff_stage = 0 if stage is None else stage
+            base = vaddr.base
+            extra = vaddr.const_offset
+        else:
+            eff_stage = 0 if stage is None else stage
+            base = vaddr
+            extra = 0
+        reg = self.region(eff_stage)
+        eff_vaddr, eff_offset = _split_hw_offset(self._b, base, reg.offset + extra + offset, 0xFFFF)
+        return reg, eff_vaddr, eff_offset
 
     def write(
         self,
-        vaddr: Val,
+        vaddr: Val | AddrExpr | LdsPointer,
         src: Val | ValSlice,
         *,
-        stage: int = 0,
+        stage: int | None = None,
         bytes_width: int = 8,
         offset: int = 0,
         byte_range: tuple[int, int] | None = None,
         comment: str | None = None,
     ) -> None:
-        """Emit `ds_write_*` targeting `stage`, automatically adding `region.offset`."""
-        reg = self.region(stage)
-        vaddr, offset = self._ds_addr(vaddr, reg.offset + offset)
+        """Emit `ds_write_*` targeting `stage`, automatically folding `region.offset` and lazy offsets."""
+        reg, eff_vaddr, eff_offset = self._resolve_ds(vaddr, stage, offset)
         self._b.emit(
             O.ds_write(
-                vaddr,
+                eff_vaddr,
                 src,
                 reg,
                 bytes_width=bytes_width,
-                offset=offset,
+                offset=eff_offset,
                 byte_range=byte_range,
                 comment=comment,
             )
@@ -363,24 +524,23 @@ class LdsTile:
     def read(
         self,
         dst: Val | ValSlice,
-        vaddr: Val,
+        vaddr: Val | AddrExpr | LdsPointer,
         *,
-        stage: int = 0,
+        stage: int | None = None,
         bytes_width: int = 8,
         offset: int = 0,
         byte_range: tuple[int, int] | None = None,
         comment: str | None = None,
     ) -> None:
-        """Emit `ds_read_*` targeting `stage`, automatically adding `region.offset`."""
-        reg = self.region(stage)
-        vaddr, offset = self._ds_addr(vaddr, reg.offset + offset)
+        """Emit `ds_read_*` targeting `stage`, automatically folding `region.offset` and lazy offsets."""
+        reg, eff_vaddr, eff_offset = self._resolve_ds(vaddr, stage, offset)
         self._b.emit(
             O.ds_read(
                 dst,
-                vaddr,
+                eff_vaddr,
                 reg,
                 bytes_width=bytes_width,
-                offset=offset,
+                offset=eff_offset,
                 byte_range=byte_range,
                 comment=comment,
             )
@@ -437,4 +597,4 @@ class LdsTile:
         return vaddr
 
 
-__all__ = ["BufferView", "LdsTile"]
+__all__ = ["AddrExpr", "BufferView", "LdsPointer", "LdsTile"]

@@ -95,6 +95,7 @@ fn sample_dma_mfma_program(target: Target, include_barrier: bool) -> Program {
         region: "tile_a".into(),
         is_write: true,
         byte_range: Some((0, 4096)),
+        abs_range: Some((0, 4096)),
     });
 
     let mut ds_a = Instr::op(
@@ -107,6 +108,7 @@ fn sample_dma_mfma_program(target: Target, include_barrier: bool) -> Program {
         region: "tile_a".into(),
         is_write: false,
         byte_range: Some((0, 2048)),
+        abs_range: Some((0, 2048)),
     });
 
     let mut ds_b = Instr::op(
@@ -122,6 +124,7 @@ fn sample_dma_mfma_program(target: Target, include_barrier: bool) -> Program {
         region: "tile_a".into(),
         is_write: false,
         byte_range: Some((2048, 4096)),
+        abs_range: Some((2048, 4096)),
     });
 
     let mut instrs = vec![
