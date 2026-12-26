@@ -320,7 +320,17 @@ impl Wave {
                 let (file, d) = data.expect("sub-dword MUBUF has data VGPR");
                 let old_word = self.vectors(file)[d][lane];
                 let old_keep = if load && keep_hi16 {
-                    old_word.read()?
+                    match old_word {
+                        Word::Ready(v) => v,
+                        // Fresh VGPRs commonly receive a low-half `*_d16` load before `*_d16_hi`.
+                        Word::Undefined => 0,
+                        Word::Pending(_) | Word::PendingUnpublished(_) => {
+                            return Err("read before s_waitcnt".into());
+                        }
+                        Word::Unpublished(byte) => {
+                            return Err(format!("unpublished LDS address {byte}"));
+                        }
+                    }
                 } else {
                     0
                 };
