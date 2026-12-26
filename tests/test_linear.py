@@ -4,7 +4,7 @@ torch = pytest.importorskip("torch")
 
 
 @pytest.mark.parametrize(
-    "kind,m,k", [("decode", 2, 2051), ("v1", 3, 9), ("v2", 19, 39), ("v3", 67, 145), ("plain", 67, 145)]
+    "kind,m,k", [("decode", 2, 2051), ("v1", 3, 9), ("v2", 19, 39), ("v3", 67, 145), ("v5_32", 19, 64), ("plain", 67, 145)]
 )
 def test_projection(kind, m, k):
     from inference_bench.linear import linear, select
@@ -13,9 +13,17 @@ def test_projection(kind, m, k):
     x, w = [torch.randint(-4, 5, (k, r), generator=gen).T.to(dtype) for r in (m, 17)]
     actual = linear(x, w, kind)
     torch.testing.assert_close(actual, x.float() @ w.float().T, atol=0, rtol=0)
-    if kind not in ("plain", "v1"):
+    if kind not in ("plain", "v1", "v5_32"):
         assert select(x, w, "auto") == kind
         torch.testing.assert_close(torch.ops.mica.linear(x, w), actual, atol=0, rtol=0)
+
+
+def test_linear_fp32_large_m_auto_fallback():
+    from inference_bench.linear import linear, select
+    x = torch.ones((20, 8), dtype=torch.float32)
+    w = torch.ones((6, 8), dtype=torch.float32)
+    assert select(x, w, "auto") == "v1"
+    torch.testing.assert_close(linear(x, w, "auto"), x @ w.T, atol=0, rtol=0)
 
 
 def test_linear_contract():

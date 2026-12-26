@@ -18,41 +18,41 @@ from tools import run_aiter_kernels as aiter, run_emu_diff as diff
 TARGET = "gfx942"
 
 
-def device():
+def device(target=TARGET):
     import torch
 
     if not torch.version.hip or not torch.cuda.is_available():
-        raise RuntimeError("ROCm PyTorch and an MI300X are required")
+        raise RuntimeError(f"ROCm PyTorch and a {target} GPU are required")
     props = torch.cuda.get_device_properties(0)
-    if props.gcnArchName.split(":")[0] != TARGET:
-        raise RuntimeError(f"expected {TARGET} GPU, found {props.name} ({props.gcnArchName})")
+    if props.gcnArchName.split(":")[0] != target:
+        raise RuntimeError(f"expected {target} GPU, found {props.name} ({props.gcnArchName})")
     torch.cuda.set_device(0)
     return dict(name=props.name, arch=props.gcnArchName, torch=torch.__version__, hip=torch.version.hip)
 
 
-def checked_image(image):
-    listing = roundtrip_co(image, target=TARGET)
-    reports = audit_code_object(image, target_hint=TARGET)
+def checked_image(image, target=TARGET):
+    listing = roundtrip_co(image, target=target)
+    reports = audit_code_object(image, target_hint=target)
     if len(reports) != 1 or not reports[0]["decoded_ok"]:
-        raise ValueError("expected one fully decoded gfx942 kernel")
+        raise ValueError(f"expected one fully decoded {target} kernel")
     errors = [f for f in reports[0]["findings"] if f["severity"] == "Error"]
     if errors:
         raise ValueError(f"static audit failed: {errors[0]}")
     return dict(sha256=sha256(image).hexdigest(), instructions=listing.instructions)
 
 
-def cases(seed):
+def cases(seed, target=TARGET):
     for name in diff.KERNELS:
-        case = diff.make_case(name, TARGET, seed)
+        case = diff.make_case(name, target, seed)
         yield name, case
         if name == "gemm_v3":
-            yield "gemm_v3_plain", replace(case, kernel=build_gemm_v3_swizzle_db(target=TARGET, swizzle=False))
+            yield "gemm_v3_plain", replace(case, kernel=build_gemm_v3_swizzle_db(target=target, swizzle=False))
         if name == "decode_gemv":
-            yield "decode_eager", replace(case, kernel=build_decode_gemv(target=TARGET, eager_wait=True))
+            yield "decode_eager", replace(case, kernel=build_decode_gemv(target=target, eager_wait=True))
     rng = np.random.default_rng(seed)
     m, n, k = 5, 259, 9
     x, w = [rng.integers(-8, 9, shape).astype(np.float32) / 4 for shape in ((m, k), (k, n))]
-    yield "gemm_v1", diff.Case(build_gemm_v1_naive(target=TARGET), gemm_grid(m, n, k),
+    yield "gemm_v1", diff.Case(build_gemm_v1_naive(target=target), gemm_grid(m, n, k),
                                (x, w), (m, n, k, k*4, n*4), x @ w)
 
 
@@ -62,7 +62,7 @@ def _scheduled_binary(image):
     return candidate
 
 
-def native(name, case, gpu, *, binary=False):
+def native(name, case, gpu, *, binary=False, target=TARGET):
     original = compile(case.kernel).emit_co()
     scheduled = compile(case.kernel, schedule=True).emit_co()
     images = {"original": original}
@@ -73,7 +73,7 @@ def native(name, case, gpu, *, binary=False):
     rows = []
     baseline = None
     for variant, image in images.items():
-        info = checked_image(image)
+        info = checked_image(image, target=target)
         out = case.output()
         inputs = tuple(a.copy() for a in case.inputs)
         emulate_co(image, symbol=case.kernel.name, grid=case.grid,
@@ -87,7 +87,7 @@ def native(name, case, gpu, *, binary=False):
             raise ValueError(f"{name} {variant} CPU mismatch: {cpu}")
         hw = {"status": "NOT_RUN"}
         if gpu:
-            actual, _ = diff.hardware(case, image, case.kernel.name, TARGET)
+            actual, _ = diff.hardware(case, image, case.kernel.name, target)
             check = diff.compare(actual, case.expected)
             if not check["passed"] or actual.tobytes() != baseline:
                 raise ValueError(f"{name} {variant} GPU mismatch: {check}")
@@ -97,19 +97,20 @@ def native(name, case, gpu, *, binary=False):
     return rows
 
 
-def aiter_jobs(cache, seed):
+def aiter_jobs(cache, seed, target=TARGET):
     def load(path):
         return aiter._load_image(path, cache_dir=cache, download=False)
 
-    yield partial(aiter.run_mhc_seam_gates, load(aiter.MHC_FILE), seed)
-    for target, dtype, path, symbol in aiter.TOPK_FILES:
-        if target == TARGET:
+    if target == "gfx942":
+        yield partial(aiter.run_mhc_seam_gates, load(aiter.MHC_FILE), seed)
+    for t, dtype, path, symbol in aiter.TOPK_FILES:
+        if t == target:
             for renorm in (0, 1):
-                yield partial(aiter.run_topksoftmax, load(path), target=target, dtype=dtype,
+                yield partial(aiter.run_topksoftmax, load(path), target=t, dtype=dtype,
                               rel_path=path, symbol=symbol, seed=seed, renormalize=renorm)
-    for target, dtype, path, symbol in aiter.PA_FILES:
-        if target == TARGET:
-            yield partial(aiter.run_pa_gqa8, load(path), target=target, dtype=dtype,
+    for t, dtype, path, symbol in aiter.PA_FILES:
+        if t == target:
+            yield partial(aiter.run_pa_gqa8, load(path), target=t, dtype=dtype,
                           rel_path=path, symbol=symbol, seed=seed)
 
 
@@ -138,7 +139,7 @@ def launch_aiter(image, symbol, grid, args):
             host.view(np.uint8)[:] = tensor.cpu().numpy()
 
 
-def aiter_pair(job, gpu, *, schedule_binary=False):
+def aiter_pair(job, gpu, *, schedule_binary=False, target=TARGET):
     rows = []
     baseline = {}
     for variant in ("original", "binary" if schedule_binary else "optimized"):
@@ -150,7 +151,7 @@ def aiter_pair(job, gpu, *, schedule_binary=False):
                 binary = _scheduled_binary(image)
             elif variant == "optimized":
                 binary = optimize_waits(image).rebuilt
-            info.update(checked_image(binary))
+            info.update(checked_image(binary, target=target))
             info["changed"] = image != binary
             cpu_args = tuple(a.copy() if isinstance(a, np.ndarray) else a for a in args)
             report = emulate_co(binary, symbol=symbol, grid=grid, args=cpu_args, check_async=True)
@@ -181,11 +182,12 @@ def aiter_pair(job, gpu, *, schedule_binary=False):
     return rows
 
 
-def validate(seed, cache=None, gpu=False, *, binary=False):
-    env = device() if gpu else None
-    rows = [row for name, case in cases(seed) for row in native(name, case, gpu, binary=binary)]
+def validate(seed, cache=None, gpu=False, *, binary=False, target=TARGET):
+    env = (device() if target == TARGET else device(target)) if gpu else None
+    case_iter = cases(seed) if target == TARGET else cases(seed, target=target)
+    rows = [row for name, case in case_iter for row in native(name, case, gpu, binary=binary, target=target)]
     external = [] if cache is None else [
-        row for job in aiter_jobs(cache, seed) for row in aiter_pair(job, gpu, schedule_binary=binary)
+        row for job in aiter_jobs(cache, seed, target=target) for row in aiter_pair(job, gpu, schedule_binary=binary, target=target)
     ]
-    return dict(target=TARGET, device=env, seed=seed, hardware="PASS" if gpu else "NOT_RUN",
+    return dict(target=target, device=env, seed=seed, hardware="PASS" if gpu else "NOT_RUN",
                 passed=True, results=rows, aiter=external)

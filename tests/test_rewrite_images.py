@@ -65,8 +65,9 @@ def test_mismatched_or_overlapping_members():
 
 
 def _linked(tmp_path, target):
-    if not shutil.which("llvm-mc") or not shutil.which("ld.lld"):
-        pytest.skip("requires llvm-mc and ld.lld")
+    from tests._llvm import require_llvm_tools
+
+    require_llvm_tools()
     asm = "".join(f"""
 .text
 .p2align 8

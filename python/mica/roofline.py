@@ -27,12 +27,25 @@ class HardwareCeiling:
     measured_hbm_gbs: float
     cus: int
     simds_per_cu: int = 4
+    datasheet_fp32_tflops: float = 163.4
+    measured_fp32_tflops: float | None = None
     provenance: str = "user supplied"
 
     @property
     def ridge_point_flop_per_byte(self) -> float:
-        """Arithmetic intensity (FLOP/B) where memory roof meets compute roof."""
+        """Arithmetic intensity (FLOP/B) where memory roof meets BF16 compute roof."""
         return (self.measured_mfma_tflops * 1e12) / (self.measured_hbm_gbs * 1e9)
+
+    def compute_peak_tflops(self, elem_bytes: int) -> tuple[float, float]:
+        """Return `(measured_tflops, datasheet_tflops)` for the input element width."""
+        if elem_bytes >= 4:
+            measured = (
+                self.measured_fp32_tflops
+                if self.measured_fp32_tflops is not None
+                else self.datasheet_fp32_tflops
+            )
+            return measured, self.datasheet_fp32_tflops
+        return self.measured_mfma_tflops, self.datasheet_bf16_tflops
 
 
 MI300X_CEILING = HardwareCeiling(
@@ -41,6 +54,7 @@ MI300X_CEILING = HardwareCeiling(
     datasheet_bf16_tflops=1307.44,
     measured_hbm_gbs=3854.7,
     cus=304,
+    datasheet_fp32_tflops=163.4,
     provenance="Reference values for MI300X VF with ROCm 6.x, not measured by MICA",
 )
 
@@ -50,6 +64,7 @@ MI355X_CEILING = HardwareCeiling(
     datasheet_bf16_tflops=2500.0,
     measured_hbm_gbs=7200.0,
     cus=256,
+    datasheet_fp32_tflops=326.8,
     provenance="Unverified modeling assumptions, replace with measurements before reporting efficiency",
 )
 
@@ -95,10 +110,12 @@ def compute_roofline(
     tflops = flops / sec / 1e12
     bw_gbs = bytes_moved / sec / 1e9
     ai = flops / bytes_moved
-    regime = "compute-bound" if ai >= ceiling.ridge_point_flop_per_byte else "memory-bound"
+    measured_compute, datasheet_compute = ceiling.compute_peak_tflops(elem_bytes)
+    ridge = (measured_compute * 1e12) / (ceiling.measured_hbm_gbs * 1e9)
+    regime = "compute-bound" if ai >= ridge else "memory-bound"
 
     if regime == "compute-bound":
-        pct_roof = 100.0 * tflops / ceiling.measured_mfma_tflops
+        pct_roof = 100.0 * tflops / measured_compute
     else:
         pct_roof = 100.0 * bw_gbs / ceiling.measured_hbm_gbs
 
@@ -115,7 +132,7 @@ def compute_roofline(
         arithmetic_intensity=ai,
         regime=regime,
         pct_measured_roofline=pct_roof,
-        pct_datasheet_peak=100.0 * tflops / ceiling.datasheet_bf16_tflops,
+        pct_datasheet_peak=100.0 * tflops / datasheet_compute,
     )
 
 
@@ -142,18 +159,22 @@ def parse_rocprofv3_csv(csv_text: str, *, simds_per_xcd: int = 152) -> list[Rocp
     reader = csv.DictReader(io.StringIO(csv_text))
     by_kernel: dict[str, dict[str, float]] = {}
     for row in reader:
-        kname = (row.get("Kernel_Name") or row.get("kernel") or "kernel").strip()
+        kname = (row.get("Kernel_Name") or row.get("kernel") or "kernel").strip().strip('"').removesuffix(".kd")
         bucket = by_kernel.setdefault(kname, {})
         # Supports both wide CSV (counter columns) and long CSV (Counter_Name / Counter_Value).
+        # Aggregate across multiple dispatches of the same kernel rather than overwriting.
         if "Counter_Name" in row and "Counter_Value" in row:
-            cname = row["Counter_Name"].strip()
-            bucket[cname] = float(row["Counter_Value"])
+            cname = (row["Counter_Name"] or "").strip()
+            raw = (row["Counter_Value"] or "").strip()
+            if cname and raw:
+                bucket[cname] = bucket.get(cname, 0.0) + float(raw)
         else:
             for k, v in row.items():
                 if k in ("Kernel_Name", "kernel") or not v:
                     continue
                 try:
-                    bucket[k.strip()] = float(v)
+                    ckey = k.strip()
+                    bucket[ckey] = bucket.get(ckey, 0.0) + float(v)
                 except ValueError:
                     pass
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import shutil
+import os
 import subprocess
 from pathlib import Path
 
@@ -13,13 +13,11 @@ from kernels.gemm_v3_swizzle_db import build_gemm_v3_swizzle_db
 from mica import compile as mica_compile, simulate_perf
 from mica.binary import benchmark_binary
 from mica.roundtrip import optimize_binary
+from tests._llvm import require_llvm_tools
 
 
 def _build_co(tmp_path: Path, name: str, body: str, target: str = "gfx942", lds: int = 0) -> bytes:
-    mc = shutil.which("llvm-mc")
-    lld = shutil.which("ld.lld")
-    if not mc or not lld:
-        pytest.skip("llvm-mc / ld.lld not installed")
+    mc, lld = require_llvm_tools()
     asm = f""".text
 .amdgcn_target "amdgcn-amd-amdhsa--{target}"
 .globl {name}
@@ -211,7 +209,7 @@ def test_perf_sim_distinguishes_hoisted_loads_and_lds_bank_conflicts(tmp_path: P
 def test_perf_sim_and_benchmark_binary_on_native_gemm(target: str) -> None:
     for builder in (build_gemm_v2_lds_mfma, build_gemm_v3_swizzle_db):
         k = builder(target=target)
-        res = mica_compile(k, backend="native")
+        res = mica_compile(k)
         rep = simulate_perf(res.emit_co(), loop_iters=4)
         assert rep["target"] == target
         assert rep["calibrated_on_silicon"] is False
@@ -220,7 +218,7 @@ def test_perf_sim_and_benchmark_binary_on_native_gemm(target: str) -> None:
         assert rep["ipc_per_simd"] > 0
 
     k = build_gemm_v2_lds_mfma(target=target)
-    orig = mica_compile(k, backend="native").emit_co()
+    orig = mica_compile(k).emit_co()
     opt = optimize_binary(orig)
     bench = benchmark_binary(orig, opt.rebuilt)
     ps = bench["perf_sim"]
@@ -231,9 +229,9 @@ def test_perf_sim_and_benchmark_binary_on_native_gemm(target: str) -> None:
 
 
 def test_perf_sim_on_cached_pa_bf16() -> None:
-    cache = Path("target/aiter")
+    cache = Path(os.environ.get("MICA_AITER_CACHE", "target/aiter"))
     if not cache.is_dir():
-        pytest.skip("target/aiter cache not present")
+        pytest.skip("AITER cache not present")
     candidates = sorted(cache.rglob("pa_p16_d128_bf16*.co"))
     if not candidates:
         candidates = sorted(cache.rglob("*pa_*bf16*.co"))

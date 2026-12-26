@@ -10,9 +10,16 @@ from kernels.decode_gemv import build_decode_gemv, decode_grid
 from kernels.gemm_v1_naive import build_gemm_v1_naive, gemm_grid
 from kernels.gemm_v2_lds_mfma import build_gemm_v2_lds_mfma, gemm_v2_grid
 from kernels.gemm_v3_swizzle_db import build_gemm_v3_swizzle_db, gemm_v3_grid
+from kernels.gemm_v5_tiled import GemmV5Config, build_gemm_v5_tiled, gemm_v5_grid
 from mica import compile
 from mica.emu import emulate_co
 from mica.runtime import HipModule, pack_kernargs
+
+_V5_CONFIGS = {
+    "v5_32": lambda arch: GemmV5Config(tile_m=32, tile_n=128, tile_k=64, waves_m=2, waves_n=2, target=arch),
+    "v5_64": lambda arch: GemmV5Config(tile_m=64, tile_n=128, tile_k=64, waves_m=2, waves_n=2, target=arch),
+    "v5": lambda arch: GemmV5Config(tile_m=128, tile_n=128, tile_k=64, waves_m=2, waves_n=2, target=arch),
+}
 
 BUILDERS = {
     "decode": build_decode_gemv,
@@ -20,6 +27,7 @@ BUILDERS = {
     "v2": build_gemm_v2_lds_mfma,
     "v3": build_gemm_v3_swizzle_db,
     "plain": lambda **kw: build_gemm_v3_swizzle_db(swizzle=False, **kw),
+    **{k: (lambda *, _mk=mk, target="gfx942": build_gemm_v5_tiled(_mk(target))) for k, mk in _V5_CONFIGS.items()},
 }
 
 
@@ -42,7 +50,10 @@ def select(x, w, kind):
     if x.device != w.device or x.dtype != w.dtype or x.requires_grad or w.requires_grad:
         raise ValueError("inference tensors must share device and dtype")
     if kind == "auto":
-        kind = "decode" if x.shape[0] <= 16 else "v2" if x.shape[0] <= 64 else "v3"
+        if x.dtype == torch.float32:
+            kind = "decode" if x.shape[0] <= 16 else "v1"
+        else:
+            kind = "decode" if x.shape[0] <= 16 else "v2" if x.shape[0] <= 64 else "v3"
     if kind not in BUILDERS or x.dtype not in (torch.float32, torch.bfloat16):
         raise ValueError("expected a known kernel and FP32 or BF16 tensors")
     if kind not in ("decode", "v1") and x.dtype != torch.bfloat16:
@@ -57,6 +68,16 @@ def prepare(x, w, kind):
         grid = (decode_grid if kind == "decode" else gemm_grid)(m, n, k)
         scalars = (n, k * 4) if kind == "decode" else (m, n, k, k * 4, n * 4)
         a, b = x.float(), (w if kind == "decode" else w.T).float()
+    elif kind in _V5_CONFIGS:
+        cfg = _V5_CONFIGS[kind]("gfx942")
+        m, n, k = m + (-m) % cfg.tile_m, n + (-n) % cfg.tile_n, k + (-k) % cfg.tile_k
+        grid = gemm_v5_grid(m, n, k, cfg)
+        scalars = (m, n, k // cfg.tile_k, k * 2)
+
+        def expand(t, rows):
+            return t if t.shape == (rows, k) else pad(t, (0, k - t.shape[1], 0, rows - t.shape[0]))
+
+        a, b = expand(x, m), expand(w, n)
     else:
         tile, step = (64, 32) if kind == "v2" else (128, 128)
         m, n, k = m + (-m) % tile, n + (-n) % tile, k + (-k) % step

@@ -54,7 +54,13 @@ def _p95(values: list[float]) -> float:
     return s[idx]
 
 
-def run_benchmark(target: str, samples: int, *, ci_multiplier: float) -> dict:
+def run_benchmark(
+    target: str,
+    samples: int,
+    *,
+    ci_multiplier: float,
+    options: list[str] | None = None,
+) -> dict:
     slo = tomllib.loads(BUDGETS_PATH.read_text(encoding="utf-8"))["compile_slo"]
     emit_budget = float(slo["emit_co_ms"]) * ci_multiplier
     mica_compile(build_vadd(target=target)).emit_co()
@@ -80,7 +86,7 @@ def run_benchmark(target: str, samples: int, *, ci_multiplier: float) -> dict:
             compile_ms.append((t2 - t1) * 1000.0)
             emit_ms.append((t3 - t2) * 1000.0)
             total_ms.append((t3 - t0) * 1000.0)
-            pt = json.loads(ck._artifact_json)["manifest"]["pass_times_ms"]
+            pt = ck.manifest["pass_times_ms"]
             for k, v in pt.items():
                 passes.setdefault(k, []).append(float(v))
             asm_lines = len(ck.asm.splitlines())
@@ -108,9 +114,10 @@ def run_benchmark(target: str, samples: int, *, ci_multiplier: float) -> dict:
             }
         )
 
-    options = ["--target", target, "--samples", str(samples)]
-    if ci_multiplier == 1.0:
-        options.append("--check")
+    if options is None:
+        options = ["--target", target, "--samples", str(samples)]
+        if ci_multiplier != 1.0:
+            options.append("--ci")
     return {
         "provenance": provenance("tools.bench_compile", options, None),
         "target": target,
@@ -132,20 +139,25 @@ def main(argv: list[str] | None = None) -> int:
 
     slo = tomllib.loads(BUDGETS_PATH.read_text(encoding="utf-8"))["compile_slo"]
     mult = float(slo["ci_multiplier"]) if args.ci else 1.0
-    report = run_benchmark(args.target, max(1, args.samples), ci_multiplier=mult)
+    cli_opts = ["--target", args.target, "--samples", str(max(1, args.samples))]
+    if args.ci:
+        cli_opts.append("--ci")
+    if args.check:
+        cli_opts.append("--check")
+    report = run_benchmark(args.target, max(1, args.samples), ci_multiplier=mult, options=cli_opts)
 
     print(
         f"{'kernel':16s} | {'tier':6s} | {'asm':>5s} | {'regalloc':>8s} | {'ver_reg':>8s} | "
-        f"{'emit_co':>7s} | {'median':>7s} | {'p95':>7s} | {'budget':>7s} | status"
+        f"{'emit_co':>7s} | {'emit_lim':>8s} | {'median':>7s} | {'p95':>7s} | {'budget':>7s} | status"
     )
-    print("-" * 103)
+    print("-" * 114)
     for r in report["results"]:
         pm = r["pass_median_ms"]
         status = "PASS" if r["passed"] else "FAIL"
         print(
             f"{r['kernel']:16s} | {r['tier']:6s} | {r['asm_lines']:5d} | "
             f"{pm.get('regalloc', 0.0):7.2f}m | {pm.get('verify_regalloc', 0.0):7.2f}m | "
-            f"{r['median_emit_ms']:6.2f}m | {r['median_total_ms']:6.2f}m | "
+            f"{r['median_emit_ms']:6.2f}m | {r['emit_budget_ms']:7.1f}m | {r['median_total_ms']:6.2f}m | "
             f"{r['p95_total_ms']:6.2f}m | {r['budget_ms']:6.1f}m | {status}"
         )
 

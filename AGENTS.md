@@ -48,10 +48,11 @@ Python authors kernels and orchestrates tools. Rust implements IR snapshots, ISA
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --exclude mica-py --all-targets -- -D warnings
-cargo test --workspace --exclude mica-py
-env -u CONDA_PREFIX uv run --no-sync maturin develop --release
+cargo test --locked --workspace --exclude mica-py
+env -u CONDA_PREFIX uv run --no-sync maturin develop --locked --release
 uv run --no-sync python -m tools.check_binding
 uv run --no-sync python -m tools.check_proof_policy --skip-lean-kernel
+uv run --no-sync python -m tools.bench_compile --check --target gfx942
 uv run --no-sync pytest -ra
 ```
 

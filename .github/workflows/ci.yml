@@ -5,9 +5,14 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   msrv:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.86.0
@@ -15,6 +20,7 @@ jobs:
 
   rust:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -22,24 +28,29 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --exclude mica-py --all-targets -- -D warnings
-      - run: cargo test --workspace --exclude mica-py
+      - run: cargo test --locked --workspace --exclude mica-py
 
   python-and-boundaries:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: astral-sh/setup-uv@v5
       - run: uv python install 3.12
       - run: uv sync --locked --extra dev
-      - run: uv run python -m tools.check_binding
-      - run: uv run maturin develop --release
+      - run: uv run --no-sync python -m tools.check_binding
+      - run: uv run --no-sync maturin develop --locked --release
+      - name: Check compile-time SLOs (CI tier)
+        run: |
+          uv run --no-sync python -m tools.bench_compile --ci --check --target gfx942
+          uv run --no-sync python -m tools.bench_compile --ci --check --target gfx950
       - name: Check the installed wheel
         run: |
-          uv run maturin build --locked --release -o dist
+          uv run --no-sync maturin build --locked --release -o dist
           uv venv --python 3.12 "$RUNNER_TEMP/smoke"
           uv pip install --python "$RUNNER_TEMP/smoke/bin/python" dist/*.whl
-          uv run python -c 'from pathlib import Path; from kernels.vadd import build_vadd; from mica import compile; Path("'"$RUNNER_TEMP"'/smoke_vadd.co").write_bytes(compile(build_vadd()).emit_co())'
+          uv run --no-sync python -c 'from pathlib import Path; from kernels.vadd import build_vadd; from mica import compile; Path("'"$RUNNER_TEMP"'/smoke_vadd.co").write_bytes(compile(build_vadd()).emit_co())'
           (
             cd "$RUNNER_TEMP"
             "$RUNNER_TEMP/smoke/bin/python" -I -c 'import mica; assert mica.audit_asm("s_endpgm")["decoded_ok"]; from mica import O, xcd_swizzle_coords, autotune_kernel; assert xcd_swizzle_coords(0, 0, 4, 4) == (0, 0)'
@@ -64,7 +75,7 @@ jobs:
           MICA_REQUIRE_LLVM: "1"
         run: |
           llvm-mc --version
-          uv run pytest -ra
+          uv run --no-sync pytest -ra
           uv run --with torch python -m pytest tests/test_linear.py -ra
-          uv run python -m inference_bench.bench_mi300x --target gfx942 --dry-run
-          uv run python -m inference_bench.bench_mi300x --target gfx950 --dry-run
+          uv run --no-sync python -m inference_bench.bench_mi300x --target gfx942 --dry-run
+          uv run --no-sync python -m inference_bench.bench_mi300x --target gfx950 --dry-run

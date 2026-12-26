@@ -14,8 +14,8 @@ forbidden_modules = ["numpy", "z3", "torch", "pytest", "scipy"]
 [compile_slo]
 # End-to-end warm median budgets (Python DSL build + Rust compile + native ELF emit_co, in ms).
 # Default `pytest` applies `ci_multiplier` so shared CI runners do not flake while still catching
-# quadratic pass regressions. Set `MICA_STRICT_SLO=1` or run `tools/bench_compile.py --check`
-# to enforce the strict local release budgets.
+# quadratic pass regressions. Set `MICA_STRICT_SLO=1` or run
+# `uv run --no-sync python -m tools.bench_compile --check` to enforce strict local budgets.
 samples = 5
 ci_multiplier = 5.0
 small_ms = 5.0

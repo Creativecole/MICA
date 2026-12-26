@@ -11,10 +11,10 @@ run only native MICA cases. The optional cache must already contain the
 pinned files under `hsa/gfx942`.
 
 ```sh
-uv run --no-sync python -m tools.mi300x --preflight [--binary] --aiter-cache target/aiter
-uv run --no-sync python -m tools.mi300x --validate-only [--binary] --aiter-cache target/aiter
-uv run --no-sync python -m tools.mi300x --output target/mi300x [--binary] --aiter-cache target/aiter
-mica benchmark original.co optimized.co --case gemm_v2 --gpu
+uv run --no-sync python -m tools.mi300x --preflight [--target gfx942|gfx950] [--binary] --aiter-cache target/aiter
+uv run --no-sync python -m tools.mi300x --validate-only [--target gfx942|gfx950] [--binary] --aiter-cache target/aiter
+uv run --no-sync python -m tools.mi300x --output target/mi300x [--target gfx942|gfx950] [--shapes default|llm|hipblaslt|all] [--binary] --aiter-cache target/aiter
+uv run --no-sync mica benchmark original.co optimized.co --case gemm_v2 --gpu
 ```
 
 Each invocation creates its own run directory. The first command runs
@@ -35,18 +35,21 @@ times each method and collects counters after validation succeeds.
   pinned gfx942 images use this runner's 16-byte argument slots and
   256-thread launch configuration.
 - `timing.json` records unprofiled GPU event medians for decode (1,4096,4096)
-  and GEMM v1, v2, v3 plain and v3 XOR (1024,1024,1024). Each shape runs
-  MICA, rocBLAS GEMM Ex and PyTorch mm on the same small integer inputs.
-  The timing excludes compilation, packing and padding. It includes 20
+  and GEMM v1, v2, v3 plain and v3 XOR (1024,1024,1024) under `--shapes default`,
+  or larger LLM and GEMM v5 vs hipBLASLt sweeps under `--shapes llm|hipblaslt|all`.
+  Each shape runs MICA, rocBLAS GEMM Ex, hipBLASLt (with cached plans outside the
+  timed loop when available), and PyTorch mm on the same small integer inputs.
+  The timing excludes compilation, heuristic planning, packing and padding. It includes 20
   dispatches per sample, 11 alternating rounds after 25 warmups per method.
   PyTorch BF16 mm writes BF16. The other outputs are FP32.
 - `roofline.csv` and `roofline.json` include one separate profiled dispatch per
-  MICA symbol. The default counter is `SQ_LDS_BANK_CONFLICT`. Set `--counter`
-  to the corresponding supported name from `rocprofv3 --list-avail` if needed.
-  Missing or duplicate samples fail the run. Raw profiler output is retained.
+  MICA (and `mica_opt` when `--binary` is set) launch. The default counter is
+  `SQ_LDS_BANK_CONFLICT`. Set `--counter` to the corresponding supported name from
+  `rocprofv3 --list-avail` if needed. Missing or mismatched dispatch counts fail the
+  run. Raw profiler output is retained.
 
-The roof uses the [MI300X specifications](https://www.amd.com/en/products/accelerators/instinct/mi300/mi300x.html)
-of 5.3 TB/s, 163.4 FP32 TFLOP/s and 1,300 dense BF16 TFLOP/s.
+The MI300X roof uses `MI300X_CEILING` (5.3 TB/s HBM, 163.4 FP32 TFLOP/s and 1,307.44 dense BF16 TFLOP/s);
+`--target gfx950` selects `MI355X_CEILING` modeling assumptions.
 Effective bandwidth counts one read per input and one write per output.
 Actual HBM traffic, clock stability and sustained ceilings require separate measurements.
 

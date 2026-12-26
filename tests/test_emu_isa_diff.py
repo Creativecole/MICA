@@ -16,6 +16,7 @@ import pytest
 from kernels.gemm_v4_fp8_splitk import build_gemm_mxfp4_cdna4, gemm_mxfp4_grid
 from mica import compile as mica_compile
 from mica.emu import emulate_co
+from tests._llvm import require_llvm_tools
 
 
 def _build_co(
@@ -29,10 +30,7 @@ def _build_co(
     sgprs: int = 48,
     agprs: int = 8,
 ) -> bytes:
-    mc = shutil.which("llvm-mc")
-    lld = shutil.which("ld.lld")
-    if not mc or not lld:
-        pytest.skip("llvm-mc / ld.lld not installed")
+    mc, lld = require_llvm_tools()
     accum_offset = ((vgprs + 3) // 4) * 4
     total_vgprs = accum_offset + agprs
     asm = f""".text

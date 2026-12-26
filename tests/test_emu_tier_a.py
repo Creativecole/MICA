@@ -21,14 +21,11 @@ import numpy as np
 import pytest
 
 from mica.emu import emulate_co
+from tests._llvm import require_llvm_tools
 
 
 def _require_llvm() -> tuple[str, str]:
-    mc = shutil.which("llvm-mc")
-    lld = shutil.which("ld.lld")
-    if not mc or not lld:
-        pytest.skip("llvm-mc / ld.lld not installed")
-    return mc, lld
+    return require_llvm_tools()
 
 
 def _build_co(

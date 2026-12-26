@@ -88,6 +88,47 @@ def test_binary_preflight(tmp_path, monkeypatch):
     mi300x.main(["--preflight", "--binary", "--output", str(tmp_path)])
     root, = tmp_path.iterdir()
     report = json.loads((root / "preflight.json").read_text())
+    assert report["passed"]
     outputs = {r["variant"]: r["output_sha256"] for r in report["results"]}
     assert outputs["original"] == outputs["binary"]
     assert report["hardware"] == "NOT_RUN"
+
+
+def test_mi300x_counters_multi_dispatch_and_roofline_fp32_and_bench_compile(tmp_path):
+    from mica.roofline import MI300X_CEILING, compute_roofline, parse_rocprofv3_csv
+    from tools import bench_compile
+
+    assert mi300x._shape_kind("lt_32", 32) == "v5_32"
+    assert mi300x._shape_kind("lt_64", 64) == "v5_64"
+    assert mi300x._shape_kind("lt_256", 256) == "v5"
+
+    csv_file = tmp_path / "pmc.csv"
+    csv_file.write_text(
+        'Kernel_Name,Counter_Name,Counter_Value\n'
+        '"gemm_v3_swizzle_db.kd",SQ_LDS_BANK_CONFLICT,0\n'
+        '"gemm_v3_swizzle_db.kd",SQ_LDS_BANK_CONFLICT,12\n'
+        '"decode_gemv_stream.kd",SQ_LDS_BANK_CONFLICT,3\n',
+        encoding="utf-8",
+    )
+    got = mi300x.counters(tmp_path, {"gemm_v3_swizzle_db": 2, "decode_gemv_stream": 1}, "SQ_LDS_BANK_CONFLICT")
+    assert got == {"gemm_v3_swizzle_db": [0.0, 12.0], "decode_gemv_stream": [3.0]}
+
+    # Roofline FP32 computes against FP32 peak (163.4 TFLOP/s), not BF16 peak (1307.44).
+    pt = compute_roofline("fp32_gemm", 1024, 1024, 1024, 1.0, elem_bytes=4, output_bytes=4, ceiling=MI300X_CEILING)
+    expected_tflops = (2.0 * 1024**3) / 1e-3 / 1e12
+    assert abs(pt.pct_datasheet_peak - (100.0 * expected_tflops / 163.4)) < 1e-6
+
+    # parse_rocprofv3_csv strips quotes/.kd and sums across dispatches.
+    parsed = parse_rocprofv3_csv(csv_file.read_text(encoding="utf-8"))
+    by_k = {r.kernel: r for r in parsed}
+    assert by_k["gemm_v3_swizzle_db"].lds_bank_conflicts == 12.0
+    assert by_k["decode_gemv_stream"].lds_bank_conflicts == 3.0
+
+    # bench_compile CLI smoke + accurate provenance options.
+    out_json = tmp_path / "compile_slo.json"
+    rc = bench_compile.main(["--target", "gfx942", "--samples", "2", "--ci", "--check", "-o", str(out_json)])
+    assert rc == 0
+    doc = json.loads(out_json.read_text(encoding="utf-8"))
+    cmd = doc["provenance"]["command"]
+    assert "--ci" in cmd and "--check" in cmd
+    assert len(doc["results"]) == 13 and doc["passed"] is True

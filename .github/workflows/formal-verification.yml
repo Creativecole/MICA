@@ -2,7 +2,7 @@ name: Formal Verification
 
 on:
   push:
-    branches: [main, dev/formal-verification]
+    branches: [main]
   pull_request:
   schedule:
     - cron: "0 3 * * 0"
@@ -101,14 +101,14 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uv python install 3.12
       - run: uv sync --locked --extra dev --extra verify
-      - run: uv run maturin develop --locked --release
+      - run: uv run --no-sync maturin develop --locked --release
       - name: Verify registered address contracts on gfx942 and gfx950
         env:
           MICA_REQUIRE_FORMAL: "1"
         run: |
           mkdir -p formal/artifacts
-          time uv run mica verify --address --json -o formal/artifacts/address_report.json
-          uv run pytest tests/test_formal_address.py tests/test_formal_surface.py -ra
+          time uv run --no-sync mica verify --address --json -o formal/artifacts/address_report.json
+          uv run --no-sync pytest tests/test_formal_address.py tests/test_formal_surface.py -ra
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -144,10 +144,10 @@ jobs:
         env:
           MICA_REQUIRE_FORMAL: "1"
         run: |
-          uv run maturin develop --locked --release
+          uv run --no-sync maturin develop --locked --release
           mkdir -p formal/artifacts
-          time uv run mica verify --regalloc --json -o formal/artifacts/regalloc_report.json
-          uv run pytest tests/test_formal_regalloc.py -ra
+          time uv run --no-sync mica verify --regalloc --json -o formal/artifacts/regalloc_report.json
+          uv run --no-sync pytest tests/test_formal_regalloc.py -ra
 
   negative-mutation-tests:
     name: Negative & Mutation Verification Controls
@@ -159,7 +159,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uv python install 3.12
       - run: uv sync --locked --extra dev --extra verify
-      - run: uv run maturin develop --locked --release
+      - run: uv run --no-sync maturin develop --locked --release
       - name: Install pinned Lean 4 toolchain (v4.37.1)
         run: |
           curl -sSfL "https://github.com/leanprover/lean4/releases/download/${LEAN_VERSION}/lean-${LEAN_VERSION#v}-linux.tar.zst" -o /tmp/lean.tar.zst
@@ -175,8 +175,8 @@ jobs:
           MICA_REQUIRE_FORMAL: "1"
         run: |
           mkdir -p formal/artifacts
-          time uv run python -m tools.run_formal_mutants --json -o formal/artifacts/mutants_report.json
-          uv run pytest tests/test_formal_negative.py -ra
+          time uv run --no-sync python -m tools.run_formal_mutants --json -o formal/artifacts/mutants_report.json
+          uv run --no-sync pytest tests/test_formal_negative.py -ra
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -193,7 +193,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uv python install 3.12
       - run: uv sync --locked --extra dev --extra verify
-      - run: uv run maturin develop --locked --release
+      - run: uv run --no-sync maturin develop --locked --release
       - name: Install pinned Lean 4 toolchain (v4.37.1)
         run: |
           curl -sSfL "https://github.com/leanprover/lean4/releases/download/${LEAN_VERSION}/lean-${LEAN_VERSION#v}-linux.tar.zst" -o /tmp/lean.tar.zst
@@ -207,49 +207,17 @@ jobs:
           MICA_REQUIRE_FORMAL: "1"
         run: |
           mkdir -p formal/artifacts
-          time uv run mica verify --all --json -o formal/artifacts/full_report.json
-          uv run python -m tools.check_proof_policy --report formal/artifacts/full_report.json
-          uv run mica verify --kernel vadd --address --target gfx942 --json -o formal/artifacts/vadd_cert.json
-          uv run mica verify --check-cert formal/artifacts/vadd_cert.json --kernel vadd --target gfx942
-          uv run mica verify --kernel gemm_v3 --regalloc --target gfx942 --json -o formal/artifacts/gemm_v3_regalloc_cert.json
-          uv run mica verify --check-cert formal/artifacts/gemm_v3_regalloc_cert.json --kernel gemm_v3 --target gfx942
+          time uv run --no-sync mica verify --all --json -o formal/artifacts/full_report.json
+          uv run --no-sync python -m tools.check_proof_policy --report formal/artifacts/full_report.json
+          uv run --no-sync mica verify --kernel vadd --address --target gfx942 --json -o formal/artifacts/vadd_cert.json
+          uv run --no-sync mica verify --check-cert formal/artifacts/vadd_cert.json --kernel vadd --target gfx942
+          uv run --no-sync mica verify --kernel gemm_v3 --regalloc --target gfx942 --json -o formal/artifacts/gemm_v3_regalloc_cert.json
+          uv run --no-sync mica verify --check-cert formal/artifacts/gemm_v3_regalloc_cert.json --kernel gemm_v3 --target gfx942
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: full-verification-report
           path: formal/artifacts/
-
-  existing-regression-tests:
-    name: Existing MICA & LLVM 22 Regressions
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.86.0
-      - run: cargo check --locked --workspace --exclude mica-py
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: astral-sh/setup-uv@v5
-      - run: uv python install 3.12
-      - run: uv sync --locked --extra dev
-      - run: uv run python -m tools.check_binding
-      - run: uv run maturin develop --locked --release
-      - uses: mamba-org/setup-micromamba@v2
-        with:
-          environment-name: mica-llvm
-          create-args: >-
-            -c conda-forge
-            llvm-tools=22
-            clang=22
-            lld=22
-      - name: Run full regression suite with LLVM 22 (without Z3/Lean installed)
-        shell: bash -el {0}
-        env:
-          MICA_REQUIRE_LLVM: "1"
-        run: |
-          llvm-mc --version
-          uv run pytest -ra
-          uv run python -m inference_bench.bench_mi300x --target gfx942 --dry-run
-          uv run python -m inference_bench.bench_mi300x --target gfx950 --dry-run
 
   nightly-extended-stress:
     name: Nightly Extended Differential Verification
@@ -262,14 +230,17 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uv python install 3.12
       - run: uv sync --locked --extra dev --extra verify
-      - run: uv run maturin develop --locked --release
+      - run: uv run --no-sync maturin develop --locked --release
       - name: Verify kernel parameter variants (non-power-of-two wgsize & single-wave decode)
         run: |
-          uv run python - <<'PY'
+          uv run --no-sync python - <<'PY'
           from mica.verify_address import SUPPORTED_KERNELS, SUPPORTED_TARGETS, VARIANT_WGSIZES, verify_all_kernels
+          from mica.verify_artifact import load_coverage_manifest
+          manifest = load_coverage_manifest()
+          kt = manifest.get("kernel_targets", {})
           arts = verify_all_kernels(include_variants=True)
-          expected = len(SUPPORTED_TARGETS) * (len(SUPPORTED_KERNELS) + len(VARIANT_WGSIZES))
-          assert len(arts) == expected
+          expected = sum(len(kt.get(k, SUPPORTED_TARGETS)) for k in SUPPORTED_KERNELS) + len(SUPPORTED_TARGETS) * len(VARIANT_WGSIZES)
+          assert len(arts) == expected, f"got {len(arts)}, expected {expected}"
           for a in arts:
               assert a["status"] == "PROVED", f"variant failed: {a['kernel_symbol']} {a['target']}: {a['status']}"
               assert a["preconditions_satisfiable"] is True
