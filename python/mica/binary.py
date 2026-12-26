@@ -11,7 +11,13 @@ from typing import Any
 
 from mica import _native
 from mica.emu import _prepare_launch
-from mica.roundtrip import analyze_binary, optimize_binary, optimize_waits, simulate_perf
+from mica.roundtrip import (
+    analyze_binary,
+    optimize_binary,
+    optimize_waits,
+    simulate_perf,
+    simulate_perf_timeline,
+)
 
 
 def verify_equivalence(
@@ -144,6 +150,9 @@ def benchmark_binary(
     aiter_cache: Path | None = None,
     seed: int = 7,
     gpu: bool = False,
+    include_timeline: bool = False,
+    timeline_loop_iters: int = 4,
+    timeline_max_events: int = 4000,
 ) -> dict[str, Any]:
     """Compare static metrics, optional CPU replay counts, and optional GPU timing."""
     orig_bytes = bytes(original)
@@ -203,6 +212,15 @@ def benchmark_binary(
         "cpu_replay": equiv.get("cpu_differential"),
         "hardware": {"status": "NOT_RUN"},
     }
+    if include_timeline:
+        result["perf_timeline"] = {
+            "before": simulate_perf_timeline(
+                orig_bytes, loop_iters=timeline_loop_iters, max_events=timeline_max_events
+            ),
+            "after": simulate_perf_timeline(
+                cand_bytes, loop_iters=timeline_loop_iters, max_events=timeline_max_events
+            ),
+        }
 
     if aiter_case is not None:
         if aiter_cache is None:
@@ -422,6 +440,7 @@ def _cmd_benchmark(argv: list[str]) -> int:
     parser.add_argument("--aiter-cache", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--gpu", action="store_true")
+    parser.add_argument("--timeline-json", type=Path, default=None, help="Write issue/stall timeline JSON")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     try:
@@ -433,6 +452,7 @@ def _cmd_benchmark(argv: list[str]) -> int:
             aiter_cache=args.aiter_cache,
             seed=args.seed,
             gpu=args.gpu,
+            include_timeline=args.timeline_json is not None,
         )
     except (OSError, ValueError, RuntimeError) as exc:
         if args.json:
@@ -440,6 +460,9 @@ def _cmd_benchmark(argv: list[str]) -> int:
         else:
             print(f"error: {exc}", file=sys.stderr)
         return 2
+    if args.timeline_json is not None:
+        args.timeline_json.parent.mkdir(parents=True, exist_ok=True)
+        args.timeline_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
     if args.json:
         print(json.dumps(report))
     else:

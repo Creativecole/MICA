@@ -144,6 +144,21 @@ fn simulate_perf(image: &[u8], loop_iters: u32, waves: Option<u32>) -> PyResult<
 }
 
 #[pyfunction]
+#[pyo3(signature=(image,loop_iters=4,waves=None,max_events=4000))]
+fn simulate_perf_timeline(
+    image: &[u8],
+    loop_iters: u32,
+    waves: Option<u32>,
+    max_events: usize,
+) -> PyResult<String> {
+    let report = mica_codegen::roundtrip::simulate_binary_perf_timeline(
+        image, loop_iters, waves, max_events,
+    )
+    .map_err(to_py_err)?;
+    to_json(&report)
+}
+
+#[pyfunction]
 fn verify_binary_equivalence(original: &[u8], candidate: &[u8]) -> PyResult<String> {
     let report = mica_codegen::roundtrip::verify_binary_equivalence(original, candidate)
         .map_err(to_py_err)?;
@@ -194,6 +209,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(optimize_binary, m)?)?;
     m.add_function(wrap_pyfunction!(analyze_binary, m)?)?;
     m.add_function(wrap_pyfunction!(simulate_perf, m)?)?;
+    m.add_function(wrap_pyfunction!(simulate_perf_timeline, m)?)?;
     m.add_function(wrap_pyfunction!(verify_binary_equivalence, m)?)?;
     m.add_function(wrap_pyfunction!(reencode_text, m)?)?;
     m.add_function(wrap_pyfunction!(roundtrip_co, m)?)?;

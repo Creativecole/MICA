@@ -37,6 +37,7 @@ from mica.roundtrip import (
     reencode_text,
     roundtrip_co,
     simulate_perf,
+    simulate_perf_timeline,
 )
 from mica.roofline import RooflinePoint, compute_roofline, parse_rocprofv3_csv
 
@@ -118,6 +119,7 @@ __all__ = [
     "reencode_text",
     "roundtrip_co",
     "simulate_perf",
+    "simulate_perf_timeline",
     "Swizzle",
     "SwizzledLayout",
     "Val",

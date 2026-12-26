@@ -452,6 +452,33 @@ pub fn simulate_binary_perf(
     )
 }
 
+/// Simulate multi-wavefront SIMD cycles, stalls, and bounded per-instruction issue timeline.
+pub fn simulate_binary_perf_timeline(
+    image: &[u8],
+    loop_iters: u32,
+    waves_override: Option<u32>,
+    max_events: usize,
+) -> Result<mica_passes::rewrite::perf::CycleTimelineReport, String> {
+    let listing = roundtrip_co(image, None)?;
+    let mut pressure = mica_passes::rewrite::pressure::analyze_register_pressure(
+        &listing.assembly,
+        listing.target,
+    )?;
+    enrich_binary_pressure(image, &listing, &mut pressure);
+    let cfg = mica_passes::rewrite::perf::PerfConfig {
+        loop_iters,
+        waves_override,
+        ..mica_passes::rewrite::perf::PerfConfig::default()
+    };
+    mica_passes::rewrite::perf::simulate_asm_perf_timeline_with_pressure(
+        &listing.assembly,
+        listing.target,
+        &pressure,
+        &cfg,
+        max_events,
+    )
+}
+
 /// Independently verify binary rewrite equivalence over ELF layout, CFG, dependencies, and hazards.
 pub fn verify_binary_equivalence(
     original: &[u8],

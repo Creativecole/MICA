@@ -839,3 +839,35 @@ fn perf_sim_penalizes_lds_bank_conflicts_per_op() {
     assert!(r_pln.stalls.lds_bank_conflict_cycles > 0);
     assert!(r_pln.total_cycles > r_swz.total_cycles);
 }
+
+#[test]
+fn perf_timeline_conserves_stalls_issues_and_truncation() {
+    let asm = "\
+        buffer_load_dword v1, v0, s[4:7], 0 offen\n\
+        s_waitcnt vmcnt(0)\n\
+        s_nop 2\n\
+        v_add_u32 v2, v1, 1\n\
+        s_endpgm\n";
+    let tl = perf::simulate_asm_perf_timeline(asm, Target::Gfx942, 4096).unwrap();
+    assert!(!tl.truncated);
+    assert_eq!(tl.issues.len() as u64, tl.summary.issued_instructions);
+    let mut vmem_s = 0u64;
+    let mut nop_s = 0u64;
+    let mut total_s = 0u64;
+    for st in &tl.stalls {
+        total_s += st.duration;
+        match st.reason.as_str() {
+            "vmem_wait" => vmem_s += st.duration,
+            "nop_stall" => nop_s += st.duration,
+            _ => {}
+        }
+    }
+    assert_eq!(total_s, tl.summary.stall_cycles);
+    assert_eq!(vmem_s, tl.summary.stalls.vmem_wait_cycles);
+    assert_eq!(nop_s, tl.summary.stalls.nop_stall_cycles);
+    assert!(tl.issues.windows(2).all(|w| w[0].cycle <= w[1].cycle));
+
+    let capped = perf::simulate_asm_perf_timeline(asm, Target::Gfx942, 2).unwrap();
+    assert!(capped.truncated);
+    assert_eq!(capped.issues.len(), 2);
+}

@@ -2,23 +2,23 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MICA · Wave inspector</title>
+<title>MICA · Wave &amp; Pipeline Inspector</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#0c1119;color:#ebf2ff;font:14px system-ui}
-main{max-width:1440px;margin:auto;padding:3vw}
+main{max-width:1480px;margin:auto;padding:2.5vw}
 header,nav,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 header{justify-content:space-between}
-h1{font-size:23px;letter-spacing:-.6px}strong{color:#65e4c8}
-h2{font:600 12px system-ui;text-transform:uppercase;letter-spacing:1px;color:#a5bbd4}
+h1{font-size:23px;letter-spacing:-.6px;margin:0}strong{color:#65e4c8}
+h2{font:600 12px system-ui;text-transform:uppercase;letter-spacing:1px;color:#a5bbd4;margin:0 0 8px}
 article,section{border:1px solid #2b384b;border-radius:12px;background:#121b28;padding:16px;min-width:0}
 article{display:flex;flex-direction:column}
-input,select,button{font:inherit;color:inherit;background:#1a293b;border:1px solid #34465e;padding:8px;border-radius:6px;min-width:0;max-width:100%}
+input,select,button{font:inherit;color:inherit;background:#1a293b;border:1px solid #34465e;padding:7px 10px;border-radius:6px;min-width:0;max-width:100%}
 button,select{cursor:pointer}button:hover{background:#29425d}
-nav{margin:18px 0}input[type=range]{flex:1;accent-color:#65e4c8;min-width:100px}
+nav{margin:16px 0}input[type=range]{flex:1;accent-color:#65e4c8;min-width:100px}
 .layout{display:grid;grid-template-columns:45% 1fr;gap:16px}
 aside{display:grid;gap:16px;min-width:0}
-#steps,#regs,code,#info,#detail{font:13px/1.6 ui-monospace,monospace}
+#steps,#regs,code,#info,#detail,#p-detail,.mono{font:13px/1.6 ui-monospace,monospace}
 #steps{height:63vh;overflow:auto;margin-top:10px}
 #steps button[hidden]{display:none}#steps button{display:block;text-align:left;white-space:pre;border:0;background:transparent;width:max-content;min-width:100%;padding:5px;color:#b3c6df}
 #steps button:hover,#steps button.active{background:#173f42;color:#75f6da}
@@ -28,12 +28,29 @@ aside{display:grid;gap:16px;min-width:0}
 #regs{max-height:26vh;overflow:auto;display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:4px}
 #regs div{white-space:pre;background:#1c293a;padding:5px}
 #regs .changed{color:#65e4c8;background:#173f42}
-#detail,#info,small{color:#a5bbd4}code{overflow-wrap:anywhere}
+#detail,#info,#p-detail,small{color:#a5bbd4}code{overflow-wrap:anywhere}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin:12px 0}
+.kpi{background:#172233;border:1px solid #2b384b;border-radius:10px;padding:10px 12px}
+.kpi .lbl{font-size:11px;text-transform:uppercase;letter-spacing:.8px;color:#93acc9}
+.kpi .val{font:600 18px/1.3 ui-monospace,monospace;margin-top:3px}
+.good{color:#5ee8b7}.bad{color:#ff8f6b}.muted{color:#93acc9}
+.stalls-bar{display:flex;height:14px;border-radius:7px;overflow:hidden;background:#1b2638;margin:6px 0}
+.legend{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:#b8cbe2;margin:8px 0}
+.swatch{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:middle}
+.gantt-wrap{overflow-x:auto;border:1px solid #263448;border-radius:8px;background:#0e1622;margin-top:8px}
+.gantt-wrap canvas{display:block;cursor:crosshair}
+.p-grid{display:grid;gap:14px}
+table.stbl{width:100%;border-collapse:collapse;font:12px/1.5 ui-monospace,monospace;margin-top:8px}
+table.stbl th,table.stbl td{text-align:right;padding:4px 8px;border-bottom:1px solid #223044}
+table.stbl th:first-child,table.stbl td:first-child{text-align:left}
+[hidden]{display:none !important}
 @media(max-width:850px){.layout{grid-template-columns:1fr}#steps{height:30vh}}
 </style>
 <main>
-<header><h1><strong>MICA</strong> / Wave inspector</h1><select id="capture" aria-label="Kernel and wave"></select></header>
+<header><h1><strong>MICA</strong> / Wave &amp; Pipeline Inspector</h1><select id="capture" aria-label="Capture selector"></select></header>
 <div id="info"></div>
+
+<div id="wave-view">
 <nav><button id="prev" aria-label="Previous step">←</button><button id="next" aria-label="Next step">→</button>
 <input id="slider" aria-label="Step" type="range" min="0"><output id="count"></output>
 <button id="jump">Next LDS</button></nav>
@@ -46,6 +63,30 @@ aside{display:grid;gap:16px;min-width:0}
 <section><div class="row"><h2>Observed registers</h2><select id="format" aria-label="Register format"><option>Hex</option><option>Float32</option><option>UInt32</option></select><small>Teal = changed this step</small></div>
 <div id="regs"></div></section>
 </aside></div>
+</div>
+
+<div id="pipe-view" class="p-grid" hidden>
+<div class="kpis" id="p-kpis"></div>
+<section>
+<div class="row" style="justify-content:space-between">
+  <h2>Pipeline Issue &amp; Stall Bubble Timeline</h2>
+  <div class="row">
+    <label class="muted">Zoom <input id="p-zoom" type="range" min="1" max="32" value="4" style="width:120px;flex:none"></label>
+    <select id="p-wave" aria-label="Filter wave"><option value="all">All waves</option></select>
+    <input id="p-search" placeholder="Highlight opcode (e.g. mfma, waitcnt)" aria-label="Highlight opcode">
+    <button id="p-bubble">Jump to biggest bubble</button>
+  </div>
+</div>
+<div class="legend" id="p-legend"></div>
+<div id="p-panels" class="p-grid"></div>
+<div id="p-detail" style="margin-top:10px">Hover or click any issue block or stall bubble to inspect cycles, wave, pipe, and latency.</div>
+</section>
+<section>
+<h2>Stall Attribution Breakdown (Uncalibrated CPU Scoreboard)</h2>
+<div id="p-bars"></div>
+<table class="stbl" id="p-table"></table>
+</section>
+</div>
 </main>
 <script type="application/json" id="data"><!--captures--></script>
 <script>
@@ -54,6 +95,25 @@ const $ = id => document.getElementById(id);
 const captures = JSON.parse($("data").textContent);
 const hex = n => n === null ? "end" : "0x" + n.toString(16);
 let events, banks, index, rows;
+
+const PIPES = ["mfma","valu","trans","salu","vmem","lds","smem","branch"];
+const PIPE_COLORS = {
+  mfma:"#9b7bff", valu:"#4fd1c5", trans:"#38bdf8", salu:"#6ee7b7",
+  vmem:"#f59e0b", lds:"#f97316", smem:"#eab308", branch:"#94a3b8", misc:"#64748b"
+};
+const STALL_META = [
+  ["vmem_wait", "vmem_wait_cycles", "VMEM wait", "#ef4444"],
+  ["lgkm_wait", "lgkm_wait_cycles", "LGKM wait", "#f59e0b"],
+  ["mfma_stall", "mfma_stall_cycles", "MFMA stall", "#a855f7"],
+  ["valu_raw", "valu_raw_cycles", "VALU RAW", "#06b6d4"],
+  ["lds_bank_conflict", "lds_bank_conflict_cycles", "LDS bank conflict", "#fb923c"],
+  ["barrier_wait", "barrier_wait_cycles", "Barrier wait", "#ec4899"],
+  ["nop_stall", "nop_stall_cycles", "NOP wait", "#f43f5e"],
+  ["pipe_contention", "pipe_contention_cycles", "Pipe contention", "#64748b"],
+];
+const STALL_COLOR = Object.fromEntries(STALL_META.map(m => [m[0], m[3]]));
+const STALL_LABEL = Object.fromEntries(STALL_META.map(m => [m[0], m[2]]));
+
 function cell(parent, text, cls="") {
   const el = document.createElement("div");
   el.textContent = text;
@@ -117,8 +177,235 @@ function show(i) {
   heatmap();
   registers();
 }
+
+let activePipe = null;
+let pipePanels = [];
+
+function fmtDelta(before, after, lowerBetter=true) {
+  if (after === null || after === undefined) return "";
+  const d = after - before;
+  const pct = before > 0 ? (100 * d / before).toFixed(1) : "0.0";
+  const sign = d > 0 ? "+" : "";
+  const cls = d === 0 ? "muted" : ((d < 0) === lowerBetter ? "good" : "bad");
+  return ` <span class="${cls}">(${sign}${d} / ${sign}${pct}%)</span>`;
+}
+
+function drawGantt(panel, maxCycle) {
+  const {tl, canvas, label} = panel;
+  const zoom = Number($("p-zoom").value);
+  const waveFilter = $("p-wave").value;
+  const query = $("p-search").value.trim().toLowerCase();
+  const leftPad = 76, topPad = 24, rowH = 22;
+  const lanes = ["stalls", ...PIPES];
+  const h = topPad + lanes.length * rowH + 10;
+  const pxPerCycle = Math.max(0.05, (900 / Math.max(1, maxCycle)) * zoom);
+  const w = Math.max(960, Math.min(24000, Math.ceil(leftPad + maxCycle * pxPerCycle + 40)));
+  panel.pxPerCycle = (w - leftPad - 40) / Math.max(1, maxCycle);
+  panel.leftPad = leftPad;
+  panel.topPad = topPad;
+  panel.rowH = rowH;
+  panel.lanes = lanes;
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#0e1622";
+  ctx.fillRect(0, 0, w, h);
+
+  // Cycle grid ticks.
+  const targetTicks = Math.max(6, Math.floor((w - leftPad) / 110));
+  const rawStep = Math.max(1, Math.ceil(maxCycle / targetTicks));
+  const mag = Math.pow(10, Math.floor(Math.log10(rawStep)));
+  const step = Math.ceil(rawStep / mag) * mag;
+  ctx.font = "11px ui-monospace, monospace";
+  for (let c = 0; c <= maxCycle; c += step) {
+    const x = leftPad + c * panel.pxPerCycle;
+    ctx.strokeStyle = "#1b283b";
+    ctx.beginPath(); ctx.moveTo(x, topPad - 6); ctx.lineTo(x, h); ctx.stroke();
+    ctx.fillStyle = "#7e97b5";
+    ctx.fillText(String(c), x + 2, 14);
+  }
+
+  // Swimlane backgrounds & labels.
+  lanes.forEach((lane, idx) => {
+    const y = topPad + idx * rowH;
+    ctx.fillStyle = idx % 2 ? "#111b2a" : "#0e1622";
+    ctx.fillRect(leftPad, y, w - leftPad, rowH);
+    ctx.strokeStyle = "#1a2638";
+    ctx.beginPath(); ctx.moveTo(0, y + rowH); ctx.lineTo(w, y + rowH); ctx.stroke();
+    ctx.fillStyle = idx === 0 ? "#f59e0b" : "#a5bbd4";
+    ctx.fillText(lane.toUpperCase(), 8, y + 15);
+  });
+
+  // Stall bubbles (lane 0 + translucent vertical highlight across pipes).
+  for (const s of tl.stalls) {
+    const x = leftPad + s.start * panel.pxPerCycle;
+    const bw = Math.max(1.5, s.duration * panel.pxPerCycle);
+    const col = STALL_COLOR[s.reason] || "#64748b";
+    ctx.fillStyle = col;
+    ctx.fillRect(x, topPad + 3, bw, rowH - 6);
+    ctx.globalAlpha = 0.08;
+    ctx.fillRect(x, topPad + rowH, bw, PIPES.length * rowH);
+    ctx.globalAlpha = 1;
+  }
+
+  // Issue blocks across execution pipes.
+  for (const ev of tl.issues) {
+    if (waveFilter !== "all" && String(ev.wave) !== waveFilter) continue;
+    const pIdx = PIPES.indexOf(ev.pipe);
+    if (pIdx < 0) continue;
+    const y = topPad + (pIdx + 1) * rowH + 3;
+    const x = leftPad + ev.cycle * panel.pxPerCycle;
+    const bw = Math.max(2, ev.duration * panel.pxPerCycle);
+    const matched = query && ev.instr.toLowerCase().includes(query);
+    ctx.fillStyle = matched ? "#ffffff" : (PIPE_COLORS[ev.pipe] || "#65e4c8");
+    ctx.globalAlpha = query && !matched ? 0.25 : (ev.wave % 2 ? 0.78 : 0.96);
+    ctx.fillRect(x, y, bw, rowH - 6);
+    ctx.globalAlpha = 1;
+    if (ev.lds_conflict_cycles > 0) {
+      ctx.strokeStyle = "#ff5a36";
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(x, y, bw, rowH - 6);
+    }
+  }
+
+  // End-of-kernel marker line.
+  const endX = leftPad + tl.summary.total_cycles * panel.pxPerCycle;
+  ctx.strokeStyle = "#65e4c8";
+  ctx.setLineDash([4, 3]);
+  ctx.beginPath(); ctx.moveTo(endX, topPad); ctx.lineTo(endX, h); ctx.stroke();
+  ctx.setLineDash([]);
+}
+
+function inspectPoint(panel, evt) {
+  const rect = panel.canvas.getBoundingClientRect();
+  const x = evt.clientX - rect.left;
+  const y = evt.clientY - rect.top;
+  const cyc = (x - panel.leftPad) / panel.pxPerCycle;
+  const laneIdx = Math.floor((y - panel.topPad) / panel.rowH);
+  if (cyc < 0 || laneIdx < 0 || laneIdx >= panel.lanes.length) return;
+  const {tl, label} = panel;
+  if (laneIdx === 0) {
+    const hit = tl.stalls.find(s => cyc >= s.start && cyc <= s.start + Math.max(s.duration, 2 / panel.pxPerCycle));
+    if (hit) {
+      $("p-detail").textContent = `[${label}] STALL ${STALL_LABEL[hit.reason] || hit.reason} · cycles ${hit.start}..${hit.start + hit.duration} (${hit.duration} cyc)`;
+      return;
+    }
+  } else {
+    const pipe = panel.lanes[laneIdx];
+    const waveFilter = $("p-wave").value;
+    const hit = tl.issues.find(ev =>
+      ev.pipe === pipe &&
+      (waveFilter === "all" || String(ev.wave) === waveFilter) &&
+      cyc >= ev.cycle && cyc <= ev.cycle + Math.max(ev.duration, 3 / panel.pxPerCycle)
+    );
+    if (hit) {
+      $("p-detail").textContent = `[${label}] cyc ${hit.cycle} · W${hit.wave} · pc#${hit.pc} · ${hit.pipe.toUpperCase()} (${hit.duration}c occ, ${hit.latency}c lat` +
+        (hit.lds_conflict_cycles ? `, +${hit.lds_conflict_cycles}c LDS conflict` : "") + `) · ${hit.instr}`;
+      return;
+    }
+  }
+  $("p-detail").textContent = `[${label}] cycle ~${Math.round(cyc)} · lane ${panel.lanes[laneIdx].toUpperCase()}`;
+}
+
+function redrawPipeline() {
+  if (!activePipe) return;
+  const maxCycle = Math.max(
+    activePipe.before.summary.total_cycles,
+    activePipe.after ? activePipe.after.summary.total_cycles : 0,
+    1
+  );
+  for (const panel of pipePanels) drawGantt(panel, maxCycle);
+}
+
+function showPipeline(cap) {
+  $("wave-view").hidden = true;
+  $("pipe-view").hidden = false;
+  activePipe = cap.pipeline;
+  const b = activePipe.before.summary;
+  const a = activePipe.after ? activePipe.after.summary : null;
+  $("info").textContent = `${cap.kernel} · ${b.target} · ${b.waves_per_simd} waves/SIMD (${b.occupancy_limiter}) · loop_iters=${b.loop_iters} · ${b.model_note}` +
+    (activePipe.before.truncated || (activePipe.after && activePipe.after.truncated) ? " · TIMELINE TRUNCATED" : "");
+
+  // KPI cards.
+  const kpis = [
+    ["Total cycles", b.total_cycles, a ? a.total_cycles : null, true],
+    ["Stall cycles", b.stall_cycles, a ? a.stall_cycles : null, true],
+    ["Busy cycles", b.busy_cycles, a ? a.busy_cycles : null, true],
+    ["IPC / SIMD", Number(b.ipc_per_simd.toFixed(3)), a ? Number(a.ipc_per_simd.toFixed(3)) : null, false],
+    ["Issued instrs", b.issued_instructions, a ? a.issued_instructions : null, true],
+    ["LDS conflicted ops", b.lds_conflicted_ops, a ? a.lds_conflicted_ops : null, true],
+  ];
+  $("p-kpis").innerHTML = kpis.map(([lbl, bv, av, lb]) =>
+    `<div class="kpi"><div class="lbl">${lbl}</div><div class="val">${av !== null ? `${bv} → ${av}` : bv}${av !== null ? fmtDelta(bv, av, lb) : ""}</div></div>`
+  ).join("");
+
+  // Legend.
+  $("p-legend").innerHTML =
+    STALL_META.map(m => `<span><i class="swatch" style="background:${m[3]}"></i>${m[2]}</span>`).join("") +
+    `<span class="muted">|</span>` +
+    PIPES.map(p => `<span><i class="swatch" style="background:${PIPE_COLORS[p]}"></i>${p.toUpperCase()}</span>`).join("");
+
+  // Wave selector.
+  const maxW = Math.max(b.waves_per_simd, a ? a.waves_per_simd : 1);
+  $("p-wave").replaceChildren(new Option("All waves", "all"));
+  for (let w = 0; w < maxW; w++) $("p-wave").add(new Option(`Wave ${w}`, String(w)));
+
+  // Build Gantt panels (synced scroll for before/after).
+  $("p-panels").replaceChildren();
+  pipePanels = [];
+  const entries = a
+    ? [["Before (Original)", activePipe.before], ["After (Rewritten)", activePipe.after]]
+    : [["Pipeline Timeline", activePipe.before]];
+  for (const [label, tl] of entries) {
+    const box = document.createElement("div");
+    const hdr = document.createElement("div");
+    hdr.className = "row";
+    hdr.innerHTML = `<strong>${label}</strong><span class="muted mono">${tl.summary.total_cycles} cyc · ${tl.issues.length} issues · ${tl.stalls.length} bubbles${tl.truncated ? " (capped)" : ""}</span>`;
+    const wrap = document.createElement("div");
+    wrap.className = "gantt-wrap";
+    const canvas = document.createElement("canvas");
+    wrap.append(canvas);
+    box.append(hdr, wrap);
+    $("p-panels").append(box);
+    const panel = {label, tl, wrap, canvas};
+    canvas.onmousemove = evt => inspectPoint(panel, evt);
+    canvas.onclick = evt => inspectPoint(panel, evt);
+    wrap.onscroll = () => {
+      for (const other of pipePanels) if (other !== panel) other.wrap.scrollLeft = wrap.scrollLeft;
+    };
+    pipePanels.push(panel);
+  }
+
+  // Stall bars & table.
+  const mkBar = (title, s) => {
+    const tot = Math.max(1, s.stall_cycles);
+    const segs = STALL_META.map(([,field,lbl,col]) => {
+      const v = s.stalls[field] || 0;
+      return v > 0 ? `<div style="width:${(100*v/tot).toFixed(2)}%;background:${col}" title="${lbl}: ${v} cyc"></div>` : "";
+    }).join("");
+    return `<div class="muted mono">${title}: ${s.stall_cycles} stall cyc / ${s.total_cycles} total</div><div class="stalls-bar">${segs}</div>`;
+  };
+  $("p-bars").innerHTML = mkBar("Before", b) + (a ? mkBar("After", a) : "");
+  $("p-table").innerHTML = `<thead><tr><th>Stall reason</th><th>Before</th>${a ? "<th>After</th><th>Delta</th>" : ""}</tr></thead><tbody>` +
+    STALL_META.map(([,field,lbl,col]) => {
+      const bv = b.stalls[field] || 0, av = a ? (a.stalls[field] || 0) : null;
+      return `<tr><td><i class="swatch" style="background:${col}"></i>${lbl}</td><td>${bv}</td>` +
+        (a ? `<td>${av}</td><td>${fmtDelta(bv, av, true) || "0"}</td>` : "") + `</tr>`;
+    }).join("") + `</tbody>`;
+
+  redrawPipeline();
+}
+
 function select() {
-  const {trace,lds} = captures[$("capture").value].report;
+  const cap = captures[$("capture").value];
+  if (cap.kind === "pipeline" || cap.pipeline) {
+    showPipeline(cap);
+    return;
+  }
+  activePipe = null;
+  $("pipe-view").hidden = true;
+  $("wave-view").hidden = false;
+  const {trace,lds} = cap.report;
   events = trace.events;
   banks = lds.banks;
   $("info").textContent = `Grid total · ${lds.issues} LDS issues · ${lds.conflicted_phases}/${lds.phases} conflicted phases · ${banks} banks${trace.truncated?" · TRACE TRUNCATED":""}`;
@@ -136,11 +423,18 @@ function select() {
   const conflict = events.findIndex(e=>e.lds?.phase_ways.some(n=>n>1));
   show(conflict>=0 ? conflict : events.findIndex(e=>e.lds));
 }
-captures.forEach(({kernel,target,report},i)=>{
-  const {group,wave,lane} = report.trace.events[0];
-  $("capture").add(new Option(`${kernel} · ${target} · group ${group} · wave ${wave} · lane ${lane}`,i));
+
+captures.forEach((cap,i)=>{
+  if (cap.kind === "pipeline" || cap.pipeline) {
+    const mode = cap.pipeline.after ? "before vs after" : "pipeline";
+    $("capture").add(new Option(`${cap.kernel} · ${cap.target} · ${mode}`, i));
+  } else {
+    const {group,wave,lane} = cap.report.trace.events[0];
+    $("capture").add(new Option(`${cap.kernel} · ${cap.target} · group ${group} · wave ${wave} · lane ${lane}`,i));
+  }
 });
-$("capture").value = Math.max(0,captures.findIndex(c=>c.kernel==="gemm_v2"));
+const defIdx = captures.findIndex(c => c.kind === "pipeline" || c.kernel === "gemm_v2");
+$("capture").value = Math.max(0, defIdx);
 $("capture").onchange = select;
 $("phase").onchange = heatmap;
 $("format").onchange = registers;
@@ -153,6 +447,17 @@ $("jump").onclick = ()=>{
   show(i);
 };
 $("filter").oninput = e=>rows.forEach(r=>r.hidden=!r.textContent.toLowerCase().includes(e.target.value.toLowerCase()));
+$("p-zoom").oninput = redrawPipeline;
+$("p-wave").onchange = redrawPipeline;
+$("p-search").oninput = redrawPipeline;
+$("p-bubble").onclick = () => {
+  if (!activePipe || !pipePanels.length) return;
+  const biggest = activePipe.before.stalls.reduce((best, s) => (!best || s.duration > best.duration ? s : best), null);
+  if (!biggest) return;
+  const p = pipePanels[0];
+  p.wrap.scrollLeft = Math.max(0, p.leftPad + biggest.start * p.pxPerCycle - 160);
+  $("p-detail").textContent = `[Before] Biggest bubble: ${STALL_LABEL[biggest.reason] || biggest.reason} · cycles ${biggest.start}..${biggest.start + biggest.duration} (${biggest.duration} cyc)`;
+};
 select();
 </script>
 </html>

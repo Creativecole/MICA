@@ -177,3 +177,14 @@ def analyze_binary(image: bytes) -> dict:
 def simulate_perf(image: bytes, *, loop_iters: int = 8, waves: int | None = None) -> dict:
     """Simulate uncalibrated multi-wavefront SIMD cycles and stall breakdown."""
     return json.loads(_native.simulate_perf(bytes(image), loop_iters, waves))
+
+
+def simulate_perf_timeline(
+    image: bytes,
+    *,
+    loop_iters: int = 4,
+    waves: int | None = None,
+    max_events: int = 4000,
+) -> dict:
+    """Simulate multi-wavefront SIMD cycles with bounded per-instruction issue/stall timeline."""
+    return json.loads(_native.simulate_perf_timeline(bytes(image), loop_iters, waves, max_events))

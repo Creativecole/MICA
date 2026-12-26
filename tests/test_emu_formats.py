@@ -47,6 +47,42 @@ def test_viewer(tmp_path):
     assert json.loads(payload) == json.loads(report.read_text())["results"]
 
 
+def test_viewer_pipeline_before_after_and_cli(tmp_path):
+    from mica import benchmark_binary, optimize_binary
+
+    orig = compile(build_vadd()).emit_co()
+    opt = optimize_binary(orig).rebuilt
+    orig_p, opt_p = tmp_path / "orig.co", tmp_path / "opt.co"
+    orig_p.write_bytes(orig)
+    opt_p.write_bytes(opt)
+
+    # 1. Direct CLI `--pipeline orig.co opt.co -o pipe.html` with XSS-safe label escaping.
+    out_html = tmp_path / "pipe.html"
+    bad_label = "</script><img src=x>"
+    assert (
+        trace_view.main(
+            ["--pipeline", str(orig_p), str(opt_p), "--label", bad_label, "--loop-iters", "2", "-o", str(out_html)]
+        )
+        == 0
+    )
+    html = out_html.read_text(encoding="utf-8")
+    assert bad_label not in html
+    captures = json.loads(html.split('id="data">')[1].split("</script>")[0])
+    assert len(captures) == 1
+    assert captures[0]["kind"] == "pipeline"
+    assert captures[0]["pipeline"]["before"]["issues"]
+    assert captures[0]["pipeline"]["after"]["issues"]
+
+    # 2. Rendering directly from `benchmark_binary(..., include_timeline=True)` JSON report.
+    bench_p = tmp_path / "bench.json"
+    bench_p.write_text(json.dumps(benchmark_binary(orig, opt, include_timeline=True)), encoding="utf-8")
+    html_from_bench = trace_view.render([bench_p])
+    caps2 = json.loads(html_from_bench.split('id="data">')[1].split("</script>")[0])
+    assert caps2[0]["kind"] == "pipeline"
+    assert caps2[0]["pipeline"]["before"]["summary"]["target"] == "gfx942"
+    assert caps2[0]["pipeline"]["after"]["summary"]["target"] == "gfx942"
+
+
 def test_compat_batch_preserves_failures(tmp_path):
     good = compile(build_vadd()).save_co(tmp_path / "valid.co")
     bad = tmp_path / "invalid.co"

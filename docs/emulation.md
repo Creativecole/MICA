@@ -111,6 +111,7 @@ uv run python -m tools.run_aiter_kernels --cache-dir target/aiter --check-async 
 uv run python -m tools.run_emu_diff --target gfx942 --trace -o cpu.json
 uv run python -m tools.run_emu_diff --target gfx950 --kernel gemm_v3 --trace --wave 2 --lane 9 -o trace.json
 uv run python -m tools.trace_view cpu.json trace.json -o trace.html
+uv run python -m tools.trace_view --pipeline orig.co opt.co -o pipeline.html
 ```
 
 Pass `trace=True` for wave 0 or `TraceConfig(group=(0, 0), wave=2, lane=9, limit=4096)` (CLI `--group X Y`, `--wave`, `--lane`, `--limit` in `1..100000`). Truncation still runs the entire grid.

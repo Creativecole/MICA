@@ -150,6 +150,131 @@ pub struct CycleStallReport {
     pub pipes: PipeUtilization,
 }
 
+/// One simulated instruction issue recorded in a pipeline timeline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineIssue {
+    /// Shader clock at which the instruction issued.
+    pub cycle: u64,
+    /// Pipe occupancy duration in shader clocks (including LDS conflict penalty).
+    pub duration: u64,
+    /// Result completion latency in shader clocks.
+    pub latency: u64,
+    /// Resident wave index (`0..waves_per_simd`).
+    pub wave: u8,
+    /// Instruction index in the decoded flow.
+    pub pc: usize,
+    /// Execution pipe name (`"mfma"`, `"valu"`, `"vmem"`, `"lds"`, ...).
+    pub pipe: String,
+    /// Disassembled instruction text.
+    pub instr: String,
+    /// Extra LDS bank-conflict cycles attributed to this issue.
+    pub lds_conflict_cycles: u64,
+}
+
+/// One contiguous SIMD-wide stall bubble recorded in a pipeline timeline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineStall {
+    /// Shader clock at which the stall bubble began.
+    pub start: u64,
+    /// Bubble width in shader clocks.
+    pub duration: u64,
+    /// Attributed stall reason matching [`StallBreakdown`] fields.
+    pub reason: String,
+}
+
+/// Full cycle summary plus bounded per-instruction issue and stall-bubble timeline.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CycleTimelineReport {
+    /// Aggregate cycle, stall, and pipe utilization report.
+    pub summary: CycleStallReport,
+    /// Event cap applied to each of `issues` and `stalls`.
+    pub max_events: usize,
+    /// `true` when either `issues` or `stalls` reached `max_events`.
+    pub truncated: bool,
+    /// Per-instruction issue events in chronological order.
+    pub issues: Vec<TimelineIssue>,
+    /// Contiguous SIMD stall bubbles in chronological order.
+    pub stalls: Vec<TimelineStall>,
+}
+
+fn pipe_name(pipe: ExecPipe) -> &'static str {
+    match pipe {
+        ExecPipe::Valu => "valu",
+        ExecPipe::Trans => "trans",
+        ExecPipe::Mfma => "mfma",
+        ExecPipe::Salu => "salu",
+        ExecPipe::Vmem => "vmem",
+        ExecPipe::Lds => "lds",
+        ExecPipe::Smem => "smem",
+        ExecPipe::Branch => "branch",
+        ExecPipe::Misc => "misc",
+    }
+}
+
+struct TimelineSink {
+    issues: Vec<TimelineIssue>,
+    stalls: Vec<TimelineStall>,
+    max_events: usize,
+    truncated: bool,
+}
+
+impl TimelineSink {
+    fn new(max_events: usize) -> Self {
+        Self {
+            issues: Vec::with_capacity(max_events.min(4096)),
+            stalls: Vec::with_capacity(max_events.min(2048)),
+            max_events,
+            truncated: false,
+        }
+    }
+
+    fn push_stall(&mut self, start: u64, duration: u64, reason: &'static str) {
+        if duration == 0 {
+            return;
+        }
+        if self.stalls.len() < self.max_events {
+            self.stalls.push(TimelineStall {
+                start,
+                duration,
+                reason: reason.to_owned(),
+            });
+        } else {
+            self.truncated = true;
+        }
+    }
+
+    fn record_stall(&mut self, start: u64, reason: StallReason, delta: u64) {
+        match reason {
+            StallReason::VmemWait => self.push_stall(start, delta, "vmem_wait"),
+            StallReason::LgkmWait(lds_extra) => {
+                let conflict = lds_extra.min(delta);
+                let wait = delta - conflict;
+                self.push_stall(start, wait, "lgkm_wait");
+                self.push_stall(start + wait, conflict, "lds_bank_conflict");
+            }
+            StallReason::ValuRaw => self.push_stall(start, delta, "valu_raw"),
+            StallReason::Mfma => self.push_stall(start, delta, "mfma_stall"),
+            StallReason::Barrier => self.push_stall(start, delta, "barrier_wait"),
+            StallReason::Nop => self.push_stall(start, delta, "nop_stall"),
+            StallReason::PipeContention => self.push_stall(start, delta, "pipe_contention"),
+            StallReason::LdsPipe(lds_extra) => {
+                let conflict = lds_extra.min(delta);
+                let base = delta - conflict;
+                self.push_stall(start, base, "pipe_contention");
+                self.push_stall(start + base, conflict, "lds_bank_conflict");
+            }
+        }
+    }
+
+    fn record_issue(&mut self, ev: TimelineIssue) {
+        if self.issues.len() < self.max_events {
+            self.issues.push(ev);
+        } else {
+            self.truncated = true;
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StallReason {
     VmemWait,
@@ -365,6 +490,51 @@ pub fn simulate_asm_perf_with_pressure(
     Ok(simulate_flow_perf_with_pressure(&f, target, pressure, cfg))
 }
 
+/// Simulates multi-wavefront execution and captures a bounded issue/stall timeline.
+pub fn simulate_asm_perf_timeline(
+    asm_text: &str,
+    target: Target,
+    max_events: usize,
+) -> Result<CycleTimelineReport, String> {
+    let pressure = analyze_register_pressure(asm_text, target)?;
+    simulate_asm_perf_timeline_with_pressure(
+        asm_text,
+        target,
+        &pressure,
+        &PerfConfig::default(),
+        max_events,
+    )
+}
+
+/// Simulates multi-wavefront SIMD execution with ELF pressure metadata and timeline recording.
+pub fn simulate_asm_perf_timeline_with_pressure(
+    asm_text: &str,
+    target: Target,
+    pressure: &RegisterPressureReport,
+    cfg: &PerfConfig,
+    max_events: usize,
+) -> Result<CycleTimelineReport, String> {
+    let f = flow::flow(asm_text)?;
+    let (lds, lds_per_op) = analyze_flow_lds_conflicts_with_ops(&f, target);
+    let mut sink = TimelineSink::new(max_events);
+    let summary = simulate_flow_perf_core(
+        &f,
+        target,
+        pressure,
+        cfg,
+        &lds_per_op,
+        lds.conflicted_ops,
+        Some(&mut sink),
+    );
+    Ok(CycleTimelineReport {
+        summary,
+        max_events,
+        truncated: sink.truncated,
+        issues: sink.issues,
+        stalls: sink.stalls,
+    })
+}
+
 /// Simulates multi-wavefront SIMD execution directly on a pre-built CFG [`flow::Flow`].
 pub(crate) fn simulate_flow_perf_with_pressure(
     f: &flow::Flow,
@@ -373,7 +543,15 @@ pub(crate) fn simulate_flow_perf_with_pressure(
     cfg: &PerfConfig,
 ) -> CycleStallReport {
     let (lds, lds_per_op) = analyze_flow_lds_conflicts_with_ops(f, target);
-    simulate_flow_perf_core(f, target, pressure, cfg, &lds_per_op, lds.conflicted_ops)
+    simulate_flow_perf_core(
+        f,
+        target,
+        pressure,
+        cfg,
+        &lds_per_op,
+        lds.conflicted_ops,
+        None,
+    )
 }
 
 /// Fast cycle-model simulation reusing caller-supplied per-op LDS conflict extras (skipping
@@ -385,7 +563,7 @@ pub(crate) fn simulate_flow_perf_fast(
     cfg: &PerfConfig,
 ) -> CycleStallReport {
     let zeros = vec![0usize; f.instrs.len()];
-    simulate_flow_perf_core(f, target, pressure, cfg, &zeros, 0)
+    simulate_flow_perf_core(f, target, pressure, cfg, &zeros, 0, None)
 }
 
 fn simulate_flow_perf_core(
@@ -395,6 +573,7 @@ fn simulate_flow_perf_core(
     cfg: &PerfConfig,
     lds_per_op: &[usize],
     lds_conflicted_ops: usize,
+    mut timeline: Option<&mut TimelineSink>,
 ) -> CycleStallReport {
     let pre: Vec<PreInstr> = f
         .instrs
@@ -515,6 +694,9 @@ fn simulate_flow_perf_core(
                 break;
             }
             let delta = next_t - t;
+            if let Some(sink) = timeline.as_deref_mut() {
+                sink.record_stall(t, reason, delta);
+            }
             t = next_t;
             stall_cycles += delta;
             attribute_stall(&mut stalls, reason, delta);
@@ -555,6 +737,18 @@ fn simulate_flow_perf_core(
             Some(OpClass::DsRead | OpClass::DsWrite) => pi.result_latency + lds_extra,
             _ => pi.result_latency,
         };
+        if let Some(sink) = timeline.as_deref_mut() {
+            sink.record_issue(TimelineIssue {
+                cycle: t,
+                duration: occ,
+                latency: lat,
+                wave: wi as u8,
+                pc,
+                pipe: pipe_name(pi.pipe).to_owned(),
+                instr: f.instrs[pc].text.trim().to_owned(),
+                lds_conflict_cycles: lds_extra,
+            });
+        }
 
         if let Some((vm, lgkm)) = pi.wait {
             if let Some(v) = vm {

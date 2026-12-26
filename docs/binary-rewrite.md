@@ -7,7 +7,8 @@ images, including a candidate produced outside MICA.
 ```sh
 uv run --no-sync mica optimize vadd.co -o scheduled.co
 uv run --no-sync mica verify --equivalence vadd.co scheduled.co --case vadd --seed 7
-uv run --no-sync mica benchmark vadd.co scheduled.co --case vadd --json
+uv run --no-sync mica benchmark vadd.co scheduled.co --case vadd --timeline-json timeline.json --json
+uv run --no-sync python -m tools.trace_view timeline.json -o pipeline.html
 ```
 
 ## Reading a result

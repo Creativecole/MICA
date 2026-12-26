@@ -271,3 +271,55 @@ def test_wait_fields_survive_export_counter_and_raw_encoding(tmp_path, target, l
         assert analyze_binary(image)["metrics"][f"{queue}_waits"] == 1
         reports.append(report["total_cycles"])
     assert reports[0] == reports[1] == reports[2] > 3
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_perf_timeline_and_benchmark_timeline_json(tmp_path: Path, target: str) -> None:
+    import json
+    from mica import simulate_perf_timeline
+    from mica.binary import main as binary_main
+
+    k = build_gemm_v2_lds_mfma(target=target)
+    orig = mica_compile(k).emit_co()
+    opt = optimize_binary(orig)
+
+    tl = simulate_perf_timeline(orig, loop_iters=2, waves=2, max_events=8000)
+    assert tl["truncated"] is False
+    assert tl["summary"]["target"] == target
+    assert tl["summary"]["waves_per_simd"] == 2
+    assert len(tl["issues"]) == tl["summary"]["issued_instructions"]
+    assert all(a["cycle"] <= b["cycle"] for a, b in zip(tl["issues"], tl["issues"][1:]))
+
+    # Stall bubble segments must exactly conserve total stall cycles and per-reason breakdown.
+    by_reason: dict[str, int] = {}
+    for st in tl["stalls"]:
+        by_reason[st["reason"]] = by_reason.get(st["reason"], 0) + st["duration"]
+    assert sum(by_reason.values()) == tl["summary"]["stall_cycles"]
+    for reason, field in (
+        ("vmem_wait", "vmem_wait_cycles"),
+        ("lgkm_wait", "lgkm_wait_cycles"),
+        ("valu_raw", "valu_raw_cycles"),
+        ("mfma_stall", "mfma_stall_cycles"),
+        ("lds_bank_conflict", "lds_bank_conflict_cycles"),
+        ("barrier_wait", "barrier_wait_cycles"),
+        ("nop_stall", "nop_stall_cycles"),
+        ("pipe_contention", "pipe_contention_cycles"),
+    ):
+        assert by_reason.get(reason, 0) == tl["summary"]["stalls"][field]
+
+    capped = simulate_perf_timeline(orig, loop_iters=2, waves=2, max_events=10)
+    assert capped["truncated"] is True
+    assert len(capped["issues"]) == 10
+
+    bench = benchmark_binary(orig, opt.rebuilt, include_timeline=True, timeline_loop_iters=2)
+    assert "perf_timeline" in bench
+    assert bench["perf_timeline"]["before"]["issues"]
+    assert bench["perf_timeline"]["after"]["issues"]
+
+    orig_p, opt_p, out_json = tmp_path / "orig.co", tmp_path / "opt.co", tmp_path / "bench_tl.json"
+    orig_p.write_bytes(orig)
+    opt_p.write_bytes(opt.rebuilt)
+    assert binary_main(["benchmark", str(orig_p), str(opt_p), "--timeline-json", str(out_json), "--json"]) == 0
+    saved = json.loads(out_json.read_text(encoding="utf-8"))
+    assert saved["perf_timeline"]["before"]["summary"]["target"] == target
+    assert saved["perf_timeline"]["after"]["summary"]["target"] == target
