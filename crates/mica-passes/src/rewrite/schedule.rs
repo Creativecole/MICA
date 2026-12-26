@@ -540,6 +540,7 @@ pub(super) fn fill_nop_slots(
     let max_v = liveness.report.peak_live_vgprs;
     let max_s = liveness.report.peak_live_sgprs;
     let mut fast_meta = precompute_fast_wait_meta(&flow);
+    let mut haz_model = HazardModel::new(&flow);
     let mut item_to_instr = build_item_to_instr(items);
     let mut protected = clause_protected(items);
     let mut blocks = collect_blocks(items);
@@ -692,8 +693,11 @@ pub(super) fn fill_nop_slots(
                 break;
             }
 
-            let mut haz_model = HazardModel::new(&flow);
-            haz_model.permute_range(lo_i, &span_order);
+            if gq > nop_pos {
+                haz_model.rotate_right(lo_i, hi_i);
+            } else {
+                haz_model.rotate_left(lo_i, hi_i);
+            }
             let win_lo = lo_i.min(new_nop_i);
             let win_hi = hi_i.max(new_nop_i) + 1;
 
@@ -720,6 +724,12 @@ pub(super) fn fill_nop_slots(
 
             let Some(outcome) = improved else {
                 fast_meta[lo_i..=hi_i].clone_from_slice(&saved_meta);
+                haz_model.set_step(new_nop_i, u32::from(orig_imm) + 1);
+                if gq > nop_pos {
+                    haz_model.rotate_left(lo_i, hi_i);
+                } else {
+                    haz_model.rotate_right(lo_i, hi_i);
+                }
                 break;
             };
 
@@ -753,6 +763,7 @@ pub(super) fn fill_nop_slots(
             bcfg = flow.block_cfg();
             liveness = pressure::analyze_flow_liveness(&flow, target);
             fast_meta = precompute_fast_wait_meta(&flow);
+            haz_model = HazardModel::new(&flow);
             item_to_instr = build_item_to_instr(items);
             protected = clause_protected(items);
             blocks = collect_blocks(items);

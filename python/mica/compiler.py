@@ -34,7 +34,16 @@ class CompiledKernel:
     manifest: dict[str, Any]
     diagnostics: list[dict[str, Any]]
     summary: str
-    _artifact_json: str
+    _handle: Any = None
+    _artifact_json_cache: str | None = None
+
+    @property
+    def _artifact_json(self) -> str:
+        if self._artifact_json_cache is None:
+            if self._handle is None:
+                raise RuntimeError("compiled kernel has neither native handle nor cached JSON")
+            self._artifact_json_cache = str(self._handle.to_json())
+        return self._artifact_json_cache
 
     @property
     def name(self) -> str:
@@ -46,6 +55,8 @@ class CompiledKernel:
 
     def emit_co(self) -> bytes:
         """Emits a self-contained AMDGPU ELF64 `.co` code object via the native Rust codec."""
+        if self._handle is not None:
+            return bytes(self._handle.emit_co())
         return bytes(_native.emit_code_object_bytes(self._artifact_json))
 
     def emulate(
@@ -91,14 +102,30 @@ def compile(
     insert_hazards: bool = True,
     verify_waits: bool = True,
     schedule: bool = False,
+    debug_lines: bool = False,
     **kwargs: Any,
 ) -> CompiledKernel:
     """Compiles a [`KernelDef`] (or kernel generator callable) via the Rust backend."""
     kdef = kernel(**kwargs) if callable(kernel) and not isinstance(kernel, KernelDef) else kernel
-    ir_json = json.dumps(kdef.build_ir())
+    ir_json = json.dumps(kdef.build_ir(capture_lines=debug_lines))
     try:
-        artifact_json = _native.compile_program_json(ir_json, insert_hazards, verify_waits, schedule)
+        handle = _native.compile_program_handle(ir_json, insert_hazards, verify_waits, schedule)
     except ValueError as exc:
+        if not debug_lines:
+            # Retry with Python source-line capture only on failure so error diagnostics keep line numbers.
+            try:
+                retry_json = json.dumps(kdef.build_ir(capture_lines=True))
+                handle = _native.compile_program_handle(retry_json, insert_hazards, verify_waits, schedule)
+            except ValueError as retry_exc:
+                exc = retry_exc
+            else:
+                return CompiledKernel(
+                    asm=handle.asm,
+                    manifest=json.loads(handle.manifest_json()),
+                    diagnostics=json.loads(handle.diagnostics_json()),
+                    summary=handle.summary,
+                    _handle=handle,
+                )
         raw = str(exc)
         try:
             diags = json.loads(raw)
@@ -108,11 +135,10 @@ def compile(
             pass
         raise CompileError([{"severity": "Error", "kind": "CompileError", "message": raw}]) from None
 
-    data = json.loads(artifact_json)
     return CompiledKernel(
-        asm=data["asm"],
-        manifest=data["manifest"],
-        diagnostics=data["diagnostics"],
-        summary=data["summary"],
-        _artifact_json=artifact_json,
+        asm=handle.asm,
+        manifest=json.loads(handle.manifest_json()),
+        diagnostics=json.loads(handle.diagnostics_json()),
+        summary=handle.summary,
+        _handle=handle,
     )

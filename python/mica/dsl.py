@@ -124,6 +124,7 @@ class Builder:
         target: str = "gfx942",
         wgsize: int = 256,
         workgroup_ids: tuple[bool, bool, bool] = (True, False, False),
+        capture_lines: bool = True,
     ) -> None:
         self.name = name
         self.args = args
@@ -132,6 +133,7 @@ class Builder:
         self.target = target.lower()
         self.wgsize = wgsize
         self.workgroup_ids = list(workgroup_ids)
+        self._capture_lines = capture_lines
         self.user_sgpr_count = 2
         self._values: list[dict[str, Any]] = []
         self._instrs: list[dict[str, Any]] = []
@@ -296,7 +298,7 @@ class Builder:
                 "mods": mods or [],
                 "lds_access": lds_access,
                 "comment": comment,
-                "source_line": _caller_line(),
+                "source_line": _caller_line() if self._capture_lines else None,
                 "store_order": store_order,
             }
         )
@@ -316,7 +318,7 @@ class Builder:
                 "mods": [],
                 "lds_access": None,
                 "comment": None,
-                "source_line": _caller_line(),
+                "source_line": _caller_line() if self._capture_lines else None,
                 "store_order": False,
             }
         )
@@ -334,7 +336,7 @@ class Builder:
                 "mods": [],
                 "lds_access": None,
                 "comment": None,
-                "source_line": _caller_line(),
+                "source_line": _caller_line() if self._capture_lines else None,
                 "store_order": False,
             }
         )
@@ -351,7 +353,7 @@ class Builder:
                 "mods": [],
                 "lds_access": None,
                 "comment": None,
-                "source_line": _caller_line(),
+                "source_line": _caller_line() if self._capture_lines else None,
                 "store_order": False,
             }
         )
@@ -368,7 +370,7 @@ class Builder:
                 "mods": [],
                 "lds_access": None,
                 "comment": None,
-                "source_line": _caller_line(),
+                "source_line": _caller_line() if self._capture_lines else None,
                 "store_order": False,
             }
         )
@@ -711,7 +713,7 @@ class KernelDef:
     workgroup_ids: tuple[bool, bool, bool] = (True, False, False)
     meta: dict[str, Any] = field(default_factory=dict)
 
-    def build_ir(self) -> dict[str, Any]:
+    def build_ir(self, *, capture_lines: bool = True) -> dict[str, Any]:
         """Executes `body` with a fresh [`Builder`] and returns the IR dictionary."""
         b = Builder(
             self.name,
@@ -719,6 +721,7 @@ class KernelDef:
             target=self.target,
             wgsize=self.wgsize,
             workgroup_ids=self.workgroup_ids,
+            capture_lines=capture_lines,
         )
         self.body(b)
         return b.to_ir_dict()

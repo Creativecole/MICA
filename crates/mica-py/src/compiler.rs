@@ -6,6 +6,63 @@ use pyo3::types::PyBytes;
 
 use crate::{to_json, to_py_err};
 
+#[pyclass(frozen)]
+struct PyCompiledArtifact {
+    inner: mica_codegen::CompileArtifact,
+}
+
+#[pymethods]
+impl PyCompiledArtifact {
+    #[getter]
+    fn asm(&self) -> &str {
+        &self.inner.asm
+    }
+
+    #[getter]
+    fn summary(&self) -> &str {
+        &self.inner.summary
+    }
+
+    fn manifest_json(&self) -> PyResult<String> {
+        to_json(&self.inner.manifest)
+    }
+
+    fn diagnostics_json(&self) -> PyResult<String> {
+        to_json(&self.inner.diagnostics)
+    }
+
+    fn emit_co<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let bytes = mica_codegen::emit_code_object(&self.inner).map_err(to_py_err)?;
+        Ok(PyBytes::new(py, &bytes))
+    }
+
+    fn to_json(&self) -> PyResult<String> {
+        to_json(&self.inner)
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature=(program_json,insert_hazards,verify_waits,schedule=false))]
+fn compile_program_handle(
+    program_json: &str,
+    insert_hazards: bool,
+    verify_waits: bool,
+    schedule: bool,
+) -> PyResult<PyCompiledArtifact> {
+    let prog: mica_ir::Program = serde_json::from_str(program_json).map_err(to_py_err)?;
+    let opts = mica_codegen::CompileOptions {
+        schedule,
+        insert_hazards,
+        verify_waits,
+        ..mica_codegen::CompileOptions::default()
+    };
+    let inner = mica_codegen::compile_program(&prog, opts).map_err(|diags| {
+        let payload = serde_json::to_string(&diags).unwrap_or_else(|_| format!("{diags:?}"));
+        PyValueError::new_err(payload)
+    })?;
+    Ok(PyCompiledArtifact { inner })
+}
+
 #[pyfunction]
 #[pyo3(signature=(program_json,insert_hazards,verify_waits,schedule=false))]
 fn compile_program_json(
@@ -141,6 +198,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(reencode_text, m)?)?;
     m.add_function(wrap_pyfunction!(roundtrip_co, m)?)?;
     m.add_function(wrap_pyfunction!(assemble_external, m)?)?;
+    m.add_class::<PyCompiledArtifact>()?;
+    m.add_function(wrap_pyfunction!(compile_program_handle, m)?)?;
     m.add_function(wrap_pyfunction!(compile_program_json, m)?)?;
     m.add_function(wrap_pyfunction!(emit_code_object_bytes, m)?)?;
     Ok(())

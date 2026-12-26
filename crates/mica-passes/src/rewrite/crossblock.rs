@@ -13,6 +13,10 @@ use super::{
     pressure::{self, RegBits},
     schedule, Item, WaitOptStats,
 };
+use crate::{
+    hazards::HazardModel,
+    waitcnt::{precompute_fast_wait_meta, verify_flow_waits_clean_with_cfg},
+};
 
 // Only full-width writes to numbered registers are candidates. New opcodes,
 // partial writes, lane permutations and conditional destinations need a proof
@@ -321,12 +325,15 @@ pub(super) fn schedule_linear_superblocks(
         return Ok(());
     }
     let cfg = items_to_flow(items)?;
+    let bcfg = cfg.block_cfg();
     let protected = clause_protected(items);
     let item_to_instr = schedule::build_item_to_instr(items);
     let all_rws: Vec<dep::FullRw> = cfg.instrs.iter().map(dep::full_rw).collect();
     let liveness = pressure::analyze_flow_liveness(&cfg, target);
     let max_v = liveness.report.peak_live_vgprs;
     let max_s = liveness.report.peak_live_sgprs;
+    let mut fast_meta = precompute_fast_wait_meta(&cfg);
+    let mut haz_model = HazardModel::new(&cfg);
 
     let mut pos = 0usize;
     while pos < items.len() {
@@ -400,14 +407,12 @@ pub(super) fn schedule_linear_superblocks(
                     max_v,
                     max_s,
                 ) {
-                    let mut trial = items.to_vec();
                     let mut moved = 0usize;
                     let mut crossed_label = 0usize;
                     let mut load_hoist = 0usize;
                     for (new_i, &old_i) in order.iter().enumerate() {
                         let dst_pos = instr_positions[new_i];
                         let src_pos = instr_positions[old_i];
-                        trial[dst_pos] = Item::Instr(cfg.instrs[i_start + old_i].clone());
                         if new_i != old_i {
                             moved += 1;
                             let (lo, hi) = if dst_pos < src_pos {
@@ -430,11 +435,31 @@ pub(super) fn schedule_linear_superblocks(
                             }
                         }
                     }
-                    if crossed_label > 0 && is_verified_clean(&trial, target) {
-                        items.clone_from_slice(&trial);
-                        stats.scheduled_ops_moved += moved;
-                        stats.load_slots_hoisted += load_hoist;
-                        stats.cross_block_ops_moved += crossed_label;
+                    if crossed_label > 0 {
+                        let saved_meta = fast_meta[i_start..i_end].to_vec();
+                        for (new_i, &old_i) in order.iter().enumerate() {
+                            fast_meta[i_start + new_i] = saved_meta[old_i].clone();
+                        }
+                        haz_model.permute_range(i_start, &order);
+                        let ok = haz_model.check_local_window_range(i_start, i_end, target)
+                            && verify_flow_waits_clean_with_cfg(&bcfg, &fast_meta, target);
+                        if ok {
+                            for (new_i, &old_i) in order.iter().enumerate() {
+                                let dst_pos = instr_positions[new_i];
+                                items[dst_pos] = Item::Instr(cfg.instrs[i_start + old_i].clone());
+                            }
+                            stats.scheduled_ops_moved += moved;
+                            stats.load_slots_hoisted += load_hoist;
+                            stats.cross_block_ops_moved += crossed_label;
+                        } else {
+                            fast_meta[i_start..i_end].clone_from_slice(&saved_meta);
+                            let mut inv = vec![0usize; order.len()];
+                            for (new_i, &old_i) in order.iter().enumerate() {
+                                inv[old_i] = new_i;
+                            }
+                            haz_model.permute_range(i_start, &inv);
+                            *stats = saved_stats;
+                        }
                     } else {
                         *stats = saved_stats;
                     }
