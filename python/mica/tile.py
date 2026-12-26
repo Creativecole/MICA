@@ -64,10 +64,10 @@ def _v_row_col_addr(
         elif _is_pow2(row_stride_bytes):
             shift = row_stride_bytes.bit_length() - 1
             row_off = _v_op(b, "v_lshlrev_b32", shift, row)
-        elif 0 < row_stride_bytes < (1 << 24):
-            row_off = _v_op(b, "v_mul_u32_u24", row_stride_bytes, row)
         else:
-            row_off = _v_op(b, "v_mul_lo_u32", row, row_stride_bytes)
+            # The row may exceed 24 bits. VOP3 needs non-inline strides in a register.
+            stride = row_stride_bytes if row_stride_bytes <= 64 else _v_op(b, "v_mov_b32", row_stride_bytes)
+            row_off = _v_op(b, "v_mul_lo_u32", row, stride)
     else:
         if isinstance(row, int):
             row_v = _v_op(b, "v_mov_b32", row)
@@ -327,6 +327,13 @@ class LdsTile:
         term = masked if sw.base == 0 else _v_op(self._b, "v_lshlrev_b32", sw.base, masked)
         return _v_op(self._b, "v_xor_b32", raw, term, name=name)
 
+    def _ds_addr(self, vaddr: Val, offset: int) -> tuple[Val, int]:
+        # DS has a 16-bit byte immediate even on targets with larger LDS.
+        if offset > 0xFFFF:
+            vaddr = _v_op(self._b, "v_add_u32", offset & ~0xFFFF, vaddr)
+            offset &= 0xFFFF
+        return vaddr, offset
+
     def write(
         self,
         vaddr: Val,
@@ -340,13 +347,14 @@ class LdsTile:
     ) -> None:
         """Emit `ds_write_*` targeting `stage`, automatically adding `region.offset`."""
         reg = self.region(stage)
+        vaddr, offset = self._ds_addr(vaddr, reg.offset + offset)
         self._b.emit(
             O.ds_write(
                 vaddr,
                 src,
                 reg,
                 bytes_width=bytes_width,
-                offset=reg.offset + offset,
+                offset=offset,
                 byte_range=byte_range,
                 comment=comment,
             )
@@ -365,13 +373,14 @@ class LdsTile:
     ) -> None:
         """Emit `ds_read_*` targeting `stage`, automatically adding `region.offset`."""
         reg = self.region(stage)
+        vaddr, offset = self._ds_addr(vaddr, reg.offset + offset)
         self._b.emit(
             O.ds_read(
                 dst,
                 vaddr,
                 reg,
                 bytes_width=bytes_width,
-                offset=reg.offset + offset,
+                offset=offset,
                 byte_range=byte_range,
                 comment=comment,
             )

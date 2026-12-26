@@ -136,6 +136,59 @@ def test_buffer_view_3d_slice_and_lds_tile_transpose_conflict_free(
     np.testing.assert_array_equal(dst, np.swapaxes(src, 1, 2))
 
 
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+@pytest.mark.parametrize("stride", [12, 132])
+def test_buffer_view_dynamic_row_crosses_u24_boundary(target: str, stride: int) -> None:
+    first = (1 << 24) - 32
+
+    def body(b: Builder) -> None:
+        ptr, = b.load_args()
+        # Store the offsets themselves so the test needs only 64 output words.
+        matrix = BufferView.from_2d(b, ptr, first + 64, stride, tag="matrix")
+        out = BufferView.from_2d(b, ptr, 64, 4, tag="out")
+        row = b.V.u32()
+        b.emit(O.v_add_u32(row, first, b.tid_x))
+        out.store_2d(matrix.addr(row, 4), b.tid_x, dwords=1)
+        b.wait_queue("vmcnt", 0)
+        b.endpgm()
+
+    ck = compile(KernelDef("wide_row", Args(out="ptr"), body, wgsize=64, target=target))
+    ck.emit_co()
+    out = np.zeros(64, dtype=np.uint32)
+    ck.emulate(grid=(1, 1, 1), args=(out,), check_async=True)
+    np.testing.assert_array_equal(out, (first + np.arange(64)) * stride + 4)
+
+
+@pytest.mark.parametrize("offset", [0, 16])
+def test_lds_tile_large_stage_does_not_alias_first_stage(offset: int) -> None:
+    def body(b: Builder) -> None:
+        ptr, = b.load_args()
+        out = BufferView.from_2d(b, ptr, 64, 8)
+        tile = LdsTile(b, "large", rows=512, row_bytes=128, stages=2)
+        addr = tile.addr(b.tid_x)
+        other = b.V.u32()
+        b.emit(O.v_add_u32(other, 1, b.tid_x))
+        tile.write(addr, b.tid_x, stage=0, bytes_width=4)
+        tile.write(addr, other, stage=1, bytes_width=4, offset=offset)
+        b.wait_queue("lgkmcnt", 0)
+        for stage in (0, 1):
+            value = b.V.u32()
+            # Fold the column into the VGPR on read to check the write immediate independently.
+            read_addr = tile.addr(b.tid_x, offset) if stage else addr
+            tile.read(value, read_addr, stage=stage, bytes_width=4)
+            b.wait(value)
+            out.store_2d(value, b.tid_x, stage * 4, dwords=1)
+        b.wait_queue("vmcnt", 0)
+        b.endpgm()
+
+    ck = compile(KernelDef("large_stage", Args(out="ptr"), body, wgsize=64, target="gfx950"))
+    co = ck.emit_co()
+    assert roundtrip_co(co, target="gfx950").rebuilt == co
+    out = np.zeros((64, 2), dtype=np.uint32)
+    ck.emulate(grid=(1, 1, 1), args=(out,), check_async=True)
+    np.testing.assert_array_equal(out, np.arange(64)[:, None] + [0, 1])
+
+
 def test_tile_view_validation_guards() -> None:
     def bad_body(b: Builder) -> None:
         with pytest.raises(ValueError, match="combine pad_bytes"):
