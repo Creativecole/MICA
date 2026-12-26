@@ -225,3 +225,108 @@ fn independent_verifier_catches_unwaited_waw_and_lds_dma_before_barrier() {
     let dma_diags = verify_asm_waits(buggy_dma, Target::Gfx942);
     assert!(dma_diags.iter().any(|d| d.message.contains("LDS DMA")));
 }
+
+#[test]
+fn cdna3_4_vcc_exec_branch_interlock_and_vccz_valu_hazard() {
+    let branch_ok = r#"
+        v_cmp_eq_u32 vcc, 0, v0
+        s_cbranch_vccz .Lskip
+        v_cmpx_eq_u32 vcc, 0, v1
+        s_cbranch_execz .Lskip
+        .Lskip:
+        s_endpgm
+    "#;
+    for target in [Target::Gfx942, Target::Gfx950] {
+        assert!(
+            audit_asm_hazards_for_target(branch_ok, target).is_empty(),
+            "s_cbranch_vccz/execz is hardware-interlocked on {target:?}"
+        );
+    }
+
+    let vccz_bad = r#"
+        v_cmp_eq_u32 vcc, 0, v0
+        v_mov_b32 v2, vccz
+        s_endpgm
+    "#;
+    let execz_bad = r#"
+        v_cmpx_eq_u32 vcc, 0, v0
+        v_mov_b32 v2, execz
+        s_endpgm
+    "#;
+    let div_fmas_bad = r#"
+        v_cmp_eq_u32 vcc, 0, v0
+        v_div_fmas_f32 v2, v3, v4, v5
+        s_endpgm
+    "#;
+    for target in [Target::Gfx942, Target::Gfx950] {
+        let d1 = audit_asm_hazards_for_target(vccz_bad, target);
+        assert!(d1
+            .iter()
+            .any(|d| d.message.contains("VALU_WRITE_VCC_TO_VCCZ")
+                && d.message.contains("5 more wait state")));
+        let d2 = audit_asm_hazards_for_target(execz_bad, target);
+        assert!(d2
+            .iter()
+            .any(|d| d.message.contains("VALU_WRITE_EXEC_TO_EXECZ")
+                && d.message.contains("5 more wait state")));
+        let d3 = audit_asm_hazards_for_target(div_fmas_bad, target);
+        assert!(d3
+            .iter()
+            .any(|d| d.message.contains("VALU_WRITE_VCC_TO_VCCZ")));
+    }
+}
+
+#[test]
+fn smfmac_chains_same_accumulator_and_flags_sparse_index_raw() {
+    let chain_ok = r#"
+        v_smfmac_f32_16x16x64_bf16 v[20:23], v[28:31], v[32:39], v17
+        v_smfmac_f32_16x16x64_bf16 v[20:23], v[28:31], v[40:47], v17
+        s_endpgm
+    "#;
+    assert!(
+        audit_asm_hazards_for_target(chain_ok, Target::Gfx950).is_empty(),
+        "same-accumulator v_smfmac chaining needs 0 wait states"
+    );
+
+    let idx_raw_bad = r#"
+        v_smfmac_f32_16x16x64_bf16 v[20:23], v[28:31], v[32:39], v17
+        v_smfmac_f32_16x16x64_bf16 v[24:27], v[28:31], v[40:47], v20
+        s_endpgm
+    "#;
+    let diags = audit_asm_hazards_for_target(idx_raw_bad, Target::Gfx950);
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.message.contains("MFMA_RAW_TO_MFMA_AB")),
+        "reading previous v_smfmac dst as sparse index must trigger MFMA_RAW_TO_MFMA_AB: {diags:?}"
+    );
+}
+
+#[test]
+fn flat_load_tracks_both_vmcnt_and_lgkmcnt() {
+    let only_vm = r#"
+        flat_load_dword v4, v[0:1]
+        s_waitcnt vmcnt(0)
+        v_add_u32 v5, v4, 1
+        s_endpgm
+    "#;
+    let d_vm = verify_asm_waits(only_vm, Target::Gfx942);
+    assert!(
+        d_vm.iter().any(|d| d.message.contains("lgkmcnt")),
+        "flat_load_dword without lgkmcnt must fail wait verification: {d_vm:?}"
+    );
+    let both = only_vm.replace("vmcnt(0)", "vmcnt(0) lgkmcnt(0)");
+    assert!(verify_asm_waits(&both, Target::Gfx942).is_empty());
+
+    // Rewrite must preserve lgkmcnt(0) after flat_load before a subsequent ds_write.
+    let flat_then_ds = r#"
+        flat_load_dword v4, v[0:1]
+        s_waitcnt vmcnt(0) lgkmcnt(0)
+        ds_write_b32 v2, v4
+        s_waitcnt lgkmcnt(0)
+        s_endpgm
+    "#;
+    let rw = crate::rewrite::optimize_asm_waits(flat_then_ds, Target::Gfx942).unwrap();
+    crate::rewrite::equiv::verify_asm_equivalence(flat_then_ds, &rw.assembly, Target::Gfx942)
+        .expect("flat_load rewrite must preserve lgkmcnt(0) and verify");
+}

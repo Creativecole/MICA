@@ -243,19 +243,11 @@ fn has_raw_or_exp_wait(ins: &ParsedInstruction) -> bool {
 }
 
 fn wait_drains_vm0(ins: &ParsedInstruction) -> bool {
-    ins.mnemonic == "s_waitcnt"
-        && (ins.operands.first() == Some(&ParsedOperand::Int(0))
-            || ins.mods.iter().any(
-                |m| matches!(m, ParsedMod::WaitCount { counter, value: 0 } if counter == "vmcnt"),
-            ))
+    ins.mnemonic == "s_waitcnt" && ins.wait_counts().0 == Some(0)
 }
 
 fn wait_drains_lgkm0(ins: &ParsedInstruction) -> bool {
-    ins.mnemonic == "s_waitcnt"
-        && (ins.operands.first() == Some(&ParsedOperand::Int(0))
-            || ins.mods.iter().any(
-                |m| matches!(m, ParsedMod::WaitCount { counter, value: 0 } if counter == "lgkmcnt"),
-            ))
+    ins.mnemonic == "s_waitcnt" && ins.wait_counts().1 == Some(0)
 }
 
 fn extract_special_waits(items: &[AsmItem]) -> Vec<String> {
@@ -291,12 +283,14 @@ fn parse_normalized_cfg(
     let mut nops = 0usize;
     let mut saw_endpgm = false;
     let mut ended = false;
+    let mut closed_tail = false;
 
     for item in items {
         match item {
             AsmItem::Directive { .. } => continue,
             AsmItem::Label { name, .. } => {
                 ended = false;
+                closed_tail = false;
                 // Keep label-delimited sync-only spans as explicit empty blocks so drains inside
                 // a wait-only branch arm never leak onto merge predecessors.
                 if cur.label.is_some() || !cur.ops.is_empty() || !pending_waits.is_empty() {
@@ -306,7 +300,7 @@ fn parse_normalized_cfg(
                 cur.label = Some(name.clone());
             }
             AsmItem::Instruction(ins) => {
-                if ins.mnemonic == "s_code_end" && ended {
+                if ins.mnemonic == "s_code_end" && closed_tail {
                     continue;
                 }
                 if ended
@@ -329,6 +323,7 @@ fn parse_normalized_cfg(
                     continue;
                 }
                 ended = ins.mnemonic == "s_endpgm";
+                closed_tail = ended || ins.mnemonic == "s_branch";
                 if ended {
                     saw_endpgm = true;
                 }
@@ -346,7 +341,7 @@ fn parse_normalized_cfg(
         cur.waits_tail.append(&mut pending_waits);
         raw_blocks.push(cur);
     }
-    if !saw_endpgm || !ended {
+    if !saw_endpgm || !closed_tail {
         return Err("expected terminal s_endpgm".into());
     }
 
@@ -404,12 +399,30 @@ fn parse_normalized_cfg(
     }
 
     let kernarg_ok = indep_kernarg_unmodified(&all_instrs, target);
+    // Compute CFG reachability from block 0 so dead blocks after mid-function `s_endpgm`
+    // cannot poison pending-memory dataflow on live blocks.
+    let mut reachable = vec![false; n_blocks];
+    if n_blocks > 0 {
+        let mut stack = vec![0usize];
+        reachable[0] = true;
+        while let Some(u) = stack.pop() {
+            for &v in &blocks[u].succs {
+                if !reachable[v] {
+                    reachable[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+    }
     // Forward OR-join dataflow tracking pending RAW/WAR/WAW memory operations across the CFG.
     let mut in_state = vec![PendingMemBits::default(); n_blocks];
     let mut changed = true;
     while changed {
         changed = false;
         for (bid, rb) in raw_blocks.iter().enumerate() {
+            if !reachable[bid] {
+                continue;
+            }
             let mut st = in_state[bid];
             let block = &mut blocks[bid];
             for (k, ins) in block.ops.iter().enumerate() {

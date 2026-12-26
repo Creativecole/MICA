@@ -264,27 +264,39 @@ fn apply_instr_to_queues(ins: &Instr, st: &mut QueueState, max_vm: usize, max_lg
         PendingTag::Anonymous
     };
 
-    let (q, saturated, limit) = match spec.queue {
-        WaitQueue::Vmcnt => (&mut st.vm, &mut st.vm_saturated, max_vm),
-        WaitQueue::Lgkmcnt => (&mut st.lgkm, &mut st.lgkm_saturated, max_lgkm),
-        _ => return,
-    };
+    let is_flat = ins
+        .mnemonic
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("flat_");
     let unordered = matches!(spec.class, OpClass::Smem | OpClass::Clock);
-    for x in q.iter_mut() {
-        if !unordered && !x.unordered {
-            x.younger += 1;
+    let push_pending = |q: &mut Vec<Pending>, saturated: &mut bool, limit: usize| {
+        for x in q.iter_mut() {
+            if !unordered && !x.unordered {
+                x.younger += 1;
+            }
+            if x.younger >= limit {
+                x.younger = limit;
+                *saturated = true;
+            }
         }
-        if x.younger >= limit {
-            x.younger = limit;
-            *saturated = true;
+        q.retain(|x| x.tag != tag);
+        q.push(Pending {
+            tag: tag.clone(),
+            younger: 0,
+            unordered,
+        });
+    };
+    match spec.queue {
+        WaitQueue::Vmcnt => {
+            push_pending(&mut st.vm, &mut st.vm_saturated, max_vm);
+            if is_flat {
+                push_pending(&mut st.lgkm, &mut st.lgkm_saturated, max_lgkm);
+            }
         }
+        WaitQueue::Lgkmcnt => push_pending(&mut st.lgkm, &mut st.lgkm_saturated, max_lgkm),
+        _ => {}
     }
-    q.retain(|x| x.tag != tag);
-    q.push(Pending {
-        tag,
-        younger: 0,
-        unordered,
-    });
 }
 
 fn wait_summary(target: &WaitTarget, values: &[mica_ir::ValueDef]) -> String {
@@ -688,12 +700,8 @@ fn step_asm_queue_meta(
     let Some(spec) = m.spec else {
         return;
     };
-    let (pending, saturated, cap) = match spec.queue {
-        WaitQueue::Vmcnt => (&mut st.vm, &mut st.vm_saturated, max_vm),
-        WaitQueue::Lgkmcnt => (&mut st.lgkm, &mut st.lgkm_saturated, max_lgkm),
-        _ => return,
-    };
-    let op = InFlightOp {
+    let is_flat = ins.mnemonic.starts_with("flat_");
+    let make_op = || InFlightOp {
         younger: 0,
         class: spec.class,
         writes: m.writes.clone(),
@@ -707,25 +715,38 @@ fn step_asm_queue_meta(
         },
     };
     // SMEM and Clock completions cannot establish ordering for other LGKM events.
-    let op_unordered = matches!(op.class, OpClass::Smem | OpClass::Clock);
-    pending.retain_mut(|old| {
-        let old_unordered = matches!(old.class, OpClass::Smem | OpClass::Clock);
-        if !old_unordered && !op_unordered {
-            old.younger += 1;
+    let op_unordered = matches!(spec.class, OpClass::Smem | OpClass::Clock);
+    let push_op =
+        |pending: &mut Vec<InFlightOp>, saturated: &mut bool, cap: usize, op: InFlightOp| {
+            pending.retain_mut(|old| {
+                let old_unordered = matches!(old.class, OpClass::Smem | OpClass::Clock);
+                if !old_unordered && !op_unordered {
+                    old.younger += 1;
+                }
+                if old.younger >= cap {
+                    old.younger = cap;
+                    *saturated = true;
+                }
+                // A loop can issue the same producer again before its previous issue retires.
+                // Deduplication loses queue depth until a full drain; mark saturated conservatively.
+                if old.producer_idx == op.producer_idx {
+                    *saturated = true;
+                    return false;
+                }
+                true
+            });
+            pending.push(op);
+        };
+    match spec.queue {
+        WaitQueue::Vmcnt => {
+            push_op(&mut st.vm, &mut st.vm_saturated, max_vm, make_op());
+            if is_flat {
+                push_op(&mut st.lgkm, &mut st.lgkm_saturated, max_lgkm, make_op());
+            }
         }
-        if old.younger >= cap {
-            old.younger = cap;
-            *saturated = true;
-        }
-        // A loop can issue the same producer again before its previous issue retires.
-        // Deduplication loses queue depth until a full drain; mark saturated conservatively.
-        if old.producer_idx == op.producer_idx {
-            *saturated = true;
-            return false;
-        }
-        true
-    });
-    pending.push(op);
+        WaitQueue::Lgkmcnt => push_op(&mut st.lgkm, &mut st.lgkm_saturated, max_lgkm, make_op()),
+        _ => {}
+    }
 }
 
 pub(crate) fn physical_rw_sets(

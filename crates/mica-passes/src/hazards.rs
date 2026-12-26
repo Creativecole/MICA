@@ -6,7 +6,7 @@
 //! 3. `VALU write VGPR -> MFMA read VGPR`: requires 2 wait states (`s_nop 1`).
 //! 4. `MFMA write VGPR/AGPR -> dependent VALU/DS/VMEM or MFMA`: requires target MFMA pass wait states.
 //! 5. VALU write to a VGPR consumed by readlane or readfirstlane (1 wait state).
-//! 6. `VALU write VCC -> s_cbranch_vccz/nz` (1 wait state) and `VALU write EXEC -> s_cbranch_execz/nz` (4 wait states).
+//! 6. `VALU write VCC/EXEC -> VALU read VCCZ/EXECZ` (5 wait states; `s_cbranch_vcc*/exec*` is hardware-interlocked on CDNA3/4).
 //!
 //! Insertion never reorders instructions; it inserts minimal `s_nop N` padding only where needed.
 
@@ -34,6 +34,8 @@ impl RegMask {
     const M0: u8 = 1 << 0;
     const VCC: u8 = 1 << 1;
     const EXEC: u8 = 1 << 2;
+    const VCCZ: u8 = 1 << 3;
+    const EXECZ: u8 = 1 << 4;
 
     #[inline]
     fn insert_phys(&mut self, file: RegFile, idx: u16) {
@@ -458,13 +460,15 @@ pub(super) fn producer_deficits(
             return worst;
         }
         ProducerKind::ValuVcc => {
-            if matches!(mnemonic, "s_cbranch_vccz" | "s_cbranch_vccnz") {
-                return check(1, "VALU_WRITE_VCC_TO_BRANCH");
+            if spec.is_some_and(|s| s.class == OpClass::Valu)
+                && (reads.has_special(RegMask::VCCZ) || mnemonic.starts_with("v_div_fmas_"))
+            {
+                return check(5, "VALU_WRITE_VCC_TO_VCCZ");
             }
         }
         ProducerKind::ValuExec => {
-            if matches!(mnemonic, "s_cbranch_execz" | "s_cbranch_execnz") {
-                return check(4, "VALU_WRITE_EXEC_TO_BRANCH");
+            if spec.is_some_and(|s| s.class == OpClass::Valu) && reads.has_special(RegMask::EXECZ) {
+                return check(5, "VALU_WRITE_EXEC_TO_EXECZ");
             }
         }
         ProducerKind::Mfma(matrix) => {
@@ -657,12 +661,18 @@ fn ir_reg_sets(ins: &Instr, spec: Option<&OpSpec>) -> (RegMask, RegMask, RegMask
         writes.insert_special(RegMask::VCC);
     }
     if spec.is_some_and(|s| s.is_mfma()) {
+        let is_smfmac = mnem.starts_with("v_smfmac_");
+        if is_smfmac {
+            for op in crate::operands::ir_writes(ins) {
+                add_ir_op(op, &mut mfma_c);
+            }
+        }
         for (i, op) in ins.srcs.iter().enumerate() {
             add_ir_op(op, &mut reads);
-            if i != 2 {
-                add_ir_op(op, &mut mfma_ab);
-            } else {
+            if !is_smfmac && i == 2 {
                 add_ir_op(op, &mut mfma_c);
+            } else {
+                add_ir_op(op, &mut mfma_ab);
             }
         }
     } else {
@@ -684,6 +694,8 @@ fn add_ir_op(op: &Operand, out: &mut RegMask) {
             "m0" => out.insert_special(RegMask::M0),
             "vcc" | "vcc_lo" | "vcc_hi" => out.insert_special(RegMask::VCC),
             "exec" | "exec_lo" | "exec_hi" => out.insert_special(RegMask::EXEC),
+            "vccz" | "src_vccz" => out.insert_special(RegMask::VCCZ),
+            "execz" | "src_execz" => out.insert_special(RegMask::EXECZ),
             _ => {}
         },
         _ => {}
@@ -701,18 +713,13 @@ pub(crate) fn asm_reg_sets(
     let mnem = ins.mnemonic.as_str();
 
     let class = spec.map(|s| s.class);
+    let is_smfmac = mnem.starts_with("v_smfmac_");
     crate::operands::asm_accesses(ins, class, |i, op, read, write| {
         if read {
             add_asm_op(op, &mut reads);
             if class == Some(OpClass::Mfma) {
-                add_asm_op(
-                    op,
-                    if i == 0 || i == 3 {
-                        &mut mfma_c
-                    } else {
-                        &mut mfma_ab
-                    },
-                );
+                let is_c = if is_smfmac { i == 0 } else { i == 0 || i == 3 };
+                add_asm_op(op, if is_c { &mut mfma_c } else { &mut mfma_ab });
             }
         }
         if write {
@@ -745,6 +752,8 @@ fn add_asm_op(op: &ParsedOperand, out: &mut RegMask) {
             "m0" => out.insert_special(RegMask::M0),
             "vcc" | "vcc_lo" | "vcc_hi" => out.insert_special(RegMask::VCC),
             "exec" | "exec_lo" | "exec_hi" => out.insert_special(RegMask::EXEC),
+            "vccz" | "src_vccz" => out.insert_special(RegMask::VCCZ),
+            "execz" | "src_execz" => out.insert_special(RegMask::EXECZ),
             _ => {}
         },
         _ => {}

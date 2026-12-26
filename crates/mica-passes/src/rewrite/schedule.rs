@@ -375,7 +375,43 @@ pub(super) fn schedule_region(
     {
         return None;
     }
+    let identity: Vec<usize> = (0..n).collect();
+    if score_region_order(&order, &profiles, &classes, &succs)
+        >= score_region_order(&identity, &profiles, &classes, &succs)
+    {
+        return None;
+    }
     Some(order)
+}
+
+/// Evaluates `(final_issue_cycle, load_issue_cycle_sum)` under the pipe/latency scoreboard.
+fn score_region_order(
+    order: &[usize],
+    profiles: &[OpProfile],
+    classes: &[Option<OpClass>],
+    succs: &[Vec<(usize, u32)>],
+) -> (u32, u32) {
+    let n = order.len();
+    let mut cycle = 0u32;
+    let mut pipe_free = [0u32; ExecPipe::PIPE_COUNT];
+    let mut node_ready = vec![0u32; n];
+    let mut load_issue_sum = 0u32;
+    for &node in order {
+        let p_idx = profiles[node].pipe.index();
+        let issue = node_ready[node].max(pipe_free[p_idx]).max(cycle);
+        pipe_free[p_idx] = issue + profiles[node].issue_cycles;
+        cycle = issue + 4;
+        if is_load_class(classes[node]) {
+            load_issue_sum = load_issue_sum.saturating_add(issue);
+        }
+        for &(s, edge_lat) in &succs[node] {
+            let ready_at = issue + edge_lat;
+            if ready_at > node_ready[s] {
+                node_ready[s] = ready_at;
+            }
+        }
+    }
+    (cycle, load_issue_sum)
 }
 
 /// Schedules dependency-DAG regions inside basic blocks without increasing live register pressure.

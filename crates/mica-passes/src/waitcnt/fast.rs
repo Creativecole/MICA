@@ -54,6 +54,7 @@ impl PhysRegMask {
 #[derive(Clone)]
 pub(crate) struct FastWaitMeta {
     pub(crate) is_wait: bool,
+    pub(crate) is_flat: bool,
     pub(crate) wait_vm: Option<u8>,
     pub(crate) wait_lgkm: Option<u8>,
     pub(crate) spec: Option<&'static mica_isa::OpSpec>,
@@ -85,6 +86,7 @@ pub(crate) fn precompute_fast_wait_meta(flow: &crate::flow::Flow) -> Vec<FastWai
                 let (vm, lgkm, _) = ins.wait_counts();
                 return FastWaitMeta {
                     is_wait: true,
+                    is_flat: false,
                     wait_vm: vm,
                     wait_lgkm: lgkm,
                     spec: None,
@@ -96,6 +98,7 @@ pub(crate) fn precompute_fast_wait_meta(flow: &crate::flow::Flow) -> Vec<FastWai
             let (writes, reads) = physical_rw_sets(ins, spec.map(|s| s.class));
             FastWaitMeta {
                 is_wait: false,
+                is_flat: ins.mnemonic.starts_with("flat_"),
                 wait_vm: None,
                 wait_lgkm: None,
                 spec,
@@ -149,33 +152,40 @@ fn step_fast_queue(
     let Some(spec) = m.spec else {
         return;
     };
-    let (pending, saturated, cap) = match spec.queue {
-        WaitQueue::Vmcnt => (&mut st.vm, &mut st.vm_saturated, max_vm),
-        WaitQueue::Lgkmcnt => (&mut st.lgkm, &mut st.lgkm_saturated, max_lgkm),
-        _ => return,
-    };
     let op_unordered = matches!(spec.class, OpClass::Smem | OpClass::Clock);
-    pending.retain_mut(|old| {
-        let old_unordered = matches!(old.class, OpClass::Smem | OpClass::Clock);
-        if !old_unordered && !op_unordered {
-            old.younger += 1;
+    let push_fast = |pending: &mut Vec<FastInFlightOp>, saturated: &mut bool, cap: u16| {
+        pending.retain_mut(|old| {
+            let old_unordered = matches!(old.class, OpClass::Smem | OpClass::Clock);
+            if !old_unordered && !op_unordered {
+                old.younger += 1;
+            }
+            if old.younger >= cap {
+                old.younger = cap;
+                *saturated = true;
+            }
+            if old.producer_idx == producer_idx {
+                *saturated = true;
+                return false;
+            }
+            true
+        });
+        pending.push(FastInFlightOp {
+            younger: 0,
+            class: spec.class,
+            producer_idx,
+            writes: m.writes,
+        });
+    };
+    match spec.queue {
+        WaitQueue::Vmcnt => {
+            push_fast(&mut st.vm, &mut st.vm_saturated, max_vm);
+            if m.is_flat {
+                push_fast(&mut st.lgkm, &mut st.lgkm_saturated, max_lgkm);
+            }
         }
-        if old.younger >= cap {
-            old.younger = cap;
-            *saturated = true;
-        }
-        if old.producer_idx == producer_idx {
-            *saturated = true;
-            return false;
-        }
-        true
-    });
-    pending.push(FastInFlightOp {
-        younger: 0,
-        class: spec.class,
-        producer_idx,
-        writes: m.writes,
-    });
+        WaitQueue::Lgkmcnt => push_fast(&mut st.lgkm, &mut st.lgkm_saturated, max_lgkm),
+        _ => {}
+    }
 }
 
 #[inline]

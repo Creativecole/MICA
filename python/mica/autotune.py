@@ -10,7 +10,7 @@ from typing import Any, Callable
 
 from mica.binary import verify_equivalence
 from mica.compiler import CompileError, CompiledKernel, compile
-from mica.roundtrip import analyze_binary, optimize_binary
+from mica.roundtrip import analyze_binary, optimize_binary, simulate_perf
 
 
 @dataclass(frozen=True)
@@ -29,6 +29,9 @@ class TuneCandidate:
     waves_per_simd: int = 0
     occupancy_limiter: str = ""
     estimated_stall_cycles: int = 0
+    sim_total_cycles: int = 0
+    sim_stall_cycles: int = 0
+    sim_ipc: float = 0.0
     load_to_wait_alu_slots: int = 0
     lds_max_way_conflict: int = 0
     lds_conflicted_ops: int = 0
@@ -60,17 +63,22 @@ def _dominates(a: TuneCandidate, b: TuneCandidate) -> bool:
     """True if `a` is at least as good as `b` on every metric and strictly better on one."""
     if a.gpu_ms is not None and b.gpu_ms is not None:
         return a.gpu_ms < b.gpu_ms
-    # Prefer conflict-free LDS (<= 1-way) when occupancy and stall proxy are also no worse.
+    use_sim = a.sim_total_cycles > 0 and b.sim_total_cycles > 0
+    # Prefer conflict-free LDS (<= 1-way) when occupancy and cycle/stall models are also no worse.
     if (
         a.waves_per_simd >= b.waves_per_simd
         and a.estimated_stall_cycles <= b.estimated_stall_cycles
+        and (not use_sim or a.sim_total_cycles <= b.sim_total_cycles)
         and a.lds_max_way_conflict <= 1
         and b.lds_max_way_conflict > 1
     ):
         return True
+    a_cost = -a.sim_total_cycles if use_sim else -a.estimated_stall_cycles
+    b_cost = -b.sim_total_cycles if use_sim else -b.estimated_stall_cycles
     a_key = (
         -a.lds_max_way_conflict,
         a.waves_per_simd,
+        a_cost,
         a.load_to_wait_alu_slots,
         -a.estimated_stall_cycles,
         -a.instructions,
@@ -78,6 +86,7 @@ def _dominates(a: TuneCandidate, b: TuneCandidate) -> bool:
     b_key = (
         -b.lds_max_way_conflict,
         b.waves_per_simd,
+        b_cost,
         b.load_to_wait_alu_slots,
         -b.estimated_stall_cycles,
         -b.instructions,
@@ -153,6 +162,7 @@ def autotune_kernel(
         metrics = analysis["metrics"]
         pressure = metrics["pressure"]
         lds_cf = metrics.get("lds_conflicts") or {}
+        perf = simulate_perf(image)
         cpu_ok: bool | None = None
         if validate_fn is not None:
             try:
@@ -218,6 +228,9 @@ def autotune_kernel(
                 waves_per_simd=int(pressure["estimated_waves_per_simd"]),
                 occupancy_limiter=str(pressure["occupancy_limiter"]),
                 estimated_stall_cycles=int(metrics["estimated_stall_cycles"]),
+                sim_total_cycles=int(perf["total_cycles"]),
+                sim_stall_cycles=int(perf["stall_cycles"]),
+                sim_ipc=round(float(perf["ipc_per_simd"]), 4),
                 load_to_wait_alu_slots=int(metrics["load_to_wait_alu_slots"]),
                 lds_max_way_conflict=int(lds_cf.get("max_way_conflict", 0)),
                 lds_conflicted_ops=int(lds_cf.get("conflicted_ops", 0)),
@@ -313,7 +326,8 @@ def main(argv: list[str] | None = None) -> int:
             star = "*" if idx in report.pareto_indices else " "
             print(
                 f"{star} [{idx}] {c.status:8s} {c.config} instrs={c.instructions} "
-                f"occ={c.waves_per_simd}w ({c.occupancy_limiter}) stall={c.estimated_stall_cycles} "
+                f"occ={c.waves_per_simd}w ({c.occupancy_limiter}) cycles={c.sim_total_cycles} "
+                f"ipc={c.sim_ipc:.2f} stall={c.estimated_stall_cycles} "
                 f"alu_slots={c.load_to_wait_alu_slots} eq={c.equivalence_verified} cpu={c.cpu_verified}"
             )
     return 0 if any(c.status == "ok" for c in report.candidates) else 1
@@ -389,6 +403,7 @@ def build_gemm_dispatch_table(
                     metrics = analyze_binary(img)["metrics"]
                     pressure = metrics["pressure"]
                     lds_cf = metrics.get("lds_conflicts") or {}
+                    perf = simulate_perf(img)
                     entry_info: dict[str, Any] = {
                         "kernel": kdef.name,
                         "preset": preset_name,
@@ -399,6 +414,9 @@ def build_gemm_dispatch_table(
                         "instructions": int(metrics["instructions"]),
                         "waves_per_simd": int(pressure["estimated_waves_per_simd"]),
                         "estimated_stall_cycles": int(metrics["estimated_stall_cycles"]),
+                        "sim_total_cycles": int(perf["total_cycles"]),
+                        "sim_stall_cycles": int(perf["stall_cycles"]),
+                        "sim_ipc": round(float(perf["ipc_per_simd"]), 4),
                         "lds_bytes": int(pressure.get("lds_bytes", 0)),
                         "lds_max_way_conflict": int(lds_cf.get("max_way_conflict", 0)),
                         "equivalence_verified": eq_ok,
@@ -407,14 +425,14 @@ def build_gemm_dispatch_table(
                         entry_info["reduce_kernel"] = reduce_name
                     cache[ckey] = entry_info
                 info = cache[ckey]
-                # Analytical score: CU utilization * tile AI * occupancy / stall / split-K overhead.
+                # Cycle-model score: CU utilization * simulated tile throughput / conflict & split-K overhead.
                 total_wgs = grid[0] * grid[1] * grid[2]
                 cu_util = min(total_wgs, cus * info["waves_per_simd"]) / cus
-                tile_ai = (2.0 * cfg.tile_m * cfg.tile_n) / (2.0 * (cfg.tile_m + cfg.tile_n))
+                tile_flops = 2.0 * cfg.tile_m * cfg.tile_n * cfg.tile_k
+                sim_cyc = max(1, int(info["sim_total_cycles"]))
                 conflict_penalty = 1.0 / max(1, info["lds_max_way_conflict"])
                 split_penalty = 1.0 if sk == 1 else (0.90 if sk == 2 else 0.80)
-                stall_factor = 100.0 / (100.0 + info["estimated_stall_cycles"])
-                score = cu_util * tile_ai * conflict_penalty * split_penalty * stall_factor
+                score = cu_util * (tile_flops / sim_cyc) * conflict_penalty * split_penalty
                 if score > best_score:
                     best_score = score
                     best_entry = {**info, "grid": list(grid), "score": round(score, 4)}

@@ -230,3 +230,20 @@ def test_rewrite_benchmark_preserves_provenance_and_motion_counts(tmp_path):
     row, = report["results"]
     assert row["stats"]["cross_block_ops_moved"] >= row["net_cross_block_moves"] > 0
     assert row["checks"]["cpu_differential"] == "NOT_RUN"
+
+
+def test_aiter_topk_per_row_strict_rewrite_and_equivalence():
+    cache_dir, _ = _require_aiter_source()
+    if cache_dir is None:
+        pytest.skip("requires local MICA_AITER_CACHE")
+    from mica import optimize_binary, verify_equivalence
+
+    for rel, min_nops in [
+        ("hsa/gfx942/topk_per_row_decode/asm_top_k_per_row_decode.co", 0),
+        ("hsa/gfx942/topk_per_row_prefill/asm_top_k_per_row_prefill.co", 100),
+    ]:
+        raw = (cache_dir / rel).read_bytes()
+        opt = optimize_binary(raw)
+        assert opt.nops_removed >= min_nops
+        eq = verify_equivalence(raw, opt.rebuilt)
+        assert eq["verified"] is True

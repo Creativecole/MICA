@@ -145,6 +145,11 @@ def test_autotune_kernel_pareto_and_rejected_configs() -> None:
     assert all(report.candidates[i].status == "ok" for i in report.pareto_indices)
     opt_cand = report.candidates[-1]
     assert opt_cand.optimized is True and opt_cand.equivalence_verified is True
+    for c in report.candidates:
+        if c.status == "ok":
+            assert c.sim_total_cycles > 0
+            assert c.sim_ipc > 0.0
+            assert c.sim_stall_cycles >= 0
 
 
 @pytest.mark.parametrize("target", ["gfx942", "gfx950"])

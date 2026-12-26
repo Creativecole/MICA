@@ -116,7 +116,7 @@ input and `summary.aiter.dynamic` for instruction counts across all launches.
 The two renormalization settings of a top-k kernel count as two launches.
 
 The full-cache check returns 1 if any image is rejected and writes the
-reasons to `results`. The CPU baseline accepted 35 of 80 originals. The four
+reasons to `results`. The CPU baseline accepted 37 of 80 originals. The four
 successful optional repairs remain separate. `optimize_ms` and `verify_ms`
 are median host processing times. Use `--filter` to time a subset.
 

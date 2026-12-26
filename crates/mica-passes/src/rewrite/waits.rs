@@ -238,8 +238,9 @@ pub(super) fn sink_waits_in_blocks(
                 let Some(next_spec) = lookup_op(&next.mnemonic, next.has_lds_mod()) else {
                     break;
                 };
-                if (vm.is_some() && next_spec.queue == WaitQueue::Vmcnt)
-                    || (lgkm.is_some() && next_spec.queue == WaitQueue::Lgkmcnt)
+                let next_is_flat = next.mnemonic.starts_with("flat_");
+                if (vm.is_some() && (next_spec.queue == WaitQueue::Vmcnt || next_is_flat))
+                    || (lgkm.is_some() && (next_spec.queue == WaitQueue::Lgkmcnt || next_is_flat))
                 {
                     break;
                 }

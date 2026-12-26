@@ -362,8 +362,40 @@ pub fn simulate_asm_perf_with_pressure(
     cfg: &PerfConfig,
 ) -> Result<CycleStallReport, String> {
     let f = flow::flow(asm_text)?;
-    let (lds, lds_per_op) = analyze_flow_lds_conflicts_with_ops(&f, target);
+    Ok(simulate_flow_perf_with_pressure(&f, target, pressure, cfg))
+}
 
+/// Simulates multi-wavefront SIMD execution directly on a pre-built CFG [`flow::Flow`].
+pub(crate) fn simulate_flow_perf_with_pressure(
+    f: &flow::Flow,
+    target: Target,
+    pressure: &RegisterPressureReport,
+    cfg: &PerfConfig,
+) -> CycleStallReport {
+    let (lds, lds_per_op) = analyze_flow_lds_conflicts_with_ops(f, target);
+    simulate_flow_perf_core(f, target, pressure, cfg, &lds_per_op, lds.conflicted_ops)
+}
+
+/// Fast cycle-model simulation reusing caller-supplied per-op LDS conflict extras (skipping
+/// redundant LDS conflict re-analysis inside rewrite gating loops).
+pub(crate) fn simulate_flow_perf_fast(
+    f: &flow::Flow,
+    target: Target,
+    pressure: &RegisterPressureReport,
+    cfg: &PerfConfig,
+) -> CycleStallReport {
+    let zeros = vec![0usize; f.instrs.len()];
+    simulate_flow_perf_core(f, target, pressure, cfg, &zeros, 0)
+}
+
+fn simulate_flow_perf_core(
+    f: &flow::Flow,
+    target: Target,
+    pressure: &RegisterPressureReport,
+    cfg: &PerfConfig,
+    lds_per_op: &[usize],
+    lds_conflicted_ops: usize,
+) -> CycleStallReport {
     let pre: Vec<PreInstr> = f
         .instrs
         .iter()
@@ -602,7 +634,7 @@ pub fn simulate_asm_perf_with_pressure(
     } else {
         issued as f64 / total_cycles as f64
     };
-    Ok(CycleStallReport {
+    CycleStallReport {
         target: target.name().to_owned(),
         calibrated_on_silicon: false,
         model_note: "uncalibrated CPU scoreboard through the final issue, one issue per wave per tick across independent pipes, VM and LGKM queues only".to_owned(),
@@ -614,8 +646,8 @@ pub fn simulate_asm_perf_with_pressure(
         stall_cycles,
         issued_instructions: issued,
         ipc_per_simd,
-        lds_conflicted_ops: lds.conflicted_ops,
+        lds_conflicted_ops,
         stalls,
         pipes,
-    })
+    }
 }

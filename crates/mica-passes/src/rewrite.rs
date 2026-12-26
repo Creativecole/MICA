@@ -367,16 +367,18 @@ pub fn optimize_binary_asm(asm_text: &str, target: Target) -> Result<WaitRewrite
 fn rewrite(asm_text: &str, target: Target, schedule: bool) -> Result<WaitRewrite, String> {
     let mut items = Vec::new();
     let mut ended = false;
+    let mut closed_tail = false;
     let mut saw_endpgm = false;
     for item in parse_asm(asm_text).map_err(|e| e.to_string())? {
         match item {
             AsmItem::Directive { .. } => continue,
             AsmItem::Label { name, .. } => {
                 ended = false;
+                closed_tail = false;
                 items.push(Item::Label(name));
             }
             AsmItem::Instruction(ins) => {
-                if ins.mnemonic == "s_code_end" && ended {
+                if ins.mnemonic == "s_code_end" && closed_tail {
                     continue;
                 }
                 if ended
@@ -387,6 +389,7 @@ fn rewrite(asm_text: &str, target: Target, schedule: bool) -> Result<WaitRewrite
                     return Err(format!("unsupported control flow at {}", ins.text));
                 }
                 ended = ins.mnemonic == "s_endpgm";
+                closed_tail = ended || ins.mnemonic == "s_branch";
                 if ended {
                     saw_endpgm = true;
                 }
@@ -394,7 +397,7 @@ fn rewrite(asm_text: &str, target: Target, schedule: bool) -> Result<WaitRewrite
             }
         }
     }
-    if !saw_endpgm {
+    if !saw_endpgm || !closed_tail {
         return Err("expected terminal s_endpgm".into());
     }
 
@@ -480,6 +483,37 @@ fn rewrite(asm_text: &str, target: Target, schedule: bool) -> Result<WaitRewrite
     if !is_flow_verified_clean(&post_flow, target) {
         return Err("post-pass wait or hazard diagnostics".into());
     }
+
+    // Cycle-model regression gate: if speculative scheduling or cross-block motion worsens
+    // simulated SIMD total cycles relative to baseline, prefer the waits-only rewrite whenever
+    // waits-only achieves fewer simulated cycles.
+    if schedule && (stats.scheduled_ops_moved > 0 || stats.cross_block_ops_moved > 0) {
+        let base_pressure = pressure::analyze_register_pressure_flow(&baseline_flow, target);
+        let gate_cfg = perf::PerfConfig {
+            loop_iters: 2,
+            max_steps_per_wave: 6_000,
+            ..perf::PerfConfig::default()
+        };
+        let before_cycles =
+            perf::simulate_flow_perf_fast(&baseline_flow, target, &base_pressure, &gate_cfg)
+                .total_cycles;
+        let after_cycles =
+            perf::simulate_flow_perf_fast(&post_flow, target, &base_pressure, &gate_cfg)
+                .total_cycles;
+        if after_cycles > before_cycles {
+            if let Ok(waits_only) = rewrite(asm_text, target, false) {
+                if let Ok(wo_flow) = flow::flow(&waits_only.assembly) {
+                    let wo_cycles =
+                        perf::simulate_flow_perf_fast(&wo_flow, target, &base_pressure, &gate_cfg)
+                            .total_cycles;
+                    if wo_cycles < after_cycles {
+                        return Ok(waits_only);
+                    }
+                }
+            }
+        }
+    }
+
     let assembly = render_items(&items);
 
     Ok(WaitRewrite { assembly, stats })
