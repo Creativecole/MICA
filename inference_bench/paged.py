@@ -38,6 +38,19 @@ def _splits(length, block, rows):
     return n
 
 
+def _normalize_split_kv(split_kv: int | str) -> str:
+    if isinstance(split_kv, str):
+        return split_kv
+    if isinstance(split_kv, bool):
+        raise ValueError("split_kv must be auto, 1, 2, 4, 8 or 16")
+    # Explicit equality guards allow `torch.compile(..., dynamic=True)` to trace SymInt values
+    # without calling `str(SymInt)`.
+    for n, label in ((1, "1"), (2, "2"), (4, "4"), (8, "8"), (16, "16")):
+        if split_kv == n:
+            return label
+    raise ValueError("split_kv must be auto, 1, 2, 4, 8 or 16")
+
+
 def paged_attention(
     q: Tensor, k_cache: Tensor, v_cache: Tensor, block_tables: Tensor, context_lens: Tensor,
     *, scale: float | None = None, split_kv: int | str = "auto",
@@ -48,7 +61,9 @@ def paged_attention(
     partitioning uses the longest sequence and a target of 256 active waves.
     Length and page checks synchronize with the host on HIP.
     """
-    return _paged_attention(q, k_cache, v_cache, block_tables, context_lens, scale, str(split_kv))
+    return _paged_attention(
+        q, k_cache, v_cache, block_tables, context_lens, scale, _normalize_split_kv(split_kv)
+    )
 
 
 @torch.library.custom_op("mica::paged_attention", mutates_args=(), device_types=("cpu", "cuda"))

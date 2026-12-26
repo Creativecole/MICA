@@ -23,7 +23,7 @@ Python authors kernels and orchestrates tools. Rust implements IR snapshots, ISA
 | `crates/mica-emu` | CPU Wave64 interpreter with reverse and seeded replay, FP32 rounding/denorm modes, MFMA/MX models, and tracing. |
 | `crates/mica-verify` | Independent register-allocation translation validator (zero dependency on `mica-passes`). |
 | `crates/mica-py` | PyO3 binding layer only; no compiler logic or business branching. |
-| `python/mica` | DSL (`dsl.py`, `ops.py`), layouts, primitives (`primitives.py`), autotuner (`autotune.py`), compiler API, HIP runtime, `mica` CLI (`audit.py`, `binary.py`, `verify_cli.py`) and Z3 address verification (`verify_address.py` and `address/`). |
+| `python/mica` | DSL (`dsl.py`, `_control_flow.py`, `ops.py`), layouts, 2D tiles & lazy offsets (`tile.py`), CDNA MFMA/copy atoms (`atoms.py`), primitives (`primitives.py`), autotuner (`autotune.py`), compiler API, HIP runtime, `mica` CLI (`audit.py`, `binary.py`, `verify_cli.py`) and Z3 address verification (`verify_address.py` and `address/`). |
 | `kernels/` | 13 native CDNA kernels: `vadd`, `gemm_v1..v5`, `decode_gemv`, `flash_attention`, `paged_attention`, `rmsnorm`, `rope`, `swiglu`, `moe_topk_router`. |
 | `inference_bench/` | Optional PyTorch linear op (`linear.py`), MI300X dry-run sweep, and `rocblas.cpp` / `hipblaslt.cpp` harnesses. |
 | `formal/` | Lean 4 layout/swizzle/regalloc proofs (`formal/lean`), spec locks (`formal/specs`), and negative fixtures. |

@@ -24,9 +24,12 @@ implicit spilling.
 
 The wait pass tracks outstanding producers through branches and backedges.
 For each producer a join keeps the smallest count of younger ordered operations
-on the incoming paths. Scalar memory consumers require a zero wait. After
-allocation, hazard padding inserts required wait states. The assembly verifier
-parses the rendered text and checks physical-register dependencies again.
+on the incoming paths. Scalar memory consumers require a zero wait. Static LDS
+race checking compares physical byte ranges (`abs_range`) across regions, so
+overlapping `lds_union` arms require an intervening `s_barrier` while disjoint
+`lds_struct` sub-ranges do not. After allocation, hazard padding inserts
+required wait states. The assembly verifier parses the rendered text and checks
+physical-register dependencies again.
 
 ## Boundaries
 
