@@ -1,8 +1,7 @@
 """Zero-graph-break PyTorch `torch.library.custom_op` bindings for MICA inference kernels.
 
-Registers `mica::flash_attention`, `mica::rmsnorm`, and `mica::swiglu` alongside
-`mica::linear` (from `inference_bench.linear`). CPU tensors execute the emitted CDNA
-`.co` via MICA's Wave64 emulator; ROCm/HIP tensors launch via `mica.runtime.HipModule`.
+CPU tensors execute emitted code objects on MICA's Wave64 emulator.
+ROCm tensors launch on the current HIP stream.
 """
 
 from __future__ import annotations
@@ -15,6 +14,7 @@ import torch
 from torch import Tensor
 
 from inference_bench.linear import linear
+from inference_bench.paged import paged_attention
 from kernels.flash_attention import (
     FlashAttnMfmaConfig,
     build_flash_attention_mfma,
@@ -272,4 +272,4 @@ def _fake_swiglu(gate: Tensor, up: Tensor) -> Tensor:
     return gate.new_empty(gate.shape, dtype=torch.float32)
 
 
-__all__ = ["flash_attention", "linear", "rmsnorm", "swiglu"]
+__all__ = ["flash_attention", "linear", "paged_attention", "rmsnorm", "swiglu"]

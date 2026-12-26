@@ -1,3 +1,5 @@
+import os
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -165,3 +167,48 @@ def test_torch_compile_fullgraph_transformer_block():
     for seq in (8, 20):
         xs = torch.randn((seq, d), generator=gen, dtype=torch.float32) * 0.5
         torch.testing.assert_close(compiled_dyn(xs), block(xs), atol=0, rtol=0)
+
+
+def _check_inference_op(op, args):
+    torch.library.opcheck(op, args)
+    if target := os.environ.get("MICA_GPU"):
+        assert torch.version.hip and torch.cuda.is_available()
+        assert torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] == target
+        device_args = tuple(t.to("cuda:0") if isinstance(t, torch.Tensor) else t for t in args)
+        torch.testing.assert_close(op(*device_args).cpu(), op(*args), atol=5e-4, rtol=5e-4)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_paged_attention_dispatch(dtype):
+    from inference_bench.ops import paged_attention
+
+    g = torch.Generator().manual_seed(7)
+    q = torch.randn(2, 2, 128, generator=g).to(dtype)
+    k, v = [torch.randn(4, 1, 16, 128, generator=g).to(dtype) for _ in range(2)]
+    table = torch.tensor([[3, 0, 2], [-1, -1, -1]], dtype=torch.int32)
+    lengths = torch.tensor([35, 0], dtype=torch.int32)
+    args = q, k, v, table, lengths
+    ks, vs = [t[table[0].long(), 0].reshape(-1, 128)[:35].float() for t in (k, v)]
+    expected = torch.zeros_like(q, dtype=torch.float32)
+    expected[0] = ((q[0].float() @ ks.T) / 128**0.5).softmax(-1) @ vs
+    for split in ("auto", 1, 4):
+        torch.testing.assert_close(paged_attention(*args, split_kv=split), expected, atol=2e-5, rtol=2e-5)
+    if dtype == torch.bfloat16:
+        _check_inference_op(torch.ops.mica.paged_attention, (*args, None, "4"))
+        compiled = torch.compile(paged_attention, fullgraph=True, dynamic=True)
+        torch.testing.assert_close(compiled(*args, split_kv=2), expected, atol=2e-5, rtol=2e-5)
+        assert paged_attention(*(x.to("meta") for x in args)).shape == q.shape
+        with pytest.raises(ValueError, match="active page"):
+            paged_attention(q, k, v, table, lengths.flip(0))
+
+
+def test_paged_attention_auto_long_sequence():
+    from inference_bench.paged import _splits, paged_attention
+
+    assert _splits(512, 16, 1) == 2 and _splits(512, 16, 256) == 1
+    q = torch.ones(1, 1, 64)
+    k = torch.ones(32, 1, 16, 64)
+    v = torch.arange(512, dtype=torch.float32).view(32, 1, 16, 1).expand_as(k)
+    out = paged_attention(q, k, v, torch.arange(32, dtype=torch.int32)[None],
+                          torch.tensor([512], dtype=torch.int32), scale=0.0)
+    torch.testing.assert_close(out, torch.full_like(q, 255.5))
