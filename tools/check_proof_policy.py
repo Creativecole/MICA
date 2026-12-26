@@ -35,6 +35,7 @@ from mica.verify_artifact import (
     compute_spec_sha256,
     compute_verifier_sha256,
     default_repo_root,
+    protected_paths,
     sha256_json,
 )
 
@@ -387,8 +388,7 @@ def check_report_policy(repo_root: Path, report_path: Path) -> list[str]:
 
 def detect_protected_surface_changes(repo_root: Path, diff_base: str) -> list[str]:
     """Lists files modified relative to `diff_base` that fall inside `coverage_manifest.json:protected_paths`."""
-    manifest = json.loads((repo_root / "formal" / "specs" / "coverage_manifest.json").read_text(encoding="utf-8"))
-    protected = list(manifest["protected_paths"])
+    protected = protected_paths(repo_root)
     proc = subprocess.run(
         ["git", "--no-pager", "diff", "--name-only", "--no-renames", f"{diff_base}...HEAD"],
         cwd=repo_root,
@@ -416,6 +416,16 @@ def main(argv: list[str] | None = None) -> int:
 
     root = default_repo_root()
     errors: list[str] = []
+
+    try:
+        spec_digest = compute_spec_sha256(root)
+        verifier_digest = compute_verifier_sha256(root)
+    except (OSError, ValueError) as exc:
+        if args.json:
+            print(json.dumps({"policy_ok": False, "errors": [str(exc)]}))
+        else:
+            print(f"proof policy failed: {exc}", file=sys.stderr)
+        return 1
 
     # 1. Defense-in-depth Lean source scan.
     errors.extend(scan_lean_sources(root))
@@ -447,8 +457,8 @@ def main(argv: list[str] | None = None) -> int:
 
     result = {
         "policy_ok": len(errors) == 0,
-        "spec_sha256": compute_spec_sha256(root),
-        "verifier_sha256": compute_verifier_sha256(root),
+        "spec_sha256": spec_digest,
+        "verifier_sha256": verifier_digest,
         "lean_theorems_audited": len(audit_doc.get("theorems", [])) if audit_doc else 0,
         "protected_surface_changes": protected_touched,
         "errors": errors,

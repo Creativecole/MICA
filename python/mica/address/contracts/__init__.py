@@ -1,0 +1,49 @@
+"""One registry of launch contracts and the parameters each verifier actually consumes."""
+
+from __future__ import annotations
+
+from typing import Any, Callable
+
+from mica.address.contracts import gemm, operators
+from mica.address.model import KernelVerifyContext
+from mica.verify_artifact import ensure_repo_on_syspath
+
+
+_CONTRACTS: dict[str, tuple[Callable[..., KernelVerifyContext], tuple[str, ...]]] = {
+    "vadd": (operators.vadd, ("wgsize",)),
+    "gemm_v1": (gemm.gemm_v1, ("wgsize", "k_unroll")),
+    "gemm_v2": (gemm.gemm_v2, ()),
+    "gemm_v3": (gemm.gemm_v3, ()),
+    "decode_gemv": (operators.decode_gemv, ("wgsize", "unroll")),
+    "swiglu": (operators.swiglu, ("wgsize",)),
+    "moe_topk_router": (operators.moe_topk_router, ()),
+    "gemm_v4": (gemm.gemm_v4, ()),
+    "flash_attention": (operators.flash_attention, ()),
+    "rope": (operators.rope, ()),
+    "rmsnorm": (operators.rmsnorm, ("wgsize",)),
+    "paged_attention": (operators.paged_attention, ()),
+    "gemm_v5": (gemm.gemm_v5, ()),
+}
+SUPPORTED_KERNELS = tuple(_CONTRACTS)
+SUPPORTED_TARGETS: tuple[str, ...] = ("gfx942", "gfx950")
+
+
+def _build_kernel_context(
+    z3: Any,
+    kernel_key: str,
+    *,
+    target: str,
+    wgsize: int | None = None,
+    k_unroll: int | None = None,
+    unroll: int | None = None,
+) -> KernelVerifyContext:
+    contract = _CONTRACTS.get(kernel_key)
+    if contract is None:
+        raise ValueError(f"unsupported kernel_key {kernel_key!r}, expected one of {SUPPORTED_KERNELS}")
+    build, allowed = contract
+    overrides = {"wgsize": wgsize, "k_unroll": k_unroll, "unroll": unroll}
+    supplied = {key: value for key, value in overrides.items() if value is not None}
+    if unsupported := supplied.keys() - set(allowed):
+        raise ValueError(f"{kernel_key} has no address contract for {', '.join(sorted(unsupported))}")
+    ensure_repo_on_syspath()
+    return build(z3, target=target, **supplied)

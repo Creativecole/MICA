@@ -19,4 +19,3 @@ python_mica_default = 900
 "crates/mica-emu/src/wave/alu_cdna.rs" = 1625
 "crates/mica-emu/src/wave/vector.rs" = 1363
 "crates/mica-verify/src/regalloc.rs" = 3463
-"python/mica/verify_address.py" = 4336

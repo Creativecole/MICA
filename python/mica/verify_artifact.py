@@ -68,49 +68,24 @@ _REQUIRED_COVERAGE_FIELDS: tuple[str, ...] = (
     "unsupported_obligations",
 )
 
-_SPEC_FILES_REQUIRED: tuple[str, ...] = (
-    "formal/specs/proof_artifact_schema.json",
-    "formal/specs/required_theorems.json",
-    "formal/specs/coverage_manifest.json",
-    "formal/lean/Mica/SpecLock.lean",
-    "formal/lean/Mica/Layout.lean",
-    "formal/lean/Mica/Swizzle.lean",
-    "formal/lean/Mica/Address.lean",
-    "formal/lean/Mica/RegAlloc.lean",
-)
+_COVERAGE_MANIFEST = "formal/specs/coverage_manifest.json"
 
-_SPEC_FILES_OPTIONAL: tuple[str, ...] = ()
 
-_VERIFIER_FILES: tuple[str, ...] = (
-    "python/mica/verify_address.py",
-    "python/mica/verify_address_extra.py",
-    "python/mica/verify_address_kernels.py",
-    "python/mica/verify_artifact.py",
-    "python/mica/verify_regalloc.py",
-    "python/mica/verify_cli.py",
-    "crates/mica-verify/src/regalloc.rs",
-    "crates/mica-verify/src/lib.rs",
-    "crates/mica-audit/src/elf.rs",
-    "crates/mica-audit/src/bundle.rs",
-    "crates/mica-isa/src/table.rs",
-    "crates/mica-passes/src/flow.rs",
-    "crates/mica-passes/src/rewrite/equiv.rs",
-    "crates/mica-passes/src/rewrite/equiv_cross.rs",
-    "crates/mica-passes/src/rewrite/equiv_indep.rs",
-    "crates/mica-passes/src/rewrite/equiv_alias.rs",
-    "crates/mica-passes/src/rewrite/dep.rs",
-    "crates/mica-passes/src/rewrite/alias.rs",
-    "crates/mica-passes/src/rewrite/repair.rs",
-    "crates/mica-passes/src/waitcnt.rs",
-    "crates/mica-passes/src/waitcnt/fast.rs",
-    "crates/mica-passes/src/hazards.rs",
-    "crates/mica-passes/src/hazards/incremental.rs",
-    "crates/mica-codegen/src/roundtrip.rs",
-    "crates/mica-py/src/verifier.rs",
-    "formal/lean/Mica/AuditAxioms.lean",
-    "formal/lean/Mica/LayoutCheckCli.lean",
-    "tools/check_proof_policy.py",
-)
+def protected_paths(repo_root: Path) -> dict[str, str]:
+    """Read the review surface. A source belongs to one digest or to review alone."""
+    data = json.loads((repo_root / _COVERAGE_MANIFEST).read_text(encoding="utf-8"))
+    paths = data.get("protected_paths")
+    if not isinstance(paths, dict) or paths.get(_COVERAGE_MANIFEST) != "spec":
+        raise ValueError("coverage manifest must include itself in the specification digest")
+    for rel, role in paths.items():
+        path = Path(rel)
+        if path.is_absolute() or ".." in path.parts or path.as_posix() != rel.removesuffix("/") or not path.parts:
+            raise ValueError(f"invalid protected path {rel!r}")
+        if role not in ("spec", "verifier", "review") or (rel.endswith("/") and role != "review"):
+            raise ValueError(f"invalid protection role for {rel!r}")
+    if "verifier" not in paths.values():
+        raise ValueError("coverage manifest has no verifier sources")
+    return paths
 
 
 def default_repo_root() -> Path:
@@ -165,33 +140,27 @@ def _hash_optional_input(value: Any) -> str | None:
     return sha256_json(value)
 
 
-def compute_spec_sha256(repo_root: str | Path | None = None) -> str:
-    """Deterministically hashes the formal specification files and SpecLock (when present)."""
+def _surface_digest(repo_root: str | Path | None, role: str) -> str:
     root = Path(repo_root) if repo_root is not None else default_repo_root()
-    manifest: dict[str, str] = {}
-    for rel in _SPEC_FILES_REQUIRED:
-        p = root / rel
-        if not p.is_file():
-            raise FileNotFoundError(f"required formal specification file missing: {rel}")
-        manifest[rel] = sha256_file(p)
-    for rel in _SPEC_FILES_OPTIONAL:
-        p = root / rel
-        if p.is_file():
-            manifest[rel] = sha256_file(p)
-    return sha256_json(manifest)
+    digests = {}
+    for rel, assigned in protected_paths(root).items():
+        if assigned != role:
+            continue
+        path = root / rel
+        if not path.is_file():
+            raise FileNotFoundError(f"required {role} file missing: {rel}")
+        digests[rel] = sha256_file(path)
+    return sha256_json(digests)
+
+
+def compute_spec_sha256(repo_root: str | Path | None = None) -> str:
+    """Hash the specification, Lean sources and coverage manifest."""
+    return _surface_digest(repo_root, "spec")
 
 
 def compute_verifier_sha256(repo_root: str | Path | None = None) -> str:
-    """Deterministically hashes the verification implementation sources present in the repo."""
-    root = Path(repo_root) if repo_root is not None else default_repo_root()
-    manifest: dict[str, str] = {}
-    for rel in _VERIFIER_FILES:
-        p = root / rel
-        if p.is_file():
-            manifest[rel] = sha256_file(p)
-    if not manifest:
-        raise FileNotFoundError("no verifier source files found under repo_root")
-    return sha256_json(manifest)
+    """Hash all declared verifier sources, including ISA tables and instruction semantics."""
+    return _surface_digest(repo_root, "verifier")
 
 
 def compute_input_artifact_sha256(

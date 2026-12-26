@@ -119,3 +119,11 @@ def test_vacuous_preconditions_and_unrecognized_opcode_fail_closed() -> None:
     }
     res = verify_physical_ir_unsupported_check(bad_ir)
     assert res["status"] == "UNSUPPORTED"
+
+
+def test_unsupported_variant_cannot_certify_the_default_kernel():
+    _require_z3()
+    with pytest.raises(ValueError, match="no address contract for wgsize"):
+        verify_kernel_address_safety("gemm_v5", wgsize=64)
+    with pytest.raises(ValueError, match="no address contract for k_unroll"):
+        verify_kernel_address_safety("vadd", k_unroll=4)

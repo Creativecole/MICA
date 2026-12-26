@@ -102,13 +102,13 @@ jobs:
       - run: uv python install 3.12
       - run: uv sync --locked --extra dev --extra verify
       - run: uv run maturin develop --locked --release
-      - name: Verify all five kernels on gfx942 and gfx950 with Z3 BitVec
+      - name: Verify registered address contracts on gfx942 and gfx950
         env:
           MICA_REQUIRE_FORMAL: "1"
         run: |
           mkdir -p formal/artifacts
           time uv run mica verify --address --json -o formal/artifacts/address_report.json
-          uv run pytest tests/test_formal_address.py -ra
+          uv run pytest tests/test_formal_address.py tests/test_formal_surface.py -ra
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -266,11 +266,12 @@ jobs:
       - name: Verify kernel parameter variants (non-power-of-two wgsize & single-wave decode)
         run: |
           uv run python - <<'PY'
-          from mica.verify_address import verify_all_kernels
+          from mica.verify_address import SUPPORTED_KERNELS, SUPPORTED_TARGETS, VARIANT_WGSIZES, verify_all_kernels
           arts = verify_all_kernels(include_variants=True)
-          assert len(arts) == 16
+          expected = len(SUPPORTED_TARGETS) * (len(SUPPORTED_KERNELS) + len(VARIANT_WGSIZES))
+          assert len(arts) == expected
           for a in arts:
               assert a["status"] == "PROVED", f"variant failed: {a['kernel_symbol']} {a['target']}: {a['status']}"
               assert a["preconditions_satisfiable"] is True
-          print(f"Extended variant proofs: {len(arts)}/16 PROVED")
+          print(f"Extended variant proofs: {len(arts)}/{expected} PROVED")
           PY
