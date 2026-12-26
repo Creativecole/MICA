@@ -41,59 +41,18 @@ pub(crate) fn full_rw(ins: &ParsedInstruction) -> FullRw {
     let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
     let class = spec.map(|s| s.class);
     let mnem = ins.mnemonic.as_str();
-    let (mut writes, mut reads) = physical_rw_sets(ins, class);
-    // Keep swap & returning-atomic rw sets exact in case physical_rw_sets is queried standalone too.
-    if facts::is_lane_swap(mnem) {
-        for op in ins.operands.iter().take(2) {
-            if let ParsedOperand::Reg { file, start, count } = op {
-                for k in 0..*count {
-                    let pr = PhysReg {
-                        file: *file,
-                        idx: start + k,
-                    };
-                    if !writes.contains(&pr) {
-                        writes.push(pr);
-                    }
-                    if !reads.contains(&pr) {
-                        reads.push(pr);
-                    }
-                }
-            }
-        }
-    }
-
+    let (writes, reads) = physical_rw_sets(ins, class);
     let mut spec_reads = 0u8;
     let mut spec_writes = 0u8;
-
-    let read_all_ops = facts::is_read_only_salu(mnem)
-        || facts::is_smem_non_load(mnem)
-        || matches!(
-            class,
-            Some(
-                OpClass::VmemStore | OpClass::DsWrite | OpClass::ScratchStore | OpClass::VmemLdsDma
-            )
-        );
-    let has_sdst_op1 = facts::has_vop_carry_sdst(mnem, ins.operands.len());
-    let is_rmw = facts::is_rmw_dst(mnem);
-
-    for (idx, op) in ins.operands.iter().enumerate() {
+    crate::operands::asm_accesses(ins, class, |_, op, read, write| {
         let mask = named_special(op);
-        if mask == 0 {
-            continue;
-        }
-        if read_all_ops {
-            spec_reads |= mask;
-        } else if idx == 0 {
-            spec_writes |= mask;
-            if is_rmw {
-                spec_reads |= mask;
-            }
-        } else if idx == 1 && has_sdst_op1 {
-            spec_writes |= mask;
-        } else {
+        if read {
             spec_reads |= mask;
         }
-    }
+        if write {
+            spec_writes |= mask;
+        }
+    });
 
     if facts::reads_implicit_scc(mnem) {
         spec_reads |= SPEC_SCC;

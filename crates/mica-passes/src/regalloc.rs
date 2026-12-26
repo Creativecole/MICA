@@ -17,8 +17,7 @@ use mica_isa::TargetSpec;
 use serde::{Deserialize, Serialize};
 
 use analysis::{
-    compute_exec_narrowed, compute_in_flight_async_loads, is_rmw_mnemonic,
-    validate_program_values_and_operands,
+    compute_exec_narrowed, compute_in_flight_async_loads, validate_program_values_and_operands,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -85,6 +84,16 @@ const fn file_idx(file: RegFile) -> usize {
     }
 }
 
+// CDNA ISA §3.6.3 requires even SGPR pairs and quad-aligned wide SMEM results.
+fn tuple_align(v: &ValueDef) -> u16 {
+    let hardware = match (v.file, v.dwords) {
+        (RegFile::S, 2) => 2,
+        (RegFile::S, 4..) => 4,
+        _ => 1,
+    };
+    v.align.max(hardware)
+}
+
 /// Per-register-file allocation and peak pressure report.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilePressure {
@@ -135,9 +144,12 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
     let mut whole_defs: Vec<Vec<ValId>> = vec![Vec::new(); n];
     let mut rmw_flags: Vec<bool> = vec![false; n];
     for (i, ins) in prog.instrs.iter().enumerate() {
-        let rmw = is_rmw_mnemonic(&ins.mnemonic);
+        if !snap.reachable[i] {
+            continue;
+        }
+        let rmw = crate::operands::ir_reads_dst(ins);
         rmw_flags[i] = rmw;
-        for op in &ins.dsts {
+        for op in crate::operands::ir_writes(ins) {
             if let Some(id) = op.virt_id() {
                 let file = prog.values[id.0 as usize].file;
                 let partial_exec = exec_narrowed[i] && matches!(file, RegFile::V | RegFile::A);
@@ -222,6 +234,27 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
         for &d_id in &defs[i] {
             let d = d_id.0 as usize;
             let f = val_file[d];
+            // Keep the A/B inputs of a multi-pass matrix operation disjoint
+            // from its destination even at their last use. C may alias D.
+            if prog.instrs[i]
+                .mnemonic
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("v_mfma_")
+            {
+                for id in prog.instrs[i]
+                    .srcs
+                    .iter()
+                    .take(2)
+                    .filter_map(Operand::virt_id)
+                {
+                    let s = id.0 as usize;
+                    if s != d && val_file[s] == f {
+                        interferes[d].set(s);
+                        interferes[s].set(d);
+                    }
+                }
+            }
             interferes[d].or_masked(&live_out[i], &file_mask[f]);
             live_out[i].for_each_one_masked(&file_mask[f], |o| interferes[o].set(d));
             for &d2_id in &defs[i] {
@@ -268,8 +301,11 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
     let mut phys_uses: Vec<BTreeSet<(RegFile, u16)>> = vec![BTreeSet::new(); n];
     let mut has_explicit_phys = false;
     for (i, ins) in prog.instrs.iter().enumerate() {
+        if !snap.reachable[i] {
+            continue;
+        }
         let rmw = rmw_flags[i];
-        for op in &ins.dsts {
+        for op in crate::operands::ir_writes(ins) {
             if let Operand::Phys { file, start, count } = op {
                 has_explicit_phys = true;
                 let partial_exec = exec_narrowed[i] && matches!(file, RegFile::V | RegFile::A);
@@ -399,7 +435,7 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
         // Assign pinned ABI values first and verify alignment, bounds, explicit phys, and overlaps.
         for v in file_vals.iter().filter(|v| v.pinned.is_some()) {
             let start = v.pinned.expect("pinned");
-            let align = v.align.max(1);
+            let align = tuple_align(v);
             if start % align != 0 {
                 return Err(Diag {
                     severity: Severity::Error,
@@ -495,7 +531,7 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
         file_vals.sort_by(|a, b| {
             b.dwords
                 .cmp(&a.dwords)
-                .then(b.align.cmp(&a.align))
+                .then(tuple_align(b).cmp(&tuple_align(a)))
                 .then(degs[b.id.0 as usize].cmp(&degs[a.id.0 as usize]))
                 .then(a.id.cmp(&b.id))
         });
@@ -503,7 +539,7 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
         let occ_words = usize::from(limit).div_ceil(64);
         let mut occupied = vec![0u64; occ_words];
         for v in file_vals {
-            let align = v.align.max(1);
+            let align = tuple_align(v);
             occupied.fill(0);
             for &r in &blocked_phys[v.id.0 as usize] {
                 let idx = usize::from(r);

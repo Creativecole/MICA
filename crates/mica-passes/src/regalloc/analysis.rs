@@ -44,44 +44,38 @@ pub(super) fn compute_exec_narrowed(
     if n == 0 {
         return Vec::new();
     }
-    let mut in_st: Vec<Option<ExecState>> = vec![None; n];
-    let mut out_st: Vec<Option<ExecState>> = vec![None; n];
-    let mut changed = true;
-    let mut iters = 0usize;
-    let max_iters = n.saturating_mul(4).saturating_add(64);
-    while changed && iters <= max_iters {
-        changed = false;
-        iters += 1;
-        for i in 0..n {
+    // Unreached is bottom. Full and individual saved masks are incomparable.
+    // Once two distinct paths meet, only an unconditional reset can recover Full.
+    let mut inputs = vec![None; n];
+    let mut outputs = vec![None; n];
+    loop {
+        let mut changed = false;
+        for (i, ins) in prog.instrs.iter().enumerate() {
             if !reachable[i] {
                 continue;
             }
-            let incoming = if i == 0 && preds[i].is_empty() {
-                ExecState::Full
-            } else {
-                let mut acc: Option<ExecState> = (i == 0).then_some(ExecState::Full);
-                for &p in &preds[i] {
-                    if let Some(ps) = out_st[p] {
-                        acc = Some(match acc {
-                            None => ps,
-                            Some(cur) if cur == ps => cur,
-                            Some(_) => ExecState::NarrowedUnknown,
-                        });
-                    }
-                }
-                acc.unwrap_or(ExecState::Full)
-            };
-            let next = step_exec_state(incoming, &prog.instrs[i]);
-            if in_st[i] != Some(incoming) || out_st[i] != Some(next) {
-                in_st[i] = Some(incoming);
-                out_st[i] = Some(next);
+            let mut input = (i == 0).then_some(ExecState::Full);
+            for state in preds[i].iter().filter_map(|&p| outputs[p]) {
+                input = Some(match input {
+                    Some(prior) if prior != state => ExecState::NarrowedUnknown,
+                    _ => state,
+                });
+            }
+            let Some(state) = input else { continue };
+            inputs[i] = input;
+            let next = Some(step_exec_state(state, ins));
+            if outputs[i] != next {
+                outputs[i] = next;
                 changed = true;
             }
         }
+        if !changed {
+            break;
+        }
     }
-    in_st
+    inputs
         .into_iter()
-        .map(|st| st.is_some_and(|s| s != ExecState::Full))
+        .map(|s| s != Some(ExecState::Full))
         .collect()
 }
 
@@ -98,10 +92,12 @@ fn step_exec_state(state: ExecState, ins: &Instr) -> ExecState {
         return ExecState::NarrowedUnknown;
     }
     let writes_exec = ins.dsts.iter().any(|op| {
-        matches!(op, Operand::Named(n) if matches!(n.as_str(), "exec" | "exec_lo" | "exec_hi"))
+        matches!(op, Operand::Named(n) if ["exec", "exec_lo", "exec_hi"].iter().any(|reg| n.eq_ignore_ascii_case(reg)))
     });
     if writes_exec {
-        if norm == "s_mov_b64" {
+        if norm == "s_mov_b64"
+            && matches!(ins.dsts.as_slice(), [Operand::Named(n)] if n.eq_ignore_ascii_case("exec"))
+        {
             if matches!(ins.srcs.first(), Some(Operand::Int(-1))) {
                 return ExecState::Full;
             }
@@ -133,27 +129,6 @@ fn step_exec_state(state: ExecState, ins: &Instr) -> ExecState {
     state
 }
 
-pub(super) fn is_rmw_mnemonic(mnemonic: &str) -> bool {
-    let lower = mnemonic.trim().to_ascii_lowercase();
-    let norm = normalize_mnemonic(&lower);
-    norm.starts_with("s_addk_")
-        || norm.starts_with("s_mulk_")
-        || norm.starts_with("s_bitset0_")
-        || norm.starts_with("s_bitset1_")
-        || norm.starts_with("s_cmov_")
-        || norm.starts_with("v_fmac_")
-        || norm.starts_with("v_mac_")
-        || norm.starts_with("v_pk_fmac_")
-        || norm.starts_with("v_dot")
-        || norm.starts_with("v_cvt_pk_fp8_")
-        || norm.starts_with("v_cvt_pk_bf8_")
-        || norm == "v_writelane_b32"
-        || norm == "v_swap_b32"
-        || norm == "v_permlane16_swap_b32"
-        || norm == "v_permlane32_swap_b32"
-        || norm.contains("_d16")
-}
-
 fn dataflow_diag(instr_index: Option<usize>, instr_text: String, message: String) -> Diag {
     Diag {
         severity: Severity::Error,
@@ -180,6 +155,13 @@ pub(super) fn validate_program_values_and_operands(
                     "value table entry {idx} ('{}') has id {} instead of {idx}",
                     v.name, v.id.0
                 ),
+            ));
+        }
+        if !v.align.is_power_of_two() {
+            return Err(dataflow_diag(
+                None,
+                v.name.clone(),
+                "register alignment must be a positive power of two".to_owned(),
             ));
         }
         if v.dwords == 0 {
@@ -456,8 +438,12 @@ fn step_async_regalloc(
         op_spec.class,
         OpClass::VmemLoad | OpClass::DsRead | OpClass::Smem | OpClass::ScratchLoad | OpClass::Clock
     );
-    if is_load {
-        for op in &ins.dsts {
+    let returns_data = mica_isa::facts::is_returning_mem_atomic(
+        &ins.mnemonic.trim().to_ascii_lowercase(),
+        crate::operands::has_glc(ins),
+    );
+    if is_load || returns_data {
+        for op in crate::operands::ir_writes(ins) {
             if let Some(vid) = op.virt_id() {
                 q.insert(
                     (idx, vid),

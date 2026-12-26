@@ -639,15 +639,15 @@ fn ir_reg_sets(ins: &Instr, spec: Option<&OpSpec>) -> (RegMask, RegMask, RegMask
     let mut mfma_ab = RegMask::default();
     let mut mfma_c = RegMask::default();
     let mnem = ins.mnemonic.as_str();
-    let is_rmw = mica_isa::facts::is_rmw_dst(mnem);
+    let is_rmw = crate::operands::ir_reads_dst(ins);
 
-    for op in &ins.dsts {
+    for op in crate::operands::ir_writes(ins) {
         add_ir_op(op, &mut writes);
         if is_rmw {
             add_ir_op(op, &mut reads);
         }
     }
-    if mnem.starts_with("v_cmpx_") {
+    if mica_isa::facts::writes_implicit_exec(mnem) {
         writes.insert_special(RegMask::EXEC);
     }
     if (mnem.starts_with("v_cmp_") && ins.dsts.is_empty())
@@ -700,96 +700,30 @@ pub(crate) fn asm_reg_sets(
     let mut mfma_c = RegMask::default();
     let mnem = ins.mnemonic.as_str();
 
-    if mica_isa::facts::is_read_only_salu(mnem) {
-        for op in &ins.operands {
+    let class = spec.map(|s| s.class);
+    crate::operands::asm_accesses(ins, class, |i, op, read, write| {
+        if read {
             add_asm_op(op, &mut reads);
+            if class == Some(OpClass::Mfma) {
+                add_asm_op(
+                    op,
+                    if i == 0 || i == 3 {
+                        &mut mfma_c
+                    } else {
+                        &mut mfma_ab
+                    },
+                );
+            }
         }
-        return (reads, writes, mfma_ab, mfma_c);
+        if write {
+            add_asm_op(op, &mut writes);
+        }
+    });
+    if mica_isa::facts::writes_implicit_exec(mnem) {
+        writes.insert_special(RegMask::EXEC);
     }
-
-    let has_glc = ins
-        .mods
-        .iter()
-        .any(|m| matches!(m, mica_isa::asm::ParsedMod::Flag(f) if f == "glc"));
-
-    match spec.map(|s| s.class) {
-        Some(
-            OpClass::VmemStore | OpClass::DsWrite | OpClass::ScratchStore | OpClass::VmemLdsDma,
-        ) => {
-            if mica_isa::facts::is_returning_mem_atomic(mnem, has_glc) {
-                if let Some(op0) = ins.operands.first() {
-                    add_asm_op(op0, &mut writes);
-                }
-            }
-            for op in &ins.operands {
-                add_asm_op(op, &mut reads);
-            }
-        }
-        Some(OpClass::Smem) if mica_isa::facts::is_smem_non_load(mnem) => {
-            if has_glc && (mnem.starts_with("s_atomic_") || mnem.starts_with("s_buffer_atomic_")) {
-                if let Some(op0) = ins.operands.first() {
-                    add_asm_op(op0, &mut writes);
-                }
-            }
-            for op in &ins.operands {
-                add_asm_op(op, &mut reads);
-            }
-        }
-        Some(OpClass::Mfma) => {
-            if let Some(op0) = ins.operands.first() {
-                add_asm_op(op0, &mut writes);
-            }
-            for (i, op) in ins.operands.iter().skip(1).enumerate() {
-                add_asm_op(op, &mut reads);
-                if i != 2 {
-                    add_asm_op(op, &mut mfma_ab);
-                } else {
-                    add_asm_op(op, &mut mfma_c);
-                }
-            }
-        }
-        Some(
-            OpClass::Branch | OpClass::Wait | OpClass::Barrier | OpClass::Nop | OpClass::Endpgm,
-        ) => {}
-        _ => {
-            let is_swap = mica_isa::facts::is_lane_swap(mnem);
-            let is_rmw = mica_isa::facts::is_rmw_dst(mnem);
-            let has_sdst = mica_isa::facts::has_vop_carry_sdst(mnem, ins.operands.len());
-            if is_swap {
-                for op in ins.operands.iter().take(2) {
-                    add_asm_op(op, &mut writes);
-                    add_asm_op(op, &mut reads);
-                }
-                for op in ins.operands.iter().skip(2) {
-                    add_asm_op(op, &mut reads);
-                }
-            } else {
-                if let Some(op0) = ins.operands.first() {
-                    add_asm_op(op0, &mut writes);
-                    if is_rmw {
-                        add_asm_op(op0, &mut reads);
-                    }
-                }
-                if has_sdst {
-                    if let Some(op1) = ins.operands.get(1) {
-                        add_asm_op(op1, &mut writes);
-                    }
-                    for op in ins.operands.iter().skip(2) {
-                        add_asm_op(op, &mut reads);
-                    }
-                } else {
-                    for op in ins.operands.iter().skip(1) {
-                        add_asm_op(op, &mut reads);
-                    }
-                }
-            }
-            if mnem.starts_with("v_cmpx_") {
-                writes.insert_special(RegMask::EXEC);
-            }
-            if mica_isa::facts::writes_implicit_vcc(mnem, ins.operands.len()) {
-                writes.insert_special(RegMask::VCC);
-            }
-        }
+    if mica_isa::facts::writes_implicit_vcc(mnem, ins.operands.len()) {
+        writes.insert_special(RegMask::VCC);
     }
 
     (reads, writes, mfma_ab, mfma_c)

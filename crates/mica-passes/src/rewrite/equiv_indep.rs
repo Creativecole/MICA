@@ -325,19 +325,38 @@ pub(super) fn indep_rw(ins: &ParsedInstruction, target: Target) -> IndepRw {
             {
                 is_in = true;
             }
-            // 3. Returning atomics (glc) read & write vdata / vdst.
-            if is_out && idx == 0 && mnem.contains("_atomic_") && has_glc_mod(ins) {
-                is_in = true;
-            }
-            // 4. MFMA/dot/fmac/mac accumulators read their destination register when not already flagged.
+            // 3. Buffer and scalar atomics reuse their input data register.
             if is_out
                 && idx == 0
-                && (mnem.starts_with("v_fmac_")
-                    || mnem.starts_with("v_mac_")
-                    || mnem.starts_with("v_pk_fmac_")
-                    || mnem.starts_with("v_dot")
-                    || mnem.starts_with("v_cvt_pk_fp8_")
-                    || mnem.starts_with("v_cvt_pk_bf8_"))
+                && (mnem.starts_with("buffer_atomic_")
+                    || mnem.starts_with("s_atomic_")
+                    || mnem.starts_with("s_buffer_atomic_"))
+                && has_glc_mod(ins)
+            {
+                is_in = true;
+            }
+            // Conditional writes and byte/lane inserts preserve part of the old destination.
+            if is_out
+                && idx == 0
+                && (matches!(
+                    base,
+                    "s_addk_i32" | "s_mulk_i32" | "s_cmovk_i32" | "v_writelane_b32"
+                ) || base.starts_with("s_bitset")
+                    || base.starts_with("s_cmov_")
+                    || base == "v_cvt_pkaccum_u8_f32"
+                    || base.starts_with("v_smfmac_")
+                    || ins.mods.iter().any(|m| matches!(m, mica_isa::asm::ParsedMod::KeyValue {key,value} if matches!(key.as_str(), "row_mask" | "bank_mask" | "bound_ctrl") || (key == "dst_unused" && value.eq_ignore_ascii_case("unused_preserve"))))
+                    || base.starts_with("v_fmac_")
+                    || base.starts_with("v_mac_")
+                    || base.starts_with("v_pk_fmac_")
+                    || base.starts_with("v_dot")
+                    || base.starts_with("v_cvt_pk_fp8_")
+                    || base.starts_with("v_cvt_pk_bf8_")
+                    || base.starts_with("v_cvt_sr_fp8_")
+                    || base.starts_with("v_cvt_sr_bf8_")
+                    || base.starts_with("v_cvt_scalef32_sr_")
+                    || mnem.ends_with("_dpp")
+                    || mnem.ends_with("_sdwa"))
             {
                 is_in = true;
             }
@@ -467,6 +486,7 @@ pub(super) fn indep_rw(ins: &ParsedInstruction, target: Target) -> IndepRw {
         || mnem.starts_with("s_subb_")
         || mnem.starts_with("s_cselect_")
         || mnem.starts_with("s_cmov_")
+        || base == "s_cmovk_i32"
         || mnem.starts_with("s_cbranch_scc")
     {
         spec_reads |= IND_SCC;
@@ -540,6 +560,10 @@ pub(super) fn indep_rw(ins: &ParsedInstruction, target: Target) -> IndepRw {
         || matches!(
             mnem,
             "s_code_end"
+                | "s_decperflevel"
+                | "s_incperflevel"
+                | "s_set_valu_coexec_mode"
+                | "s_setvskip"
                 | "s_clause"
                 | "s_setprio"
                 | "s_sleep"

@@ -67,8 +67,18 @@ pub fn is_rmw_dst(mnem: &str) -> bool {
     let base = normalize_mnemonic(mnem);
     mnem.starts_with("s_addk_")
         || mnem.starts_with("s_mulk_")
+        || mnem.starts_with("s_bitset0_")
+        || mnem.starts_with("s_bitset1_")
         || mnem.starts_with("s_cmov_")
+        || mnem == "s_cmovk_i32"
         || mnem.starts_with("v_fmac_")
+        || base == "v_cvt_pkaccum_u8_f32"
+        || mnem.starts_with("v_smfmac_")
+        || mnem.starts_with("v_cvt_sr_fp8_")
+        || mnem.starts_with("v_cvt_sr_bf8_")
+        || mnem.starts_with("v_cvt_scalef32_sr_")
+        || mnem.ends_with("_dpp")
+        || mnem.ends_with("_sdwa")
         || mnem.starts_with("v_mac_")
         || mnem.starts_with("v_pk_fmac_")
         || mnem.starts_with("v_dot")
@@ -185,6 +195,7 @@ pub fn reads_implicit_scc(mnem: &str) -> bool {
         || mnem.starts_with("s_subb_")
         || mnem.starts_with("s_cselect_")
         || mnem.starts_with("s_cmov_")
+        || mnem == "s_cmovk_i32"
         || mnem.starts_with("s_cbranch_scc")
 }
 
@@ -192,12 +203,15 @@ pub fn reads_implicit_scc(mnem: &str) -> bool {
 pub fn is_returning_mem_atomic(mnem: &str, has_glc: bool) -> bool {
     mnem.contains("_rtn")
         || matches!(mnem, "ds_append" | "ds_consume")
-        || ((mnem.contains("_atomic_")
-            || mnem.starts_with("ds_add")
-            || mnem.starts_with("ds_sub")
-            || mnem.starts_with("ds_min")
-            || mnem.starts_with("ds_max"))
-            && has_glc)
+        || (mnem.contains("_atomic_") && has_glc)
+}
+
+/// Buffer and scalar atomics use VDATA or SDATA for both input and result.
+/// Global and flat atomics have a separate return destination.
+pub fn atomic_data_inout(mnem: &str) -> bool {
+    mnem.starts_with("buffer_atomic_")
+        || mnem.starts_with("s_atomic_")
+        || mnem.starts_with("s_buffer_atomic_")
 }
 
 /// Returns true for SALU/SOPP instructions whose explicit operands are all read-only.
@@ -205,7 +219,13 @@ pub fn is_read_only_salu(mnem: &str) -> bool {
     mnem.starts_with("s_cmp_")
         || mnem.starts_with("s_cmpk_")
         || mnem.starts_with("s_bitcmp")
+        || mnem.starts_with("s_rfe")
+        || mnem.starts_with("s_set_gpr_idx")
         || mnem.starts_with("s_setreg_")
+        || matches!(
+            mnem,
+            "s_decperflevel" | "s_incperflevel" | "s_set_valu_coexec_mode" | "s_setvskip"
+        )
         || mnem.starts_with("s_sendmsg")
         || matches!(
             mnem,
@@ -219,6 +239,10 @@ pub fn is_sys_or_mem_fence(mnem: &str) -> bool {
     is_mem_fence(mnem)
         || mnem.starts_with("s_set_gpr_idx")
         || mnem.starts_with("s_setreg_")
+        || matches!(
+            mnem,
+            "s_decperflevel" | "s_incperflevel" | "s_set_valu_coexec_mode" | "s_setvskip"
+        )
         || mnem.starts_with("s_sendmsg")
         || matches!(
             mnem,

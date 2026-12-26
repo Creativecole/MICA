@@ -655,52 +655,81 @@ fn dep_and_independent_verifier_agree_across_cdna_isa_tables() {
             }
         }
 
-        // 2. Sweep every canonical mnemonic in the embedded AMD XML table for implicit special-reg
-        // and fence parity between optimizer (`dep`) and independent verifier (`equiv_indep`).
+        // Exercise all XML encodings, including instructions where a modifier changes operand roles.
+        use mica_isa::asm::ParsedMod;
         let mut checked = 0usize;
+        let mut mismatches = Vec::new();
         for mnem in known_isa_mnemonics(target) {
-            let Some(op_count) =
-                (0..=6).find(|&c| lookup_isa_operand_dirs(target, mnem, c).is_some())
-            else {
-                continue;
-            };
-            let operands = (0..op_count)
-                .map(|i| ParsedOperand::Reg {
-                    file: if mnem.starts_with("s_") {
-                        RegFile::S
-                    } else {
-                        RegFile::V
-                    },
-                    start: (i as u16) * 4,
-                    count: 1,
-                })
-                .collect();
-            let ins = ParsedInstruction {
-                mnemonic: mnem.to_owned(),
-                operands,
-                mods: Vec::new(),
-                op_neg: 0,
-                op_abs: 0,
-                op_sext: 0,
-                byte_offset: None,
-                text: mnem.to_owned(),
-                line: 1,
-            };
-            let opt_rw = crate::rewrite::dep::full_rw(&ins);
-            let ind_rw = crate::rewrite::equiv_indep::indep_rw(&ins, target);
-            assert_eq!(
-                (opt_rw.spec_reads, opt_rw.spec_writes, opt_rw.is_fence),
-                (ind_rw.spec_reads, ind_rw.spec_writes, ind_rw.is_fence),
-                "{target:?} XML mnemonic `{mnem}` ({op_count} ops): opt=({},{},{}) vs ind=({},{},{})",
-                opt_rw.spec_reads,
-                opt_rw.spec_writes,
-                opt_rw.is_fence,
-                ind_rw.spec_reads,
-                ind_rw.spec_writes,
-                ind_rw.is_fence
-            );
-            checked += 1;
+            for op_count in (0..=8).filter(|&c| lookup_isa_operand_dirs(target, mnem, c).is_some())
+            {
+                let file = if mnem.starts_with("s_") {
+                    RegFile::S
+                } else {
+                    RegFile::V
+                };
+                let mut ins = ParsedInstruction {
+                    mnemonic: mnem.to_owned(),
+                    operands: (0..op_count)
+                        .map(|i| ParsedOperand::Reg {
+                            file,
+                            start: i as u16 * 4,
+                            count: 1,
+                        })
+                        .collect(),
+                    mods: vec![],
+                    op_neg: 0,
+                    op_abs: 0,
+                    op_sext: 0,
+                    byte_offset: None,
+                    text: mnem.to_owned(),
+                    line: 1,
+                };
+                // SOPK SETREG writes the HWREG field, which is not a GPR.
+                if mnem.starts_with("s_setreg_") {
+                    ins.operands[0] = ParsedOperand::Named("hwreg".into());
+                }
+                let mut variants = vec![""];
+                if mnem.contains("_atomic_") {
+                    variants.push("glc");
+                }
+                if mnem.starts_with("buffer_load_") || mnem.starts_with("global_load_") {
+                    variants.push("lds");
+                }
+                for modifier in variants {
+                    ins.mods.clear();
+                    if !modifier.is_empty() {
+                        ins.mods.push(ParsedMod::Flag(modifier.into()));
+                    }
+                    let opt = crate::rewrite::dep::full_rw(&ins);
+                    let ind = crate::rewrite::equiv_indep::indep_rw(&ins, target);
+                    assert_eq!(
+                        (opt.spec_reads, opt.spec_writes, opt.is_fence),
+                        (ind.spec_reads, ind.spec_writes, ind.is_fence),
+                        "{target:?} {mnem}/{op_count} {modifier}"
+                    );
+                    for i in 0..op_count {
+                        let idx = i as u16 * 4;
+                        let got = (
+                            opt.reads.iter().any(|r| r.idx == idx),
+                            opt.writes.iter().any(|r| r.idx == idx),
+                        );
+                        let want = (ind.reads.has(file, idx), ind.writes.has(file, idx));
+                        if got != want {
+                            mismatches.push(format!(
+                                "{mnem}/{op_count} {modifier} op{i}: {got:?}/{want:?}"
+                            ));
+                        }
+                    }
+                    checked += 1;
+                }
+            }
         }
+        assert!(
+            mismatches.is_empty(),
+            "{target:?}: {} discrepancies\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
         assert!(
             checked > 1000,
             "expected >1000 XML mnemonics, got {checked}"

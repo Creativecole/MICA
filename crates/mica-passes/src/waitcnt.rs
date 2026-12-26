@@ -12,7 +12,9 @@ pub(crate) use fast::{
 
 use std::collections::HashSet;
 
-use mica_ir::{Diag, DiagKind, Instr, InstrMod, Program, Severity, Snapshot, ValId, WaitTarget};
+use mica_ir::{
+    Diag, DiagKind, Instr, InstrMod, Operand, Program, Severity, Snapshot, ValId, WaitTarget,
+};
 use mica_isa::{
     asm::{ParsedInstruction, ParsedOperand, RegFile as AsmRegFile},
     lookup_op, OpClass, Target, WaitQueue,
@@ -227,7 +229,7 @@ fn min_younger_for(
 }
 
 fn apply_instr_to_queues(ins: &Instr, st: &mut QueueState, max_vm: usize, max_lgkm: usize) {
-    if ins.mnemonic == "s_waitcnt" {
+    if ins.mnemonic.trim().eq_ignore_ascii_case("s_waitcnt") {
         for m in &ins.mods {
             if let InstrMod::WaitCnt { counter, value } = m {
                 match counter.as_str() {
@@ -242,15 +244,21 @@ fn apply_instr_to_queues(ins: &Instr, st: &mut QueueState, max_vm: usize, max_lg
     let Some(spec) = lookup_op(&ins.mnemonic, ins.has_lds_mod()) else {
         return;
     };
+    if matches!(spec.queue, WaitQueue::None) {
+        return;
+    }
+    let result = crate::operands::ir_writes(ins)
+        .next()
+        .and_then(Operand::virt_id);
     let tag = if let Some(lds) = &ins.lds_access {
         if lds.is_write {
             PendingTag::LdsRegion(lds.region.clone())
-        } else if let Some(vid) = ins.dsts.first().and_then(|o| o.virt_id()) {
+        } else if let Some(vid) = result {
             PendingTag::Value(vid)
         } else {
             PendingTag::Anonymous
         }
-    } else if let Some(vid) = ins.dsts.first().and_then(|o| o.virt_id()) {
+    } else if let Some(vid) = result {
         PendingTag::Value(vid)
     } else {
         PendingTag::Anonymous
@@ -339,7 +347,7 @@ fn precompute_wait_meta(flow: &crate::flow::Flow) -> Vec<WaitMeta> {
     flow.instrs
         .iter()
         .map(|ins| {
-            if ins.mnemonic == "s_waitcnt" {
+            if ins.mnemonic.trim().eq_ignore_ascii_case("s_waitcnt") {
                 let (vm, lgkm, _) = ins.wait_counts();
                 return WaitMeta {
                     is_wait: true,
@@ -726,90 +734,14 @@ pub(crate) fn physical_rw_sets(
 ) -> (Vec<PhysReg>, Vec<PhysReg>) {
     let mut writes = Vec::new();
     let mut reads = Vec::new();
-    let mnem = ins.mnemonic.as_str();
-
-    // Scalar comparisons, register-side-effect ops, and non-writing SOPP/SOPK ops read all operands.
-    if mica_isa::facts::is_read_only_salu(mnem) {
-        for op in &ins.operands {
+    crate::operands::asm_accesses(ins, class, |_, op, read, write| {
+        if read {
             expand_phys(op, &mut reads);
         }
-        return (writes, reads);
-    }
-
-    let has_glc = ins
-        .mods
-        .iter()
-        .any(|m| matches!(m, mica_isa::asm::ParsedMod::Flag(f) if f == "glc"));
-
-    match class {
-        Some(
-            OpClass::VmemStore | OpClass::DsWrite | OpClass::ScratchStore | OpClass::VmemLdsDma,
-        ) => {
-            if mica_isa::facts::is_returning_mem_atomic(mnem, has_glc) {
-                if let Some(op0) = ins.operands.first() {
-                    expand_phys(op0, &mut writes);
-                }
-            }
-            for op in &ins.operands {
-                expand_phys(op, &mut reads);
-            }
+        if write {
+            expand_phys(op, &mut writes);
         }
-        Some(OpClass::Smem) if mica_isa::facts::is_smem_non_load(mnem) => {
-            if has_glc && (mnem.starts_with("s_atomic_") || mnem.starts_with("s_buffer_atomic_")) {
-                if let Some(op0) = ins.operands.first() {
-                    expand_phys(op0, &mut writes);
-                }
-            }
-            for op in &ins.operands {
-                expand_phys(op, &mut reads);
-            }
-        }
-        Some(
-            OpClass::Branch | OpClass::Wait | OpClass::Barrier | OpClass::Nop | OpClass::Endpgm,
-        ) => {}
-        Some(OpClass::Mfma) => {
-            // MFMA writes dst (op 0) and reads A (op 1), B (op 2), C (op 3).
-            if let Some(op0) = ins.operands.first() {
-                expand_phys(op0, &mut writes);
-            }
-            for op in ins.operands.iter().skip(1) {
-                expand_phys(op, &mut reads);
-            }
-        }
-        _ => {
-            let is_swap = mica_isa::facts::is_lane_swap(mnem);
-            let is_rmw = mica_isa::facts::is_rmw_dst(mnem);
-            let has_sdst = mica_isa::facts::has_vop_carry_sdst(mnem, ins.operands.len());
-            if is_swap {
-                for op in ins.operands.iter().take(2) {
-                    expand_phys(op, &mut writes);
-                    expand_phys(op, &mut reads);
-                }
-                for op in ins.operands.iter().skip(2) {
-                    expand_phys(op, &mut reads);
-                }
-            } else {
-                if let Some(op0) = ins.operands.first() {
-                    expand_phys(op0, &mut writes);
-                    if is_rmw {
-                        expand_phys(op0, &mut reads);
-                    }
-                }
-                if has_sdst {
-                    if let Some(op1) = ins.operands.get(1) {
-                        expand_phys(op1, &mut writes);
-                    }
-                    for op in ins.operands.iter().skip(2) {
-                        expand_phys(op, &mut reads);
-                    }
-                } else {
-                    for op in ins.operands.iter().skip(1) {
-                        expand_phys(op, &mut reads);
-                    }
-                }
-            }
-        }
-    }
+    });
     (writes, reads)
 }
 

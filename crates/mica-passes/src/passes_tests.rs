@@ -143,9 +143,10 @@ fn hazard_rw_tracks_returning_atomics_smem_stores_and_scmp() {
         asm_reg_sets(ins, lookup_op(&ins.mnemonic, ins.has_lds_mod()))
     };
     let (r0, w0, _, _) = rw(0);
-    assert!(w0.intersects(&r0), "ds_append must write and read v2");
-    let (_, w1, _, _) = rw(1);
-    assert!(w1.intersects(&rw(1).0), "ds_add_rtn_u32 must write v3");
+    // The XML fields distinguish the return-only VDST from address and data.
+    assert!(w0.intersects(&w0) && !w0.intersects(&r0));
+    let (r1, w1, _, _) = rw(1);
+    assert!(w1.intersects(&w1) && r1.intersects(&r1) && !w1.intersects(&r1));
     let (r2, w2, _, _) = rw(2);
     assert!(!r2.intersects(&w2), "s_store_dword must not write s4");
     assert!(!w2.intersects(&w2), "s_store_dword writes zero registers");

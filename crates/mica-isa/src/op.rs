@@ -556,6 +556,10 @@ pub fn lookup_op(raw_mnemonic: &str, has_lds_mod: bool) -> Option<&'static OpSpe
         }
     }
     if let Some(&exact) = table.get(norm) {
+        // An exact load entry must not hide a modifier-directed LDS destination.
+        if has_lds_mod && matches!(exact.class, OpClass::VmemLoad | OpClass::ScratchLoad) {
+            return Some(classify_xml_mnemonic(norm, true));
+        }
         return Some(exact);
     }
 
