@@ -19,6 +19,10 @@ _CONTRACTS: dict[str, tuple[Callable[..., KernelVerifyContext], tuple[str, ...]]
     "moe_topk_router": (operators.moe_topk_router, ()),
     "gemm_v4": (gemm.gemm_v4, ()),
     "flash_attention": (operators.flash_attention, ("head_dim", "causal")),
+    "flash_attention_mfma": (
+        operators.flash_attention_mfma,
+        ("head_dim", "causal", "gqa_ratio", "double_buffer"),
+    ),
     "rope": (operators.rope, ()),
     "rmsnorm": (operators.rmsnorm, ("wgsize",)),
     "paged_attention": (operators.paged_attention, ("gqa_ratio", "block_size")),

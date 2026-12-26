@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 
@@ -446,3 +448,87 @@ def test_attention_zero_context_returns_zero_without_nan():
     pa_out = np.full((1, 1, 64), 9.0, dtype=np.float32)
     pa.emulate(grid=(1, 1, 1), args=(q, k_cache, v_cache, bt, ctx, pa_out, 1, 1, 1, np.float32(0.125)))
     np.testing.assert_array_equal(pa_out, np.zeros_like(pa_out))
+
+
+@pytest.mark.parametrize(
+    "target,head_dim,causal,gqa_ratio,double_buffer,bh,sq,skv",
+    [
+        ("gfx942", 64, False, 1, True, 2, 71, 53),
+        ("gfx942", 64, True, 2, True, 2, 71, 53),
+        ("gfx942", 64, True, 1, True, 1, 16, 16),
+        ("gfx942", 128, True, 1, True, 1, 19, 37),
+        ("gfx950", 64, False, 1, True, 2, 71, 53),
+        ("gfx950", 64, True, 2, True, 2, 64, 48),
+        ("gfx950", 128, True, 1, True, 1, 19, 37),
+        ("gfx950", 128, True, 1, False, 1, 35, 35),
+    ],
+)
+def test_flash_attention_mfma_bf16(
+    target: str,
+    head_dim: int,
+    causal: bool,
+    gqa_ratio: int,
+    double_buffer: bool,
+    bh: int,
+    sq: int,
+    skv: int,
+) -> None:
+    from kernels.flash_attention import (
+        FlashAttnMfmaConfig,
+        build_flash_attention_mfma,
+        flash_attention_mfma_grid,
+    )
+    from mica import analyze_binary
+    from mica.emu import bf16_bits
+
+    cfg = FlashAttnMfmaConfig(
+        head_dim=head_dim,
+        causal=causal,
+        gqa_ratio=gqa_ratio,
+        double_buffer=double_buffer,
+        target=target,
+    )
+    kdef = build_flash_attention_mfma(cfg)
+    orig, opt = _compile_verify_opt(kdef, target)
+
+    lds = analyze_binary(orig)["metrics"]["lds_conflicts"]
+    assert lds["total_ds_ops"] > 0
+    assert lds["unanalyzed_ds_ops"] == 0
+    assert lds["conflicted_ops"] == 0
+    assert lds["max_way_conflict"] == 1
+
+    rng = np.random.default_rng(17 + head_dim + sq)
+    q_raw = rng.normal(0.0, 0.5, (bh, sq, head_dim)).astype(np.float32)
+    k_raw = rng.normal(0.0, 0.5, (bh // gqa_ratio, skv, head_dim)).astype(np.float32)
+    v_raw = rng.normal(0.0, 0.5, (bh // gqa_ratio, skv, head_dim)).astype(np.float32)
+    q_bits, k_bits, v_bits = bf16_bits(q_raw), bf16_bits(k_raw), bf16_bits(v_raw)
+    q_f = (q_bits.astype(np.uint32) << 16).view(np.float32)
+    k_f = (k_bits.astype(np.uint32) << 16).view(np.float32)
+    v_f = (v_bits.astype(np.uint32) << 16).view(np.float32)
+    scale = float(1.0 / math.sqrt(head_dim))
+    grid = flash_attention_mfma_grid(bh, sq, skv, cfg)
+
+    def make_args():
+        return (
+            q_bits.copy(),
+            k_bits.copy(),
+            v_bits.copy(),
+            np.zeros((bh, sq, head_dim), dtype=np.float32),
+            sq,
+            skv,
+            np.float32(scale),
+        )
+
+    outs, _ = _run_both(orig, opt, kdef.name, grid, make_args)
+    ref = np.zeros((bh, sq, head_dim), dtype=np.float32)
+    for h in range(bh):
+        kh = h // gqa_ratio
+        sc = (q_f[h] @ k_f[kh].T) * scale
+        if causal:
+            sc = np.where(np.triu(np.ones((sq, skv), dtype=bool), k=1), -np.inf, sc)
+        mx = np.max(sc, axis=-1, keepdims=True)
+        ex = np.where(np.isfinite(mx), np.exp(sc - mx), 0.0)
+        denom = np.sum(ex, axis=-1, keepdims=True)
+        p = np.where(denom > 0, ex / denom, 0.0)
+        ref[h] = p @ v_f[kh]
+    np.testing.assert_allclose(outs[3], ref, rtol=3e-3, atol=3e-3)

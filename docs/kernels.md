@@ -114,7 +114,7 @@ configurations, including fused epilogues and Stream-K.
 | --- | --- | --- |
 | `gemm_v4_fp8_splitk` | [`kernels/gemm_v4_fp8_splitk.py`](../kernels/gemm_v4_fp8_splitk.py) | FP8 MFMA Split-K GEMM (`gfx942`/`gfx950`) with reduction kernel and CDNA 4 MXFP4 scaled MFMA GEMM (`gfx950`). |
 | `gemm_v5_tiled` | [`kernels/gemm_v5_tiled.py`](../kernels/gemm_v5_tiled.py) | Parameterized BF16 GEMM generator: `b128` XOR-swizzled LDS, `ds_read` pipelining, 8-wave ping-pong, Split-K, Stream-K (`+ fixup`), XCD swizzle, and fused bias/activation/BF16 epilogues (paired with [`inference_bench/hipblaslt.cpp`](../inference_bench/hipblaslt.cpp)). |
-| `flash_attention` | [`kernels/flash_attention.py`](../kernels/flash_attention.py) | Online-softmax FP32 FlashAttention (causal and non-causal) for Wave64. |
+| `flash_attention` | [`kernels/flash_attention.py`](../kernels/flash_attention.py) | Online-softmax FP32 FlashAttention (`build_flash_attention`) and MFMA-tiled BF16 FlashAttention-2 (`build_flash_attention_mfma`, `Br=64`, `Bc=16`, GQA, causal skip, double-buffered conflict-free LDS). |
 | `paged_attention` | [`kernels/paged_attention.py`](../kernels/paged_attention.py) | PagedAttention decode kernel with GQA support and online softmax for Wave64. |
 | `rmsnorm` | [`kernels/rmsnorm.py`](../kernels/rmsnorm.py) | Row-wise FP32 RMSNorm (`y = x * rsqrt(mean(x^2) + eps) * weight`). |
 | `rope` | [`kernels/rope.py`](../kernels/rope.py) | Half-split NeoX/Llama rotary position embedding (RoPE) in FP32. |

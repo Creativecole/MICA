@@ -492,7 +492,7 @@ class ControlFlow:
         # Handle single exit target vs multiple drain arms reconverging at a post-loop label.
         def _check_join(states: list[tuple[CDNASymbolicMachine, list[Any], list[Any]]], read_start: int) -> CDNASymbolicMachine:
             reads = _upward_exposed_uses(instrs, read_start, len(instrs) - 1)
-            base_st = states[0][0]
+            base_st = states[0][0].clone()
             for ex_idx, (other_st, _, _) in enumerate(states[1:], start=1):
                 _join_flags(base_st, other_st, read_start)
                 for rkey in sorted(reads):
@@ -502,7 +502,11 @@ class ControlFlow:
                     if in0 and in1:
                         v0, v1 = base_st.regs[rkey], other_st.regs[rkey]
                         if v0.opaque != v1.opaque or (not v0.opaque and not v0.bv.eq(v1.bv)):
-                            raise UnsupportedError(f"epilogue_join:{rkey[0]}{rkey[1]}", f"exit #{ex_idx} disagrees on epilogue register {rkey[0]}{rkey[1]}")
+                            base_st.regs[rkey] = SymVal(
+                                bv=z3.FreshConst(z3.BitVecSort(32), f"epilogue_join_{rkey[0]}{rkey[1]}"),
+                                exact=None,
+                                opaque=True,
+                            )
             return base_st
 
         if len(exit_by_target) == 1:

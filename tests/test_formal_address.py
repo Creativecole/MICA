@@ -220,6 +220,55 @@ def test_flash_attention_contract_variants(target, head_dim, causal):
 
 
 @pytest.mark.parametrize("target", SUPPORTED_TARGETS)
+@pytest.mark.parametrize(
+    "head_dim,causal,gqa_ratio,double_buffer",
+    [(64, True, 2, True), (128, True, 1, True), (64, False, 1, False)],
+)
+def test_flash_attention_mfma_contract_variants(target, head_dim, causal, gqa_ratio, double_buffer):
+    _require_z3()
+    cert = verify_kernel_address_safety(
+        "flash_attention_mfma",
+        target=target,
+        head_dim=head_dim,
+        causal=causal,
+        gqa_ratio=gqa_ratio,
+        double_buffer=double_buffer,
+    )
+    assert cert["status"] == "PROVED", (cert["counterexamples"], cert["unsupported"])
+
+
+def test_loop_exit_join_widening_rejects_address_use():
+    """Widening a disagreeing register at a loop-exit join must remain sound if used in an address."""
+    import copy
+
+    _require_z3()
+    from mica import verify_address as va
+
+    z3 = _import_z3()
+    ctx = va._build_kernel_context(z3, "flash_attention_mfma", target="gfx942", head_dim=64, double_buffer=True)
+    pp = copy.deepcopy(ctx.physical_program)
+    instrs = pp["instrs"]
+    # Find the loop-carried scalar incremented by 16 (`kv_base_s`), which differs between the
+    # prologue skip (0) and the loop fallthrough (32 * iters) entering `.L_fam_drain0`.
+    disagree_sgpr = None
+    for ins in instrs:
+        if ins.get("mnemonic") == "s_add_u32" and ins.get("srcs") and ins["srcs"][-1] == {"Int": 16}:
+            disagree_sgpr = ins["dsts"][0]
+            break
+    assert disagree_sgpr is not None
+    # Inject `v_add_u32 vaddr, vaddr, disagree_sgpr` right before the first `ds_read` in `.L_fam_drain0`.
+    drain_idx = next(i for i, ins in enumerate(instrs) if ins.get("label") == ".L_fam_drain0")
+    read_idx = next(i for i in range(drain_idx, len(instrs)) if str(instrs[i].get("mnemonic", "")).startswith("ds_read_"))
+    vaddr = instrs[read_idx]["srcs"][0]
+    instrs.insert(read_idx, {"mnemonic": "v_add_u32", "dsts": [vaddr], "srcs": [disagree_sgpr, vaddr], "mods": []})
+    ctx = copy.copy(ctx)
+    ctx.physical_program = pp
+    result = va._execute_and_verify_program(z3, ctx, 10000)
+    assert result.status == "FAILED"
+    assert result.counterexamples
+
+
+@pytest.mark.parametrize("target", SUPPORTED_TARGETS)
 @pytest.mark.parametrize("gqa", [2, 4, 8])
 def test_grouped_query_contract_covers_every_valid_head(gqa, target):
     _require_z3()

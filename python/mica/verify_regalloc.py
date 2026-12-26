@@ -32,6 +32,7 @@ SUPPORTED_KERNELS: tuple[str, ...] = (
     "gemm_v4",
     "gemm_v5",
     "flash_attention",
+    "flash_attention_mfma",
     "paged_attention",
     "rmsnorm",
     "rope",
@@ -56,7 +57,7 @@ TRUSTED_REGALLOC_ASSUMPTIONS: tuple[str, ...] = (
 def _build_kernel_def(kernel_key: str, target: str, *, cfg: Any = None) -> KernelDef:
     ensure_repo_on_syspath()
     from kernels.decode_gemv import build_decode_gemv
-    from kernels.flash_attention import build_flash_attention
+    from kernels.flash_attention import FlashAttnMfmaConfig, build_flash_attention, build_flash_attention_mfma
     from kernels.gemm_v1_naive import build_gemm_v1_naive
     from kernels.gemm_v2_lds_mfma import build_gemm_v2_lds_mfma
     from kernels.gemm_v3_swizzle_db import build_gemm_v3_swizzle_db
@@ -92,6 +93,7 @@ def _build_kernel_def(kernel_key: str, target: str, *, cfg: Any = None) -> Kerne
         "splitk_reduce": build_splitk_reduce,
         "gemm_mxfp4": build_gemm_mxfp4_cdna4,
         "flash_attention": build_flash_attention,
+        "flash_attention_mfma": lambda *, target: build_flash_attention_mfma(FlashAttnMfmaConfig(target=target)),
         "paged_attention": build_paged_attention,
         "rmsnorm": build_rmsnorm,
         "rope": build_rope,

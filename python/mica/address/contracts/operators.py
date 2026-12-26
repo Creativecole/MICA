@@ -440,6 +440,81 @@ def flash_attention(z3: Any, *, target: str, head_dim: int = 64, causal: bool = 
     )
 
 
+def flash_attention_mfma(
+    z3: Any, *, target: str, head_dim: int = 64, causal: bool = False, gqa_ratio: int = 1, double_buffer: bool = True,
+) -> KernelVerifyContext:
+    from dataclasses import asdict
+    from kernels.flash_attention import FlashAttnMfmaConfig, build_flash_attention_mfma
+
+    cfg = FlashAttnMfmaConfig(
+        head_dim=head_dim, causal=causal, gqa_ratio=gqa_ratio, double_buffer=double_buffer, target=target,
+    )
+    wg, in_row_bytes, out_row_bytes = cfg.wgsize, head_dim * 2, head_dim * 4
+    compiled, pp = _compile_physical(build_flash_attention_mfma(cfg))
+    opts = {**asdict(cfg), "wgsize": wg, "insert_hazards": True, "verify_waits": True}
+
+    q_lo, q_hi, q64, q_int = _make_ptr_pair(z3, "q")
+    k_lo, k_hi, k64, k_int = _make_ptr_pair(z3, "k")
+    v_lo, v_hi, v64, v_int = _make_ptr_pair(z3, "v")
+    o_lo, o_hi, o64, o_int = _make_ptr_pair(z3, "out")
+    bh_kv_int, sq_int, skv_int, q_blocks_int, kv_tiles_int, iters_int, wgx_int, wgy_int = z3.Ints(
+        "bh_kv seq_q seq_kv q_blocks kv_tiles fam_iters wgid_x wgid_y"
+    )
+    bh_int = gqa_ratio * bh_kv_int
+    sq_sym, skv_sym = _make_scalar_sym(z3, "seq_q", sq_int), _make_scalar_sym(z3, "seq_kv", skv_int)
+    scale_sym = SymVal(bv=z3.BitVec("scale", 32), opaque=True)
+    wgx_sym, wgy_sym = _make_scalar_sym(z3, "wgid_x", wgx_int), _make_scalar_sym(z3, "wgid_y", wgy_int)
+    tid_sym, tid_bv, tid_int = _make_tid_sym(z3, wg)
+
+    cap_q, cap_o, cap_kv = bh_int * sq_int * in_row_bytes, bh_int * sq_int * out_row_bytes, bh_kv_int * skv_int * in_row_bytes
+    kv_limit_int = z3.If(wgx_int * 64 + 64 < skv_int, wgx_int * 64 + 64, skv_int) if causal else skv_int
+    iter_rel = (
+        z3.Or(
+            z3.And(kv_tiles_int == 1, iters_int == 1),
+            z3.And(kv_tiles_int >= 2, iters_int >= 1, 2 * (iters_int - 1) < kv_tiles_int - 1, kv_tiles_int - 1 <= 2 * iters_int),
+        )
+        if double_buffer
+        else iters_int == kv_tiles_int
+    )
+    pre_int = [
+        bh_kv_int >= 1, bh_int <= 65535, sq_int >= 1, skv_int >= 1,
+        q_blocks_int >= 1, q_blocks_int <= 65535, (q_blocks_int - 1) * 64 < sq_int, sq_int <= q_blocks_int * 64,
+        kv_tiles_int >= 1, (kv_tiles_int - 1) * 16 < kv_limit_int, kv_limit_int <= kv_tiles_int * 16, iter_rel,
+        q_blocks_int * 64 * out_row_bytes < _U32_LIMIT, kv_tiles_int * 16 * in_row_bytes < _U32_LIMIT,
+        (skv_int + 15) * in_row_bytes < _U32_LIMIT,
+        wgx_int >= 0, wgx_int < q_blocks_int, wgy_int >= 0, wgy_int < bh_int, tid_int >= 0, tid_int < wg,
+        q_int >= 0, q_int + cap_q <= _U64_LIMIT, k_int >= 0, k_int + cap_kv <= _U64_LIMIT,
+        v_int >= 0, v_int + cap_kv <= _U64_LIMIT, o_int >= 0, o_int + cap_o <= _U64_LIMIT,
+    ]
+    pre_bv = [z3.UGT(sq_sym.bv, 0), z3.UGT(skv_sym.bv, 0), z3.ULT(tid_bv, wg)]
+    pre_texts = [
+        f"wgsize == 256, head_dim == {head_dim}, causal == {causal}, gqa_ratio == {gqa_ratio}, double_buffer == {double_buffer}",
+        f"1 <= batch_heads <= 65535, batch_heads == {gqa_ratio} * batch_kv_heads",
+        f"seq_q >= 1, seq_kv >= 1, cdiv(seq_q, 64) <= 65535, cdiv(seq_q, 64)*64*{out_row_bytes} < 2^32, (seq_kv+15)*{in_row_bytes} < 2^32",
+        "0 <= wgid_x < cdiv(seq_q, 64), 0 <= wgid_y < batch_heads, 0 <= tid_x < 256",
+        "all 4 buffers fit within 2^64",
+    ]
+    buffers = {
+        "q": BufferSpec("q", q_int, q64, cap_q), "k": BufferSpec("k", k_int, k64, cap_kv),
+        "v": BufferSpec("v", v_int, v64, cap_kv), "out": BufferSpec("out", o_int, o64, cap_o),
+    }
+    return KernelVerifyContext(
+        kernel_key="flash_attention_mfma", target=target, compiled=compiled, physical_program=pp,
+        compile_options=opts, precondition_texts=pre_texts, pre_int=pre_int, pre_bv=pre_bv,
+        witness_vars_int={
+            "bh_kv": bh_kv_int, "seq_q": sq_int, "seq_kv": skv_int, "q_blocks": q_blocks_int,
+            "kv_tiles": kv_tiles_int, "fam_iters": iters_int, "wgid_x": wgx_int, "wgid_y": wgy_int, "tid_x": tid_int,
+        },
+        kernarg_vals={
+            "q": (q_lo, q_hi), "k": (k_lo, k_hi), "v": (v_lo, v_hi), "out": (o_lo, o_hi),
+            "seq_q": (sq_sym, None), "seq_kv": (skv_sym, None), "scale": (scale_sym, None),
+        },
+        wgid_vals={"wgid_x": wgx_sym, "wgid_y": wgy_sym}, tid_val=tid_sym, tid_bv=tid_bv,
+        buffers=buffers, allow_mubuf_suppression={"q", "k", "v", "out"},
+        total_iters_int=iters_int, allow_zero_trip_loop=double_buffer,
+    )
+
+
 def rope(z3: Any, *, target: str) -> KernelVerifyContext:
     from kernels.rope import build_rope
 

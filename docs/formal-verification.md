@@ -1,14 +1,14 @@
 # Formal verification
 
 Run `mica verify --all` from a source checkout to check layout theorems,
-address safety and register allocation. The default report has 68 results.
+address safety and register allocation. The default report has 72 results.
 
 | Check | Input and scope | Successful result |
 | --- | --- | --- |
 | Lean 4 | Required [theorems](../formal/specs/required_theorems.json), locked definitions and permitted axioms | 1 `PROVED` |
 | Layout bridge | Concrete Python layout fixtures checked by Lean | 1 `CHECKED` |
-| Z3 | Compiled physical IR for 16 launch contracts (15 dual-target plus `gemm_mxfp4` on `gfx950`) | 31 `PROVED` |
-| Rust register validator and Z3 | Virtual IR, physical IR, assignments and resource reports for 18 kernels (17 dual-target plus `gemm_mxfp4` on `gfx950`) | 35 `CHECKED` |
+| Z3 | Compiled physical IR for 17 launch contracts (16 dual-target plus `gemm_mxfp4` on `gfx950`) | 33 `PROVED` |
+| Rust register validator and Z3 | Virtual IR, physical IR, assignments and resource reports for 19 kernels (18 dual-target plus `gemm_mxfp4` on `gfx950`) | 37 `CHECKED` |
 
 A successful address proof covers active accesses under the recorded
 preconditions. It says nothing about numerical accuracy, timing or the
@@ -27,7 +27,7 @@ compiler options, input bindings, preconditions, obligations and coverage.
 | `vadd`, `gemm_v1`, `decode_gemv` | Default launches. The extended run also checks workgroup sizes 192, 192 and 64 respectively. |
 | `gemm_v2`, `gemm_v3`, `gemm_v4`, `gemm_v5`, `gemm_mxfp4` | Default tiled kernels (`gemm_mxfp4` targets `gfx950`). The v5 proof covers a 128 × 128 × 64 tile, a 2 × 2 wave grid and double buffering. Other presets require separate proofs. |
 | `splitk_reduce`, `gemm_v5_splitk_reduce` | Split-K reduction kernels for `gemm_v4` and `gemm_v5` on `gfx942` and `gfx950`. |
-| `flash_attention`, `paged_attention` | Default attention shapes with the host constraints below. |
+| `flash_attention`, `flash_attention_mfma`, `paged_attention` | Default attention shapes (FP32 Wave64, MFMA-tiled BF16 FlashAttention-2, and PagedAttention) with the host constraints below. |
 | `rmsnorm`, `rope`, `swiglu`, `moe_topk_router` | The registered launch and buffer contract for each operator. |
 
 All buffers must fit in the 64-bit address space and satisfy their declared
@@ -121,10 +121,10 @@ For every virtual value `v` with `(file, dwords, align, pinned, entry_live)` and
 | `SWIZZLE-05` | Swizzle | Composed `SwizzledLayout` injectivity and `bytes_required` coverage | Lean 4 | `Mica.Swizzle.swizzledLayout_injective`, `swizzledLayout_bytesRequired_covers` |
 | `LDS-01` | LDS Banks | `gemm_v3` `Swizzle(4,3,7)` conflict-free under `gfx942` (32-bank) and `gfx950` (64-bank) phase models | Lean 4 + Python | `Mica.Swizzle.gemm_v3_gfx942_conflict_free`, `gemm_v3_gfx950_conflict_free` |
 | `ADDR-00` | Address | BitVec arithmetic soundness lemmas (`mul64`, `addc64`, `mul24`, `mubuf`, `s_add_i32` counterexample) | Lean 4 | `Mica.Address.*` |
-| `ADDR-01..16` | Address | Compiled physical IR bounds, alignment, no-wrap, and inductive loop proofs for the 16 default contracts (31 kernel/target pairs) | Z3 BitVec | [Address verifier](../python/mica/verify_address.py) |
+| `ADDR-01..17` | Address | Compiled physical IR bounds, alignment, no-wrap, and inductive loop proofs for the 17 default contracts (33 kernel/target pairs) | Z3 BitVec | [Address verifier](../python/mica/verify_address.py) |
 | `ADDR-NEG` | Address | 13 negative address cases (`SAT` + pure-Python replay) plus 25 live-IR adversarial controls | Z3 BitVec | `tests/test_formal_address.py`, `tests/test_formal_negative.py` |
 | `REG-01` | RegAlloc | Soundness of half-open interval, bounds, alignment, pinning, and rewrite checker | Lean 4 | `Mica.RegAlloc.checkAllocation_sound_*`, `intervalsDisjoint_iff`, `checkRewrite_sound` |
-| `REG-02` | RegAlloc | Independent Rust translation validation of 18 kernels (35 kernel/target pairs) + Z3 cross-check | Rust (`mica-verify`) + Z3 | `crates/mica-verify/src/regalloc.rs` |
+| `REG-02` | RegAlloc | Independent Rust translation validation of 19 kernels (37 kernel/target pairs) + Z3 cross-check | Rust (`mica-verify`) + Z3 | `crates/mica-verify/src/regalloc.rs` |
 | `REG-MUT` | RegAlloc | Rejection of 24 allocation, rewrite, loop, async-load (incl. returning atomics and saturation), explicit-phys, RMW, swap, EXEC, and MFMA overlap mutations | Rust + Python | `tools/run_formal_mutants.py`, `tests/test_formal_regalloc.py` |
 
 ## Reading a report

@@ -1,6 +1,12 @@
 """CDNA 3/4 kernel examples progressing from naive global loads to LLM operators and MXFP4 GEMM."""
 
-from kernels.flash_attention import build_flash_attention, flash_attention_grid
+from kernels.flash_attention import (
+    FlashAttnMfmaConfig,
+    build_flash_attention,
+    build_flash_attention_mfma,
+    flash_attention_grid,
+    flash_attention_mfma_grid,
+)
 from kernels.gemm_v4_fp8_splitk import (
     build_gemm_fp8_splitk,
     build_gemm_mxfp4_cdna4,
@@ -27,9 +33,11 @@ from kernels.rope import build_rope, rope_grid
 from kernels.swiglu import build_swiglu, swiglu_grid
 
 __all__ = [
+    "FlashAttnMfmaConfig",
     "GEMM_V5_PRESETS",
     "GemmV5Config",
     "build_flash_attention",
+    "build_flash_attention_mfma",
     "build_gemm_fp8_splitk",
     "build_gemm_mxfp4_cdna4",
     "build_gemm_v5_splitk_reduce",
@@ -43,6 +51,7 @@ __all__ = [
     "build_splitk_reduce",
     "build_swiglu",
     "flash_attention_grid",
+    "flash_attention_mfma_grid",
     "gemm_fp8_splitk_grid",
     "gemm_mxfp4_grid",
     "gemm_v5_grid",
