@@ -43,3 +43,105 @@ def test_dispatch_bf16_decode():
     from inference_bench.linear import linear
     x = torch.tensor([[1.5, -2.0]], dtype=torch.bfloat16)
     torch.testing.assert_close(linear(x, x), torch.tensor([[6.25]]), atol=0, rtol=0)
+
+
+def test_custom_ops_opcheck_and_meta():
+    from inference_bench.ops import flash_attention, rmsnorm, swiglu
+
+    checks = ("test_schema", "test_faketensor", "test_aot_dispatch_static", "test_aot_dispatch_dynamic")
+    gen = torch.Generator().manual_seed(11)
+
+    x_lin = torch.randn((4, 16), generator=gen, dtype=torch.bfloat16)
+    w_lin = torch.randn((8, 16), generator=gen, dtype=torch.bfloat16)
+    torch.library.opcheck(torch.ops.mica.linear, (x_lin, w_lin, "auto"), test_utils=checks)
+
+    q = torch.randn((1, 2, 16, 64), generator=gen, dtype=torch.bfloat16) * 0.4
+    k = torch.randn((1, 1, 16, 64), generator=gen, dtype=torch.bfloat16) * 0.4
+    v = torch.randn((1, 1, 16, 64), generator=gen, dtype=torch.bfloat16) * 0.4
+    torch.library.opcheck(torch.ops.mica.flash_attention, (q, k, v, True, 0.0, True), test_utils=checks)
+
+    x_rms = torch.randn((3, 64), generator=gen, dtype=torch.float32)
+    w_rms = torch.randn((64,), generator=gen, dtype=torch.float32)
+    torch.library.opcheck(torch.ops.mica.rmsnorm, (x_rms, w_rms, 1e-5), test_utils=checks)
+
+    g_act = torch.randn((3, 64), generator=gen, dtype=torch.float32)
+    u_act = torch.randn((3, 64), generator=gen, dtype=torch.float32)
+    torch.library.opcheck(torch.ops.mica.swiglu, (g_act, u_act), test_utils=checks)
+
+    # Meta tensor propagation across all custom ops.
+    qm = torch.empty((2, 4, 33, 64), device="meta", dtype=torch.bfloat16)
+    km = torch.empty((2, 2, 29, 64), device="meta", dtype=torch.bfloat16)
+    assert flash_attention(qm, km, km, causal=True).shape == (2, 4, 33, 64)
+    assert rmsnorm(torch.empty((5, 64), device="meta"), torch.empty((64,), device="meta")).shape == (5, 64)
+    assert swiglu(torch.empty((5, 64), device="meta"), torch.empty((5, 64), device="meta")).shape == (5, 64)
+
+
+def test_torch_compile_fullgraph_transformer_block():
+    """Verify zero graph breaks (`fullgraph=True`) across composed MICA custom ops."""
+    import torch.nn.functional as F
+    from inference_bench.ops import flash_attention, linear, rmsnorm, swiglu
+
+    gen = torch.Generator().manual_seed(23)
+    d = 64
+    w_norm1 = torch.randn((d,), generator=gen, dtype=torch.float32)
+    w_norm2 = torch.randn((d,), generator=gen, dtype=torch.float32)
+    wq = torch.randn((d, d), generator=gen, dtype=torch.bfloat16) * 0.2
+    wk = torch.randn((d, d), generator=gen, dtype=torch.bfloat16) * 0.2
+    wv = torch.randn((d, d), generator=gen, dtype=torch.bfloat16) * 0.2
+    wo = torch.randn((d, d), generator=gen, dtype=torch.bfloat16) * 0.2
+    wg = torch.randn((d, d), generator=gen, dtype=torch.bfloat16) * 0.2
+    wu = torch.randn((d, d), generator=gen, dtype=torch.bfloat16) * 0.2
+
+    def block(x: torch.Tensor) -> torch.Tensor:
+        h = rmsnorm(x, w_norm1, 1e-5).to(torch.bfloat16)
+        q = linear(h, wq, "auto").to(torch.bfloat16).unsqueeze(0)
+        k = linear(h, wk, "auto").to(torch.bfloat16).unsqueeze(0)
+        v = linear(h, wv, "auto").to(torch.bfloat16).unsqueeze(0)
+        attn = flash_attention(q, k, v, causal=True).squeeze(0).to(torch.bfloat16)
+        x1 = x + linear(attn, wo, "auto")
+        h2 = rmsnorm(x1, w_norm2, 1e-5).to(torch.bfloat16)
+        return x1 + swiglu(linear(h2, wg, "auto"), linear(h2, wu, "auto"))
+
+    def ref_block(x: torch.Tensor) -> torch.Tensor:
+        def ref_rms(t: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            return t * torch.rsqrt(t.pow(2).mean(-1, keepdim=True) + 1e-5) * w
+
+        h = ref_rms(x, w_norm1).to(torch.bfloat16)
+        q = (h.float() @ wq.float().T).to(torch.bfloat16).unsqueeze(0).unsqueeze(0)
+        k = (h.float() @ wk.float().T).to(torch.bfloat16).unsqueeze(0).unsqueeze(0)
+        v = (h.float() @ wv.float().T).to(torch.bfloat16).unsqueeze(0).unsqueeze(0)
+        attn = F.scaled_dot_product_attention(q.float(), k.float(), v.float(), is_causal=True).squeeze(0).squeeze(0).to(torch.bfloat16)
+        x1 = x + (attn.float() @ wo.float().T)
+        h2 = ref_rms(x1, w_norm2).to(torch.bfloat16)
+        return x1 + F.silu(h2.float() @ wg.float().T) * (h2.float() @ wu.float().T)
+
+    x16 = torch.randn((16, d), generator=gen, dtype=torch.float32) * 0.5
+    explain = torch._dynamo.explain(block)(x16)
+    assert explain.graph_count == 1
+    assert explain.graph_break_count == 0
+
+    eager_16 = block(x16)
+    compiled_static = torch.compile(block, fullgraph=True)
+    y_static = compiled_static(x16)
+    torch.testing.assert_close(y_static, eager_16, atol=0, rtol=0)
+    torch.testing.assert_close(y_static, ref_block(x16), atol=8e-2, rtol=5e-2)
+
+    # Individual operator accuracy against PyTorch reference.
+    h_ref = x16 * torch.rsqrt(x16.pow(2).mean(-1, keepdim=True) + 1e-5) * w_norm1
+    torch.testing.assert_close(rmsnorm(x16, w_norm1, 1e-5), h_ref, atol=1e-5, rtol=1e-5)
+    hb = h_ref.to(torch.bfloat16)
+    qb = (hb.float() @ wq.float().T).to(torch.bfloat16).unsqueeze(0)
+    kb = (hb.float() @ wk.float().T).to(torch.bfloat16).unsqueeze(0)
+    vb = (hb.float() @ wv.float().T).to(torch.bfloat16).unsqueeze(0)
+    attn_ref = F.scaled_dot_product_attention(
+        qb.float().unsqueeze(0), kb.float().unsqueeze(0), vb.float().unsqueeze(0), is_causal=True
+    ).squeeze(0)
+    torch.testing.assert_close(flash_attention(qb, kb, vb, causal=True), attn_ref, atol=5e-3, rtol=5e-3)
+    g_in, u_in = linear(hb, wg, "auto"), linear(hb, wu, "auto")
+    torch.testing.assert_close(swiglu(g_in, u_in), F.silu(g_in) * u_in, atol=1e-5, rtol=1e-5)
+
+    # Dynamic shapes across decode (M=8) and prefill (M=20) share one compiled graph without graph breaks.
+    compiled_dyn = torch.compile(block, fullgraph=True, dynamic=True)
+    for seq in (8, 20):
+        xs = torch.randn((seq, d), generator=gen, dtype=torch.float32) * 0.5
+        torch.testing.assert_close(compiled_dyn(xs), block(xs), atol=0, rtol=0)

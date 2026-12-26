@@ -203,7 +203,7 @@ w = torch.ones((17, 39), dtype=torch.bfloat16)
 y = linear(x, w)
 ```
 
-Importing `inference_bench.linear` registers `torch.ops.mica.linear`. Both inputs must be inference tensors on the same device with the same dtype. CPU runs the `gfx942` emulator; ROCm uses the current stream. Output is FP32. Unbenchmarked auto dispatch picks FP32 decode for `M <= 16`, BF16 v2 through `64`, and BF16 v3 above `64`. Decode promotes BF16 to FP32; larger FP32 inputs require explicit `"decode"` or `"v1"`. MFMA paths zero-pad inputs and crop outputs.
+Importing `inference_bench.linear` registers `torch.ops.mica.linear`, and importing `inference_bench.ops` also registers `torch.ops.mica.flash_attention`, `torch.ops.mica.rmsnorm`, and `torch.ops.mica.swiglu` with `register_fake` support for zero-graph-break `torch.compile(..., fullgraph=True)`. All inputs must be inference tensors (`requires_grad=False`) on the same device with matching dtypes. CPU runs the `gfx942` emulator; ROCm uses the current stream. Output is FP32. Unbenchmarked auto dispatch in `linear` picks FP32 decode for `M <= 16`, BF16 v2 through `64`, and BF16 v3 above `64`. Decode promotes BF16 to FP32; larger FP32 inputs require explicit `"decode"` or `"v1"`. MFMA paths zero-pad inputs and crop outputs.
 
 On seed 7 (`gfx942` CPU model), `gemm_v3` plain and XOR at 128×128×256 matched NumPy with conflicted LDS phases dropping from 2,560/3,584 to 0/3,584.
 

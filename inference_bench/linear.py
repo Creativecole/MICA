@@ -44,6 +44,24 @@ def module(kind, arch, device):
     return HipModule(image, name, wg)
 
 
+def _check_contract(x: Tensor, w: Tensor, kind: str) -> None:
+    if x.ndim != 2 or w.ndim != 2:
+        raise ValueError("expected nonempty [M,K] and [N,K]")
+    if x.device != w.device or x.dtype != w.dtype or x.requires_grad or w.requires_grad:
+        raise ValueError("inference tensors must share device and dtype")
+    if x.dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError("expected a known kernel and FP32 or BF16 tensors")
+    if kind != "auto":
+        if kind not in BUILDERS:
+            raise ValueError("expected a known kernel and FP32 or BF16 tensors")
+        if kind not in ("decode", "v1") and x.dtype != torch.bfloat16:
+            raise ValueError("MFMA kernels require BF16 inputs")
+    torch._check(x.shape[1] == w.shape[1], lambda: "expected nonempty [M,K] and [N,K]")
+    torch._check(x.shape[0] >= 1, lambda: "expected nonempty [M,K] and [N,K]")
+    torch._check(x.shape[1] >= 1, lambda: "expected nonempty [M,K] and [N,K]")
+    torch._check(w.shape[0] >= 1, lambda: "expected nonempty [M,K] and [N,K]")
+
+
 def select(x, w, kind):
     if x.ndim != 2 or w.ndim != 2 or x.shape[1] != w.shape[1] or min(*x.shape, w.shape[0]) < 1:
         raise ValueError("expected nonempty [M,K] and [N,K]")
@@ -116,5 +134,5 @@ def linear(x: Tensor, w: Tensor, kind: str = "auto") -> Tensor:
 
 @linear.register_fake
 def fake_linear(x, w, kind="auto"):
-    select(x, w, kind)
+    _check_contract(x, w, kind)
     return x.new_empty((x.shape[0], w.shape[0]), dtype=torch.float32)
