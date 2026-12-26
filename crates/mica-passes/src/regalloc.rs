@@ -7,7 +7,7 @@ mod analysis;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use mica_ir::{
     Diag, DiagKind, Instr, Operand, Program, RegFile, Severity, Snapshot, ValId, ValueDef,
@@ -20,6 +20,70 @@ use analysis::{
     compute_exec_narrowed, compute_in_flight_async_loads, is_rmw_mnemonic,
     validate_program_values_and_operands,
 };
+
+#[derive(Clone, PartialEq, Eq)]
+struct BitSet(Vec<u64>);
+
+impl BitSet {
+    fn new(words: usize) -> Self {
+        Self(vec![0u64; words])
+    }
+    fn clear_all(&mut self) {
+        self.0.fill(0);
+    }
+    fn copy_from(&mut self, other: &Self) {
+        self.0.copy_from_slice(&other.0);
+    }
+    #[inline]
+    fn set(&mut self, idx: usize) {
+        self.0[idx >> 6] |= 1u64 << (idx & 63);
+    }
+    #[inline]
+    fn clear(&mut self, idx: usize) {
+        self.0[idx >> 6] &= !(1u64 << (idx & 63));
+    }
+    fn or_assign(&mut self, other: &Self) {
+        for (a, &b) in self.0.iter_mut().zip(&other.0) {
+            *a |= b;
+        }
+    }
+    fn or_masked(&mut self, other: &Self, mask: &Self) {
+        for ((a, &b), &m) in self.0.iter_mut().zip(&other.0).zip(&mask.0) {
+            *a |= b & m;
+        }
+    }
+    fn count_ones(&self) -> usize {
+        self.0.iter().map(|w| w.count_ones() as usize).sum()
+    }
+    fn for_each_one(&self, mut f: impl FnMut(usize)) {
+        for (wi, &w0) in self.0.iter().enumerate() {
+            let mut w = w0;
+            while w != 0 {
+                let b = w.trailing_zeros() as usize;
+                f((wi << 6) | b);
+                w &= w - 1;
+            }
+        }
+    }
+    fn for_each_one_masked(&self, mask: &Self, mut f: impl FnMut(usize)) {
+        for (wi, (&w0, &m)) in self.0.iter().zip(&mask.0).enumerate() {
+            let mut w = w0 & m;
+            while w != 0 {
+                let b = w.trailing_zeros() as usize;
+                f((wi << 6) | b);
+                w &= w - 1;
+            }
+        }
+    }
+}
+
+const fn file_idx(file: RegFile) -> usize {
+    match file {
+        RegFile::V => 0,
+        RegFile::S => 1,
+        RegFile::A => 2,
+    }
+}
 
 /// Per-register-file allocation and peak pressure report.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,28 +161,37 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
         }
     }
 
-    // 2. Standard backward CFG liveness fixpoint.
-    let mut live_in: Vec<HashSet<ValId>> = vec![HashSet::new(); n];
-    let mut live_out: Vec<HashSet<ValId>> = vec![HashSet::new(); n];
+    // 2. Standard backward CFG liveness fixpoint over compact u64 bitsets.
+    let words = num_vals.div_ceil(64);
+    let val_file: Vec<usize> = prog.values.iter().map(|v| file_idx(v.file)).collect();
+    let mut file_mask = [BitSet::new(words), BitSet::new(words), BitSet::new(words)];
+    for (v, &fi) in val_file.iter().enumerate() {
+        file_mask[fi].set(v);
+    }
+
+    let mut live_in: Vec<BitSet> = (0..n).map(|_| BitSet::new(words)).collect();
+    let mut live_out: Vec<BitSet> = (0..n).map(|_| BitSet::new(words)).collect();
+    let mut out_buf = BitSet::new(words);
+    let mut in_buf = BitSet::new(words);
 
     let mut changed = true;
     while changed {
         changed = false;
         for i in (0..n).rev() {
-            let mut out_set = HashSet::new();
+            out_buf.clear_all();
             for &s in &snap.succs[i] {
-                out_set.extend(&live_in[s]);
+                out_buf.or_assign(&live_in[s]);
             }
-            let mut in_set = out_set.clone();
+            in_buf.copy_from(&out_buf);
             for d in &whole_defs[i] {
-                in_set.remove(d);
+                in_buf.clear(d.0 as usize);
             }
             for u in &uses[i] {
-                in_set.insert(*u);
+                in_buf.set(u.0 as usize);
             }
-            if out_set != live_out[i] || in_set != live_in[i] {
-                live_out[i] = out_set;
-                live_in[i] = in_set;
+            if out_buf != live_out[i] || in_buf != live_in[i] {
+                live_out[i].copy_from(&out_buf);
+                live_in[i].copy_from(&in_buf);
                 changed = true;
             }
         }
@@ -128,53 +201,63 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
     if n > 0 {
         for v in &prog.values {
             if v.entry_live {
-                live_in[0].insert(v.id);
+                live_in[0].set(v.id.0 as usize);
             }
         }
     }
 
-    // 3. Build interference adjacency sets (two values interfere if both live together,
+    // 3. Build interference adjacency bitsets (two values interfere if both live together,
     //    or one is defined while the other is live_out, or both are defined by the same instruction,
     //    or one is an in-flight asynchronous load target while the other is live or written).
-    let mut interferes: Vec<HashSet<ValId>> = vec![HashSet::new(); num_vals];
-    let mut link = |a: ValId, b: ValId| {
-        if a != b && prog.values[a.0 as usize].file == prog.values[b.0 as usize].file {
-            interferes[a.0 as usize].insert(b);
-            interferes[b.0 as usize].insert(a);
-        }
-    };
-
+    let mut interferes: Vec<BitSet> = (0..num_vals).map(|_| BitSet::new(words)).collect();
     for i in 0..n {
-        let lin: Vec<ValId> = live_in[i].iter().copied().collect();
-        for x in 0..lin.len() {
-            for y in (x + 1)..lin.len() {
-                link(lin[x], lin[y]);
+        live_in[i].for_each_one(|a| {
+            interferes[a].or_masked(&live_in[i], &file_mask[val_file[a]]);
+            interferes[a].clear(a);
+        });
+        live_out[i].for_each_one(|a| {
+            interferes[a].or_masked(&live_out[i], &file_mask[val_file[a]]);
+            interferes[a].clear(a);
+        });
+        for &d_id in &defs[i] {
+            let d = d_id.0 as usize;
+            let f = val_file[d];
+            interferes[d].or_masked(&live_out[i], &file_mask[f]);
+            live_out[i].for_each_one_masked(&file_mask[f], |o| interferes[o].set(d));
+            for &d2_id in &defs[i] {
+                let d2 = d2_id.0 as usize;
+                if d != d2 && val_file[d2] == f {
+                    interferes[d].set(d2);
+                    interferes[d2].set(d);
+                }
             }
-        }
-        let lout: Vec<ValId> = live_out[i].iter().copied().collect();
-        for x in 0..lout.len() {
-            for y in (x + 1)..lout.len() {
-                link(lout[x], lout[y]);
-            }
-        }
-        for &d in &defs[i] {
-            for &o in &lout {
-                link(d, o);
-            }
-            for &d2 in &defs[i] {
-                link(d, d2);
-            }
+            interferes[d].clear(d);
         }
     }
 
     // Forward in-flight asynchronous load tracking: keep unwaited load targets protected from
     // reuse by any concurrent live value or write until covered by `s_waitcnt`.
     let in_flight = compute_in_flight_async_loads(snap, &spec)?;
+    let mut active_buf = BitSet::new(words);
     for (i, pending) in in_flight.iter().enumerate() {
-        for &v in pending {
-            for &other in live_in[i].iter().chain(&live_out[i]).chain(&defs[i]) {
-                link(v, other);
-            }
+        if pending.is_empty() {
+            continue;
+        }
+        active_buf.copy_from(&live_in[i]);
+        active_buf.or_assign(&live_out[i]);
+        for &d in &defs[i] {
+            active_buf.set(d.0 as usize);
+        }
+        for &v_id in pending {
+            let v = v_id.0 as usize;
+            let f = val_file[v];
+            interferes[v].or_masked(&active_buf, &file_mask[f]);
+            interferes[v].clear(v);
+            active_buf.for_each_one_masked(&file_mask[f], |o| {
+                if o != v {
+                    interferes[o].set(v);
+                }
+            });
         }
     }
 
@@ -247,49 +330,58 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
             for op in ins.dsts.iter().chain(&ins.srcs) {
                 if let Operand::Phys { file, start, count } = op {
                     let end = start.saturating_add(*count);
-                    for &v in live_in[i]
-                        .iter()
-                        .chain(&live_out[i])
-                        .chain(&defs[i])
-                        .chain(&in_flight[i])
-                    {
-                        if prog.values[v.0 as usize].file == *file {
-                            for r in *start..end {
-                                blocked_phys[v.0 as usize].insert(r);
-                            }
+                    let f = file_idx(*file);
+                    let mut block_v = |v: usize| {
+                        for r in *start..end {
+                            blocked_phys[v].insert(r);
+                        }
+                    };
+                    live_in[i].for_each_one_masked(&file_mask[f], &mut block_v);
+                    live_out[i].for_each_one_masked(&file_mask[f], &mut block_v);
+                    for &d in &defs[i] {
+                        if val_file[d.0 as usize] == f {
+                            block_v(d.0 as usize);
+                        }
+                    }
+                    for &v in &in_flight[i] {
+                        if val_file[v.0 as usize] == f {
+                            block_v(v.0 as usize);
                         }
                     }
                 }
             }
-            for &v in &live_in[i] {
-                let v_file = prog.values[v.0 as usize].file;
-                for &(p_file, r) in &phys_live_in[i] {
-                    if p_file == v_file {
+            for &(p_file, r) in &phys_live_in[i] {
+                let f = file_idx(p_file);
+                live_in[i].for_each_one_masked(&file_mask[f], |v| {
+                    blocked_phys[v].insert(r);
+                });
+                for &v in &in_flight[i] {
+                    if val_file[v.0 as usize] == f {
                         blocked_phys[v.0 as usize].insert(r);
                     }
                 }
             }
-            for &v in &live_out[i] {
-                let v_file = prog.values[v.0 as usize].file;
-                for &(p_file, r) in &phys_live_out[i] {
-                    if p_file == v_file {
+            for &(p_file, r) in &phys_live_out[i] {
+                let f = file_idx(p_file);
+                live_out[i].for_each_one_masked(&file_mask[f], |v| {
+                    blocked_phys[v].insert(r);
+                });
+                for &d in &defs[i] {
+                    if val_file[d.0 as usize] == f {
+                        blocked_phys[d.0 as usize].insert(r);
+                    }
+                }
+                for &v in &in_flight[i] {
+                    if val_file[v.0 as usize] == f {
                         blocked_phys[v.0 as usize].insert(r);
                     }
                 }
             }
-            for &v in &defs[i] {
-                let v_file = prog.values[v.0 as usize].file;
-                for &(p_file, r) in phys_live_out[i].iter().chain(&phys_defs[i]) {
-                    if p_file == v_file {
-                        blocked_phys[v.0 as usize].insert(r);
-                    }
-                }
-            }
-            for &v in &in_flight[i] {
-                let v_file = prog.values[v.0 as usize].file;
-                for &(p_file, r) in phys_live_in[i].iter().chain(&phys_live_out[i]) {
-                    if p_file == v_file {
-                        blocked_phys[v.0 as usize].insert(r);
+            for &(p_file, r) in &phys_defs[i] {
+                let f = file_idx(p_file);
+                for &d in &defs[i] {
+                    if val_file[d.0 as usize] == f {
+                        blocked_phys[d.0 as usize].insert(r);
                     }
                 }
             }
@@ -297,7 +389,7 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
     }
 
     // 4. Allocate per file: pinned values first, then widest/most-constrained values first-fit.
-    let mut assigned: HashMap<ValId, u16> = HashMap::new();
+    let mut assigned_vec: Vec<Option<u16>> = vec![None; num_vals];
 
     for file in [RegFile::V, RegFile::S, RegFile::A] {
         let limit = file_limit(&spec, file);
@@ -370,60 +462,76 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
                     ),
                 });
             }
-            for &nbr in &interferes[v.id.0 as usize] {
-                if let Some(&ns) = assigned.get(&nbr) {
-                    let nw = prog.values[nbr.0 as usize].dwords;
-                    if ranges_overlap(start, v.dwords, ns, nw) {
-                        return Err(Diag {
-                            severity: Severity::Error,
-                            kind: DiagKind::ResourceBudget,
-                            instr_index: None,
-                            byte_offset: None,
-                            line: None,
-                            instr_text: v.name.clone(),
-                            message: format!(
-                                "overlapping pinned registers for live values '{}' and '{}'",
-                                v.name, prog.values[nbr.0 as usize].name
-                            ),
-                        });
+            let mut conflict_nbr: Option<usize> = None;
+            interferes[v.id.0 as usize].for_each_one(|nbr| {
+                if conflict_nbr.is_none() {
+                    if let Some(ns) = assigned_vec[nbr] {
+                        if ranges_overlap(start, v.dwords, ns, prog.values[nbr].dwords) {
+                            conflict_nbr = Some(nbr);
+                        }
                     }
                 }
+            });
+            if let Some(nbr) = conflict_nbr {
+                return Err(Diag {
+                    severity: Severity::Error,
+                    kind: DiagKind::ResourceBudget,
+                    instr_index: None,
+                    byte_offset: None,
+                    line: None,
+                    instr_text: v.name.clone(),
+                    message: format!(
+                        "overlapping pinned registers for live values '{}' and '{}'",
+                        v.name, prog.values[nbr].name
+                    ),
+                });
             }
-            assigned.insert(v.id, start);
+            assigned_vec[v.id.0 as usize] = Some(start);
         }
 
         // Sort unpinned values: widest first, then highest alignment, then highest interference degree.
         file_vals.retain(|v| v.pinned.is_none());
+        let degs: Vec<usize> = interferes.iter().map(BitSet::count_ones).collect();
         file_vals.sort_by(|a, b| {
             b.dwords
                 .cmp(&a.dwords)
                 .then(b.align.cmp(&a.align))
-                .then(
-                    interferes[b.id.0 as usize]
-                        .len()
-                        .cmp(&interferes[a.id.0 as usize].len()),
-                )
+                .then(degs[b.id.0 as usize].cmp(&degs[a.id.0 as usize]))
                 .then(a.id.cmp(&b.id))
         });
 
+        let occ_words = usize::from(limit).div_ceil(64);
+        let mut occupied = vec![0u64; occ_words];
         for v in file_vals {
             let align = v.align.max(1);
-            let mut occupied = blocked_phys[v.id.0 as usize].clone();
-            for &nbr in &interferes[v.id.0 as usize] {
-                if let Some(&ns) = assigned.get(&nbr) {
-                    let nw = prog.values[nbr.0 as usize].dwords;
-                    for r in ns..(ns.saturating_add(nw)) {
-                        occupied.insert(r);
-                    }
+            occupied.fill(0);
+            for &r in &blocked_phys[v.id.0 as usize] {
+                let idx = usize::from(r);
+                if idx < usize::from(limit) {
+                    occupied[idx >> 6] |= 1u64 << (idx & 63);
                 }
             }
+            interferes[v.id.0 as usize].for_each_one(|nbr| {
+                if let Some(ns) = assigned_vec[nbr] {
+                    let nw = prog.values[nbr].dwords;
+                    for r in ns..ns.saturating_add(nw) {
+                        let idx = usize::from(r);
+                        if idx < usize::from(limit) {
+                            occupied[idx >> 6] |= 1u64 << (idx & 63);
+                        }
+                    }
+                }
+            });
             let mut chosen = None;
             let mut cand = 0u16;
             while let Some(end) = cand.checked_add(v.dwords) {
                 if end > limit {
                     break;
                 }
-                if (cand..end).all(|r| !occupied.contains(&r)) {
+                if (cand..end).all(|r| {
+                    let idx = usize::from(r);
+                    (occupied[idx >> 6] & (1u64 << (idx & 63))) == 0
+                }) {
                     chosen = Some(cand);
                     break;
                 }
@@ -434,11 +542,17 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
             }
             match chosen {
                 Some(slot) => {
-                    assigned.insert(v.id, slot);
+                    assigned_vec[v.id.0 as usize] = Some(slot);
                 }
                 None => {
-                    let pressure =
-                        compute_file_pressure(prog, file, &live_in, &live_out, &assigned);
+                    let pressure = compute_file_pressure(
+                        prog,
+                        file,
+                        &file_mask[file_idx(file)],
+                        &live_in,
+                        &live_out,
+                        &assigned_vec,
+                    );
                     return Err(Diag {
                         severity: Severity::Error,
                         kind: DiagKind::ResourceBudget,
@@ -466,6 +580,12 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
         }
     }
 
+    let assigned: HashMap<ValId, u16> = assigned_vec
+        .iter()
+        .enumerate()
+        .filter_map(|(i, slot)| slot.map(|s| (ValId(i as u32), s)))
+        .collect();
+
     // 5. Rewrite all virtual operands to physical operands in a fresh Program.
     let mut new_prog = prog.clone();
     new_prog.instrs = prog
@@ -474,9 +594,30 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
         .map(|ins| rewrite_instr(ins, &prog.values, &assigned))
         .collect();
 
-    let vgpr = compute_file_pressure(prog, RegFile::V, &live_in, &live_out, &assigned);
-    let sgpr = compute_file_pressure(prog, RegFile::S, &live_in, &live_out, &assigned);
-    let agpr = compute_file_pressure(prog, RegFile::A, &live_in, &live_out, &assigned);
+    let vgpr = compute_file_pressure(
+        prog,
+        RegFile::V,
+        &file_mask[0],
+        &live_in,
+        &live_out,
+        &assigned_vec,
+    );
+    let sgpr = compute_file_pressure(
+        prog,
+        RegFile::S,
+        &file_mask[1],
+        &live_in,
+        &live_out,
+        &assigned_vec,
+    );
+    let agpr = compute_file_pressure(
+        prog,
+        RegFile::A,
+        &file_mask[2],
+        &live_in,
+        &live_out,
+        &assigned_vec,
+    );
 
     let assignments: BTreeMap<u32, u16> = assigned.into_iter().map(|(k, v)| (k.0, v)).collect();
 
@@ -533,14 +674,15 @@ fn rewrite_operand(op: &Operand, values: &[ValueDef], assigned: &HashMap<ValId, 
 fn compute_file_pressure(
     prog: &Program,
     file: RegFile,
-    live_in: &[HashSet<ValId>],
-    live_out: &[HashSet<ValId>],
-    assigned: &HashMap<ValId, u16>,
+    fmask: &BitSet,
+    live_in: &[BitSet],
+    live_out: &[BitSet],
+    assigned: &[Option<u16>],
 ) -> FilePressure {
     let mut allocated = 0u32;
     for v in &prog.values {
         if v.file == file {
-            if let Some(&start) = assigned.get(&v.id) {
+            if let Some(start) = assigned[v.id.0 as usize] {
                 allocated = allocated.max(u32::from(start) + u32::from(v.dwords));
             }
         }
@@ -567,17 +709,17 @@ fn compute_file_pressure(
     for i in 0..prog.instrs.len() {
         for set in [&live_in[i], &live_out[i]] {
             let mut dwords = 0u32;
-            let mut names: Vec<(u16, String)> = Vec::new();
-            for &vid in set {
-                let def = &prog.values[vid.0 as usize];
-                if def.file == file {
-                    dwords += u32::from(def.dwords);
-                    names.push((def.dwords, def.name.clone()));
-                }
-            }
+            set.for_each_one_masked(fmask, |vid| {
+                dwords += u32::from(prog.values[vid].dwords);
+            });
             if dwords > peak_live {
                 peak_live = dwords;
                 peak_idx = i;
+                let mut names: Vec<(u16, String)> = Vec::new();
+                set.for_each_one_masked(fmask, |vid| {
+                    let def = &prog.values[vid];
+                    names.push((def.dwords, def.name.clone()));
+                });
                 names.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
                 peak_vals = names.into_iter().take(16).map(|(_, n)| n).collect();
             }

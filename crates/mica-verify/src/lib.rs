@@ -4,6 +4,7 @@
 //! graph, backward liveness fixpoint, interference checker, and forward in-flight asynchronous
 //! load tracker directly from `mica-ir` and `mica-isa`.
 
+mod bitset;
 pub mod regalloc;
 
 use mica_ir::Program;

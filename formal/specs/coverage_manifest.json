@@ -122,6 +122,7 @@
     "crates/mica-py/src/compiler.rs": "verifier",
     "crates/mica-py/src/verifier.rs": "verifier",
     "crates/mica-verify/Cargo.toml": "verifier",
+    "crates/mica-verify/src/bitset.rs": "verifier",
     "crates/mica-verify/src/lib.rs": "verifier",
     "crates/mica-verify/src/regalloc.rs": "verifier",
     "formal/lean/Mica/AuditAxioms.lean": "verifier",

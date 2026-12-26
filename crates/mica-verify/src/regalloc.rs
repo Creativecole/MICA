@@ -150,7 +150,7 @@ pub fn validate_regalloc(
 
     // 4. Independent backward liveness fixpoint, entry-live protection, explicit phys conflicts,
     //    and pairwise interference checks.
-    let (live_in, live_out, defs, interference_pairs_checked) = check_liveness_and_interference(
+    let (recomputed_peak_live, interference_pairs_checked) = check_liveness_and_interference(
         virtual_prog,
         &val_index,
         claim,
@@ -158,8 +158,6 @@ pub fn validate_regalloc(
         &spec,
         &mut violations,
     );
-
-    let recomputed_peak_live = compute_peak_live(virtual_prog, &val_index, &live_in, &live_out);
 
     // 5. Independent forward in-flight asynchronous load protection (WAW overwrite & RAW read).
     let async_loads_tracked = check_async_load_protection(
@@ -190,7 +188,6 @@ pub fn validate_regalloc(
         &mut violations,
     );
 
-    let _ = defs;
     let status = if violations.is_empty() {
         "CHECKED".to_owned()
     } else {
@@ -868,7 +865,7 @@ fn build_independent_cfg(instrs: &[Instr], violations: &mut Vec<RegAllocViolatio
     }
 }
 
-type LivenessResult = (Vec<BTreeSet<u32>>, Vec<BTreeSet<u32>>, Vec<Vec<u32>>, usize);
+use crate::bitset::BitSet;
 
 fn check_liveness_and_interference(
     virtual_prog: &Program,
@@ -877,179 +874,182 @@ fn check_liveness_and_interference(
     cfg: &LocalCfg,
     spec: &TargetSpec,
     violations: &mut Vec<RegAllocViolation>,
-) -> LivenessResult {
+) -> ([u32; 3], usize) {
     let n = virtual_prog.instrs.len();
     let exec_narrowed = compute_exec_narrowed(virtual_prog, cfg);
-    let mut defs: Vec<Vec<u32>> = vec![Vec::new(); n];
-    let mut whole_defs: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n];
-    let mut uses: Vec<Vec<u32>> = vec![Vec::new(); n];
+
+    // Map unique sorted virtual value IDs from `val_index` to dense slots `0..m` so malformed
+    // sparse IDs cannot allocate huge bitsets while preserving deterministic ascending ID order.
+    let m = val_index.by_id.len();
+    let words = m.div_ceil(64);
+    let mut slot_defs: Vec<&ValueDef> = Vec::with_capacity(m);
+    let mut id_to_slot: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut slot_file: Vec<usize> = Vec::with_capacity(m);
+    let mut file_mask = [BitSet::new(words), BitSet::new(words), BitSet::new(words)];
+    for (&vid, &vdef) in &val_index.by_id {
+        let s = slot_defs.len();
+        let fi = file_index(vdef.file);
+        slot_defs.push(vdef);
+        id_to_slot.insert(vid, s);
+        slot_file.push(fi);
+        file_mask[fi].set(s);
+    }
+
+    let mut defs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut whole_defs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut uses: Vec<Vec<usize>> = vec![Vec::new(); n];
 
     for (i, ins) in virtual_prog.instrs.iter().enumerate() {
         let rmw = is_rmw_mnemonic(&ins.mnemonic);
         for op in &ins.dsts {
-            match op {
-                Operand::Virt(id) if val_index.get(id.0).is_some() => {
-                    let partial_exec = exec_narrowed[i]
-                        && matches!(
-                            val_index.get(id.0).map(|v| v.file),
-                            Some(RegFile::V | RegFile::A)
-                        );
-                    defs[i].push(id.0);
+            if let Some(id) = op.virt_id() {
+                if let Some(&s) = id_to_slot.get(&id.0) {
+                    let partial_exec =
+                        exec_narrowed[i] && matches!(slot_defs[s].file, RegFile::V | RegFile::A);
+                    defs[i].push(s);
                     if rmw || partial_exec {
-                        uses[i].push(id.0);
-                    } else {
-                        whole_defs[i].insert(id.0);
+                        uses[i].push(s);
+                    } else if matches!(op, Operand::Virt(_)) {
+                        whole_defs[i].push(s);
                     }
                 }
-                Operand::VirtSlice { id, .. } if val_index.get(id.0).is_some() => {
-                    let partial_exec = exec_narrowed[i]
-                        && matches!(
-                            val_index.get(id.0).map(|v| v.file),
-                            Some(RegFile::V | RegFile::A)
-                        );
-                    defs[i].push(id.0);
-                    if rmw || partial_exec {
-                        uses[i].push(id.0);
-                    }
-                }
-                _ => {}
             }
         }
         for op in &ins.srcs {
             if let Some(id) = op.virt_id() {
-                if val_index.get(id.0).is_some() {
-                    uses[i].push(id.0);
+                if let Some(&s) = id_to_slot.get(&id.0) {
+                    uses[i].push(s);
                 }
             }
         }
         if let Some(WaitTarget::Values(vs)) = &ins.wait_directive {
             for &id in vs {
-                if val_index.get(id.0).is_some() {
-                    uses[i].push(id.0);
+                if let Some(&s) = id_to_slot.get(&id.0) {
+                    uses[i].push(s);
                 }
             }
         }
     }
 
-    let mut live_in: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n];
-    let mut live_out: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n];
+    let mut live_in: Vec<BitSet> = (0..n).map(|_| BitSet::new(words)).collect();
+    let mut live_out: Vec<BitSet> = (0..n).map(|_| BitSet::new(words)).collect();
+    let mut out_buf = BitSet::new(words);
+    let mut in_buf = BitSet::new(words);
 
     let mut changed = true;
     while changed {
         changed = false;
         for i in (0..n).rev() {
-            let mut out_set = BTreeSet::new();
+            out_buf.clear_all();
             for &s in &cfg.succs[i] {
-                out_set.extend(&live_in[s]);
+                out_buf.or_assign(&live_in[s]);
             }
-            let mut in_set = out_set.clone();
+            in_buf.copy_from(&out_buf);
             for &d in &whole_defs[i] {
-                in_set.remove(&d);
+                in_buf.clear(d);
             }
             for &u in &uses[i] {
-                in_set.insert(u);
+                in_buf.set(u);
             }
-            if out_set != live_out[i] || in_set != live_in[i] {
-                live_out[i] = out_set;
-                live_in[i] = in_set;
+            if out_buf != live_out[i] || in_buf != live_in[i] {
+                live_out[i].copy_from(&out_buf);
+                live_in[i].copy_from(&in_buf);
                 changed = true;
             }
         }
     }
 
     // Entry-live values are live before instruction 0 and must be pairwise disjoint at entry.
-    let entry_vals: Vec<u32> = virtual_prog
-        .values
-        .iter()
-        .filter(|v| v.entry_live)
-        .map(|v| v.id.0)
-        .collect();
+    let mut entry_bits = BitSet::new(words);
+    for (s, v) in slot_defs.iter().enumerate() {
+        if v.entry_live {
+            entry_bits.set(s);
+        }
+    }
     if n > 0 {
-        for &vid in &entry_vals {
-            live_in[0].insert(vid);
-        }
+        live_in[0].or_assign(&entry_bits);
     }
 
-    // Collect every same-file interfering pair `(min(a,b), max(a,b))` with its first witness site.
-    let mut pair_witness: BTreeMap<(u32, u32), Option<usize>> = BTreeMap::new();
-    let mut record_pair = |a: u32, b: u32, site: Option<usize>| {
-        if a == b {
-            return;
-        }
-        let (Some(va), Some(vb)) = (val_index.get(a), val_index.get(b)) else {
-            return;
-        };
-        if va.file != vb.file {
-            return;
-        }
-        let key = if a < b { (a, b) } else { (b, a) };
-        pair_witness.entry(key).or_insert(site);
+    // Build exact symmetric same-file interference adjacency bitsets.
+    let mut adj: Vec<BitSet> = (0..m).map(|_| BitSet::new(words)).collect();
+    let add_clique = |adj: &mut [BitSet], set: &BitSet| {
+        set.for_each_one(|a| {
+            adj[a].or_masked(set, &file_mask[slot_file[a]]);
+            adj[a].clear(a);
+        });
     };
-
-    // Entry-live pairwise interference (even when program has 0 instructions).
-    let entry_site = if n > 0 { Some(0) } else { None };
-    for x in 0..entry_vals.len() {
-        for y in (x + 1)..entry_vals.len() {
-            record_pair(entry_vals[x], entry_vals[y], entry_site);
-        }
-    }
-
+    add_clique(&mut adj, &entry_bits);
     for i in 0..n {
-        let lin: Vec<u32> = live_in[i].iter().copied().collect();
-        for x in 0..lin.len() {
-            for y in (x + 1)..lin.len() {
-                record_pair(lin[x], lin[y], Some(i));
-            }
-        }
-        let lout: Vec<u32> = live_out[i].iter().copied().collect();
-        for x in 0..lout.len() {
-            for y in (x + 1)..lout.len() {
-                record_pair(lout[x], lout[y], Some(i));
-            }
-        }
+        add_clique(&mut adj, &live_in[i]);
+        add_clique(&mut adj, &live_out[i]);
         for &d in &defs[i] {
-            for &o in &lout {
-                record_pair(d, o, Some(i));
+            let f = slot_file[d];
+            adj[d].or_masked(&live_out[i], &file_mask[f]);
+            live_out[i].for_each_one_masked(&file_mask[f], |o| adj[o].set(d));
+            for &d2 in &defs[i] {
+                if d != d2 && slot_file[d2] == f {
+                    adj[d].set(d2);
+                    adj[d2].set(d);
+                }
             }
-        }
-        for x in 0..defs[i].len() {
-            for y in (x + 1)..defs[i].len() {
-                record_pair(defs[i][x], defs[i][y], Some(i));
-            }
+            adj[d].clear(d);
         }
     }
 
-    let interference_pairs_checked = pair_witness.len();
-    for ((a, b), site) in pair_witness {
-        let (Some(va), Some(vb)) = (val_index.get(a), val_index.get(b)) else {
+    let entry_site = if n > 0 { Some(0) } else { None };
+    let slot_assign: Vec<Option<u16>> = slot_defs
+        .iter()
+        .map(|v| claim.assignments.get(&v.id.0).copied())
+        .collect();
+    let mut interference_pairs_checked = 0usize;
+    for a in 0..m {
+        interference_pairs_checked += adj[a].count_ones_above(a);
+        let Some(sa) = slot_assign[a] else {
             continue;
         };
-        let (Some(&sa), Some(&sb)) = (claim.assignments.get(&a), claim.assignments.get(&b)) else {
-            continue;
-        };
-        if ranges_overlap(sa, va.dwords, sb, vb.dwords) {
-            let code = if va.entry_live && vb.entry_live && site == entry_site {
-                "ENTRY_LIVE_OVERLAP"
-            } else {
-                "LIVE_OVERLAP"
+        let va = slot_defs[a];
+        adj[a].for_each_one_above(a, |b| {
+            let Some(sb) = slot_assign[b] else {
+                return;
             };
-            push_violation(
-                violations,
-                code,
-                format!(
-                    "simultaneously live/interfering values '{}' (id {a}, {}[{sa}:+{}]) and '{}' (id {b}, {}[{sb}:+{}]) overlap",
-                    va.name,
-                    va.file.letter(),
-                    va.dwords,
-                    vb.name,
-                    vb.file.letter(),
-                    vb.dwords
-                ),
-                site,
-                vec![a, b],
-                Some((va.file, sa, va.dwords)),
-            );
-        }
+            let vb = slot_defs[b];
+            if ranges_overlap(sa, va.dwords, sb, vb.dwords) {
+                let site = if va.entry_live && vb.entry_live {
+                    entry_site
+                } else {
+                    (0..n).find(|&i| {
+                        (live_in[i].contains(a) && live_in[i].contains(b))
+                            || (live_out[i].contains(a) && live_out[i].contains(b))
+                            || (defs[i].contains(&a) && live_out[i].contains(b))
+                            || (defs[i].contains(&b) && live_out[i].contains(a))
+                            || (defs[i].contains(&a) && defs[i].contains(&b))
+                    })
+                };
+                let code = if va.entry_live && vb.entry_live && site == entry_site {
+                    "ENTRY_LIVE_OVERLAP"
+                } else {
+                    "LIVE_OVERLAP"
+                };
+                push_violation(
+                    violations,
+                    code,
+                    format!(
+                        "simultaneously live/interfering values '{}' (id {}, {}[{sa}:+{}]) and '{}' (id {}, {}[{sb}:+{}]) overlap",
+                        va.name,
+                        va.id.0,
+                        va.file.letter(),
+                        va.dwords,
+                        vb.name,
+                        vb.id.0,
+                        vb.file.letter(),
+                        vb.dwords
+                    ),
+                    site,
+                    vec![va.id.0, vb.id.0],
+                    Some((va.file, sa, va.dwords)),
+                );
+            }
+        });
     }
 
     // Independent backward CFG liveness fixpoint over explicit `Operand::Phys` registers so
@@ -1122,21 +1122,27 @@ fn check_liveness_and_interference(
     if has_explicit_phys {
         let mut phys_reported: BTreeSet<(usize, u32, RegFile, u16, u16)> = BTreeSet::new();
         let mut phys_reg_reported: BTreeSet<(usize, u32, RegFile, u16)> = BTreeSet::new();
+        let mut active_i = BitSet::new(words);
         for (i, ins) in virtual_prog.instrs.iter().enumerate() {
+            active_i.copy_from(&live_in[i]);
+            active_i.or_assign(&live_out[i]);
+            for &d in &defs[i] {
+                active_i.set(d);
+            }
             for op in ins.dsts.iter().chain(&ins.srcs) {
                 let Operand::Phys { file, start, count } = op else {
                     continue;
                 };
-                for &vid in live_in[i].iter().chain(&live_out[i]).chain(&defs[i]) {
-                    let Some(def) = val_index.get(vid) else {
-                        continue;
-                    };
-                    if def.file != *file || def.dwords == 0 {
-                        continue;
+                let f = file_index(*file);
+                active_i.for_each_one_masked(&file_mask[f], |s| {
+                    let def = slot_defs[s];
+                    if def.dwords == 0 {
+                        return;
                     }
-                    let Some(&v_start) = claim.assignments.get(&vid) else {
-                        continue;
+                    let Some(v_start) = slot_assign[s] else {
+                        return;
                     };
+                    let vid = def.id.0;
                     if ranges_overlap(*start, *count, v_start, def.dwords)
                         && phys_reported.insert((i, vid, *file, *start, *count))
                     {
@@ -1162,19 +1168,18 @@ fn check_liveness_and_interference(
                             Some((*file, *start, *count)),
                         );
                     }
-                }
+                });
             }
 
-            let mut check_against_phys = |vid: u32, phys_set: &BTreeSet<(RegFile, u16)>| {
-                let Some(def) = val_index.get(vid) else {
-                    return;
-                };
+            let mut check_against_phys = |s: usize, phys_set: &BTreeSet<(RegFile, u16)>| {
+                let def = slot_defs[s];
                 if def.dwords == 0 {
                     return;
                 }
-                let Some(&v_start) = claim.assignments.get(&vid) else {
+                let Some(v_start) = slot_assign[s] else {
                     return;
                 };
+                let vid = def.id.0;
                 let v_last = v_start.saturating_add(def.dwords - 1);
                 for &(p_file, reg) in phys_set.range((def.file, v_start)..=(def.file, v_last)) {
                     if phys_reg_reported.insert((i, vid, p_file, reg)) {
@@ -1196,43 +1201,27 @@ fn check_liveness_and_interference(
                 }
             };
 
-            for &vid in &live_in[i] {
-                check_against_phys(vid, &phys_live_in[i]);
-            }
-            for &vid in &live_out[i] {
-                check_against_phys(vid, &phys_live_out[i]);
-            }
-            for &vid in &defs[i] {
-                check_against_phys(vid, &phys_live_out[i]);
-                check_against_phys(vid, &phys_defs[i]);
+            live_in[i].for_each_one(|s| check_against_phys(s, &phys_live_in[i]));
+            live_out[i].for_each_one(|s| check_against_phys(s, &phys_live_out[i]));
+            for &s in &defs[i] {
+                check_against_phys(s, &phys_live_out[i]);
+                check_against_phys(s, &phys_defs[i]);
             }
         }
     }
 
-    (live_in, live_out, defs, interference_pairs_checked)
-}
-
-fn compute_peak_live(
-    virtual_prog: &Program,
-    val_index: &ValueIndex<'_>,
-    live_in: &[BTreeSet<u32>],
-    live_out: &[BTreeSet<u32>],
-) -> [u32; 3] {
     let mut peak = [0u32; 3];
-    for i in 0..virtual_prog.instrs.len() {
+    for i in 0..n {
         for set in [&live_in[i], &live_out[i]] {
             let mut sum = [0u32; 3];
-            for &vid in set {
-                if let Some(def) = val_index.get(vid) {
-                    sum[file_index(def.file)] += u32::from(def.dwords);
-                }
-            }
+            set.for_each_one(|s| sum[slot_file[s]] += u32::from(slot_defs[s].dwords));
             for f in 0..3 {
                 peak[f] = peak[f].max(sum[f]);
             }
         }
     }
-    peak
+
+    (peak, interference_pairs_checked)
 }
 
 fn operand_phys_range(
