@@ -330,3 +330,37 @@ def test_gemm_v5_unsupported_config_cannot_use_default_contract():
         verify_kernel_address_safety("gemm_v5", cfg=GemmV5Config(split_k=2))
     with pytest.raises(ValueError, match="target"):
         verify_kernel_address_safety("gemm_v5", cfg=GemmV5Config(target="gfx950"))
+
+
+def _check_variant(kernel, target, **options):
+    from mica.verify_regalloc import verify_kernel_regalloc
+
+    _require_z3()
+    addr = verify_kernel_address_safety(kernel, target=target, **options)
+    reg = verify_kernel_regalloc(kernel, target=target, **options)
+    assert addr["status"] == "PROVED", (addr["unsupported_properties"], addr["counterexamples"])
+    assert addr["preconditions_satisfiable"] is True
+    cov = addr["coverage"]
+    assert cov["total_memory_ops"] == cov["proved_memory_ops"] > 0
+    assert reg["status"] == "CHECKED", reg["counterexamples"]
+    inputs = addr["input_artifact"]["canonical_inputs"]
+    assert inputs["co_sha256"] == reg["input_artifact"]["canonical_inputs"]["co_sha256"]
+
+
+@pytest.mark.parametrize("target,kind", [("gfx942", "fp8"), ("gfx950", "fp8"), ("gfx950", "mxfp4")])
+@pytest.mark.parametrize("double_buffer", [False, True])
+def test_low_precision_gemm_v5_contract(target, kind, double_buffer):
+    from kernels import GemmV5Config
+
+    cfg = GemmV5Config(tile_m=64, tile_n=64, tile_k=128, input_dtype=kind,
+                       target=target, double_buffer=double_buffer)
+    _check_variant("gemm_v5", target, cfg=cfg)
+
+
+@pytest.mark.parametrize("target", SUPPORTED_TARGETS)
+@pytest.mark.parametrize("kind", ["bf16", "fp8"])
+def test_grouped_gemm_v5_contract(target, kind):
+    from kernels import GemmV5Config
+
+    cfg = GemmV5Config(tile_m=64, tile_n=64, target=target, input_dtype=kind)
+    _check_variant("gemm_v5", target, cfg=cfg, grouped=True)

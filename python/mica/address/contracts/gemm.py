@@ -445,8 +445,8 @@ def gemm_v4(z3: Any, *, target: str) -> KernelVerifyContext:
     )
 
 
-def gemm_v5(z3: Any, *, target: str, cfg: Any = None) -> KernelVerifyContext:
-    from kernels.gemm_v5_tiled import GemmV5Config, build_gemm_v5_tiled
+def gemm_v5(z3: Any, *, target: str, cfg: Any = None, grouped: bool = False) -> KernelVerifyContext:
+    from kernels.gemm_v5_tiled import GemmV5Config, build_gemm_v5_grouped, build_gemm_v5_tiled
 
     from dataclasses import asdict
 
@@ -456,7 +456,7 @@ def gemm_v5(z3: Any, *, target: str, cfg: Any = None) -> KernelVerifyContext:
     if cfg.split_k != 1 or cfg.epilogue != "none" or cfg.out_dtype != "fp32" or cfg.xcd_swizzle is not None:
         raise ValueError("GEMM v5 address contract requires unsplit FP32 output without epilogue or XCD remapping")
     wg = cfg.wgsize
-    kdef = build_gemm_v5_tiled(cfg)
+    kdef = build_gemm_v5_grouped(cfg) if grouped else build_gemm_v5_tiled(cfg)
     compiled, pp = _compile_physical(kdef)
     opts = {**asdict(cfg), "wgsize": wg}
 
@@ -467,12 +467,12 @@ def gemm_v5(z3: Any, *, target: str, cfg: Any = None) -> KernelVerifyContext:
     wgx_int, wgy_int = z3.Ints("wgid_x wgid_y")
     m_int = cfg.tile_m * m_tiles
     n_int = cfg.tile_n * n_tiles
-    stride_int = 2 * cfg.tile_k * k_tiles
+    stride_int = cfg.row_bytes * k_tiles
 
     m_sym = _make_scalar_sym(z3, "m", m_int, aligned_mod=cfg.tile_m)
     n_sym = _make_scalar_sym(z3, "n", n_int, aligned_mod=cfg.tile_n)
     kt_sym = _make_scalar_sym(z3, "k_tiles", k_tiles)
-    sb_sym = _make_scalar_sym(z3, "stride_bytes", stride_int, aligned_mod=2 * cfg.tile_k)
+    sb_sym = _make_scalar_sym(z3, "stride_bytes", stride_int, aligned_mod=cfg.row_bytes)
     wgx_sym = _make_scalar_sym(z3, "wgid_x", wgx_int)
     wgy_sym = _make_scalar_sym(z3, "wgid_y", wgy_int)
     tid_sym, tid_bv, tid_int = _make_tid_sym(z3, wg)
@@ -516,14 +516,14 @@ def gemm_v5(z3: Any, *, target: str, cfg: Any = None) -> KernelVerifyContext:
     pre_bv = [
         (m_sym.bv & (cfg.tile_m - 1)) == 0,
         (n_sym.bv & (cfg.tile_n - 1)) == 0,
-        (sb_sym.bv & (2 * cfg.tile_k - 1)) == 0,
+        (sb_sym.bv & (cfg.row_bytes - 1)) == 0,
         z3.ULT(sb_sym.bv, 1 << 23),
         z3.ULT(n_sym.bv, 1 << 21),
         z3.ULT(tid_bv, wg),
     ]
     pre_texts = [
         f"wgsize == {wg}, tile == ({cfg.tile_m}, {cfg.tile_n}, {cfg.tile_k}), double_buffer == {cfg.double_buffer}",
-        f"m == {cfg.tile_m}*m_tiles, n == {cfg.tile_n}*n_tiles, stride_bytes == {2*cfg.tile_k}*k_tiles",
+        f"m == {cfg.tile_m}*m_tiles, n == {cfg.tile_n}*n_tiles, stride_bytes == {cfg.row_bytes}*k_tiles",
         "1 <= m_tiles, n_tiles <= 65535",
         "k_tiles >= 1, stride_bytes < 2^23, 4*n < 2^23, m*stride < 2^32, n*stride < 2^32, m*n*4 < 2^32",
         f"0 <= wgid_x < n_tiles, 0 <= wgid_y < m_tiles, 0 <= tid_x < {wg}",
@@ -534,6 +534,32 @@ def gemm_v5(z3: Any, *, target: str, cfg: Any = None) -> KernelVerifyContext:
         "b": BufferSpec("b", b_int, b64, cap_b),
         "c": BufferSpec("c", c_int, c64, cap_c),
     }
+    extra_args, witnesses, bindings = {}, {}, {}
+    if grouped:
+        opts["grouped"] = True
+        lo, hi, ptr, base = _make_ptr_pair(z3, "tile_experts")
+        count, expert = z3.Ints("num_experts expert")
+        extra_args["tile_experts"] = (lo, hi)
+        witnesses.update(num_experts=count, expert=expert)
+        bindings["tile_experts"] = _make_scalar_sym(z3, "expert", expert)
+        buffers["tile_experts"] = BufferSpec("tile_experts", base, ptr, 4 * m_tiles)
+        buffers["b"] = BufferSpec("b", b_int, b64, count * cap_b)
+        pre_int.extend([
+            count >= 1, count <= _U32_LIMIT, expert >= 0, expert < count,
+            base >= 0, base + 4 * m_tiles <= _U64_LIMIT, b_int + count * cap_b <= _U64_LIMIT,
+        ])
+        pre_texts.extend([
+            "1 <= num_experts <= 2^32, 0 <= tile_experts[i] < num_experts for every M tile",
+            "tile_experts + 4*m_tiles <= 2^64, b + num_experts*n*stride <= 2^64",
+        ])
+    if cfg.input_dtype == "mxfp4":
+        for key, rows in (("scale_a", m_int), ("scale_b", n_int)):
+            lo, hi, ptr, base = _make_ptr_pair(z3, key)
+            size = rows * k_tiles * 4
+            buffers[key] = BufferSpec(key, base, ptr, size)
+            extra_args[key] = (lo, hi)
+            pre_int.extend([base >= 0, base + size <= _U64_LIMIT])
+        pre_texts.append("scale_a + 4*m*k_tiles <= 2^64, scale_b + 4*n*k_tiles <= 2^64")
     return KernelVerifyContext(
         kernel_key="gemm_v5",
         target=target,
@@ -543,7 +569,9 @@ def gemm_v5(z3: Any, *, target: str, cfg: Any = None) -> KernelVerifyContext:
         precondition_texts=pre_texts,
         pre_int=pre_int,
         pre_bv=pre_bv,
+        smem_value_bindings=bindings,
         witness_vars_int={
+            **witnesses,
             "m_tiles": m_tiles,
             "n_tiles": n_tiles,
             "k_tiles": k_tiles,
@@ -553,6 +581,7 @@ def gemm_v5(z3: Any, *, target: str, cfg: Any = None) -> KernelVerifyContext:
             "tid_x": tid_int,
         },
         kernarg_vals={
+            **extra_args,
             "a": (a_lo, a_hi),
             "b": (b_lo, b_hi),
             "c": (c_lo, c_hi),

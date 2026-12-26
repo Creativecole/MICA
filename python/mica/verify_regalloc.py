@@ -54,7 +54,7 @@ TRUSTED_REGALLOC_ASSUMPTIONS: tuple[str, ...] = (
 )
 
 
-def _build_kernel_def(kernel_key: str, target: str, *, cfg: Any = None) -> KernelDef:
+def _build_kernel_def(kernel_key: str, target: str, *, cfg: Any = None, **options: Any) -> KernelDef:
     ensure_repo_on_syspath()
     from kernels.decode_gemv import build_decode_gemv
     from kernels.flash_attention import FlashAttnMfmaConfig, build_flash_attention, build_flash_attention_mfma
@@ -63,7 +63,7 @@ def _build_kernel_def(kernel_key: str, target: str, *, cfg: Any = None) -> Kerne
     from kernels.gemm_v3_swizzle_db import build_gemm_v3_swizzle_db
     from kernels.gemm_v4_fp8_splitk import build_gemm_fp8_splitk, build_gemm_mxfp4_cdna4, build_splitk_reduce
     from kernels.gemm_v5_tiled import (
-        GemmV5Config, build_gemm_v5_splitk_reduce, build_gemm_v5_streamk,
+        GemmV5Config, build_gemm_v5_grouped, build_gemm_v5_splitk_reduce, build_gemm_v5_streamk,
         build_gemm_v5_streamk_fixup, build_gemm_v5_tiled,
     )
     from kernels.moe_topk_router import build_moe_topk_router
@@ -73,10 +73,15 @@ def _build_kernel_def(kernel_key: str, target: str, *, cfg: Any = None) -> Kerne
     from kernels.swiglu import build_swiglu
     from kernels.vadd import build_vadd
 
+    grouped = kernel_key == "gemm_v5" and options.pop("grouped", False)
+    if options:
+        raise ValueError(f"unsupported options for {kernel_key}: {sorted(options)}")
     if kernel_key in ("gemm_v5", "gemm_v5_streamk", "gemm_v5_streamk_fixup"):
         tile = GemmV5Config(target=target) if cfg is None else cfg
         if not isinstance(tile, GemmV5Config) or tile.target != target:
             raise ValueError("expected a GEMM v5 configuration matching the verification target")
+        if grouped:
+            return build_gemm_v5_grouped(tile)
         if kernel_key == "gemm_v5_streamk_fixup":
             return build_gemm_v5_streamk_fixup(tile.tile_m, tile.tile_n, target=target)
         return (build_gemm_v5_tiled if kernel_key == "gemm_v5" else build_gemm_v5_streamk)(tile)
@@ -156,11 +161,12 @@ def verify_kernel_regalloc(
     timeout_ms: int = 10000,
     repo_root: str | Path | None = None,
     proof_artifact_location: str = "",
+    **options: Any,
 ) -> dict[str, Any]:
     """Compiles a kernel and independently validates its register allocation, returning `mica.proof.v1`."""
     run = KernelProof(ProofSurface.read(repo_root), kernel_key, target.lower())
-    if cfg is not None:
-        run.compiled = compile(_build_kernel_def(kernel_key, run.target, cfg=cfg))
+    if cfg is not None or options:
+        run.compiled = compile(_build_kernel_def(kernel_key, run.target, cfg=cfg, **options))
     return _verify_regalloc(run, z3_crosscheck=z3_crosscheck, timeout_ms=timeout_ms,
                             proof_artifact_location=proof_artifact_location)
 
