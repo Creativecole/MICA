@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +13,7 @@ from kernels.gemm_v1_naive import build_gemm_v1_naive, gemm_grid
 from mica import audit_code_object, compile, optimize_binary, optimize_waits, roundtrip_co, verify_equivalence
 from mica.emu import emulate_co
 from tools import run_aiter_kernels as aiter, run_emu_diff as mica
+from tools.rewrite_report import provenance, static_stats, summarize_runs
 
 
 def _audit_errors(image: bytes, target: str) -> list[dict]:
@@ -26,12 +26,8 @@ def _audit_errors(image: bytes, target: str) -> list[dict]:
 
 
 def _rewrite(image, binary):
-    if binary:
-        opt = optimize_binary(image)
-        verify_equivalence(image, opt.rebuilt)
-    else:
-        opt = optimize_waits(image)
-        roundtrip_co(opt.rebuilt)
+    opt = optimize_binary(image) if binary else optimize_waits(image)
+    verify_equivalence(image, opt.rebuilt)
     return opt
 
 
@@ -86,11 +82,13 @@ def _eval_mica_case(name: str, target: str, seed: int, *, binary=False) -> dict:
     out_after, rep_after = run(opt.rebuilt)
     exact = bool(np.array_equal(out_before.view(np.uint32), out_after.view(np.uint32)))
     np_ok = mica.compare(out_after, expected)["passed"]
-    stats = {k: v for k, v in asdict(opt).items() if k != "rebuilt"}
+    stats = static_stats(opt)
     stats.update(_issued(rep_before, rep_after))
     passed = exact and np_ok and not errors and len(opt.rebuilt) == len(orig)
     return {
         "suite": "mica",
+        "sha256": hashlib.sha256(orig).hexdigest(),
+        "candidate_sha256": hashlib.sha256(opt.rebuilt).hexdigest(),
         "kernel": name,
         "target": target,
         "symbol": kdef.name,
@@ -103,66 +101,51 @@ def _eval_mica_case(name: str, target: str, seed: int, *, binary=False) -> dict:
 
 
 def _eval_aiter(cache_dir: Path, seed: int, *, binary=False) -> list[dict]:
-    # Track rewritten bytes per unique image path so stats are reported cleanly.
     rewrites: dict[str, dict] = {}
-    baseline_outputs: list[str] = []
 
-    def run_baseline(image: bytes, *, symbol: str, grid, args, trace):
-        rep = emulate_co(image, symbol=symbol, grid=grid, args=args, trace=trace, check_async=binary)
-        digest = hashlib.sha256(b"".join(a.tobytes() for a in args if isinstance(a, np.ndarray))).hexdigest()
-        baseline_outputs.append(digest)
-        return rep
-
-    base_res = aiter.run_suite(cache_dir=cache_dir, seed=seed, execute=run_baseline)["results"]
-
-    def run_opt(image: bytes, *, symbol: str, grid, args, trace):
+    def rewrite(image: bytes) -> bytes:
         key = hashlib.sha256(image).hexdigest()
         if key not in rewrites:
             opt = _rewrite(image, binary)
-            stats = {k: v for k, v in asdict(opt).items() if k != "rebuilt"}
-            rewrites[key] = {"rebuilt": opt.rebuilt, "stats": stats, "target": roundtrip_co(image).target}
-        entry = rewrites[key]
-        rep = emulate_co(entry["rebuilt"], symbol=symbol, grid=grid, args=args, trace=trace, check_async=binary)
-        digest = hashlib.sha256(b"".join(a.tobytes() for a in args if isinstance(a, np.ndarray))).hexdigest()
-        rep["_opt_digest"] = digest
-        rep["_opt_key"] = key
-        return rep
-
-    opt_res = aiter.run_suite(cache_dir=cache_dir, seed=seed, execute=run_opt)["results"]
+            target = roundtrip_co(image).target
+            rewrites[key] = {
+                "rebuilt": opt.rebuilt,
+                "stats": static_stats(opt),
+                "target": target,
+                "errors": _audit_errors(opt.rebuilt, target),
+                "candidate_sha256": hashlib.sha256(opt.rebuilt).hexdigest(),
+            }
+        return rewrites[key]["rebuilt"]
 
     rows = []
-    for base, opt, base_digest in zip(base_res, opt_res, baseline_outputs, strict=True):
-        rep_opt = opt["report"]
-        key = rep_opt["_opt_key"]
-        symbol = opt["symbol"]
+    for case in aiter.replay_rewrites(rewrite, cache_dir=cache_dir, seed=seed, check_async=binary):
+        key = aiter.MANIFEST["files"][case["file"]]
         entry = rewrites[key]
-        errors = _audit_errors(entry["rebuilt"], entry["target"])
-        exact = rep_opt["_opt_digest"] == base_digest
-        stats = dict(entry["stats"])
-        stats.update(_issued(base["report"], rep_opt))
-        rows.append(
-            {
-                "suite": "aiter",
-                "file": opt["file"],
-                "target": entry["target"],
-                "symbol": symbol,
-                "exact_bits": exact,
-                "numpy_passed": opt["passed"],
-                "audit_errors": errors,
-                "stats": stats,
-                "passed": base["passed"] and opt["passed"] and exact and not errors,
-            }
-        )
+        pair = case["report"]
+        stats = {**entry["stats"], **_issued(pair["before"], pair["after"])}
+        rows.append({
+            "suite": "aiter",
+            "file": case["file"],
+            "sha256": key,
+            "candidate_sha256": entry["candidate_sha256"],
+            "target": entry["target"],
+            "symbol": case["symbol"],
+            "exact_bits": pair["exact_bits"],
+            "numpy_passed": case["passed"],
+            "audit_errors": entry["errors"],
+            "stats": stats,
+            "passed": case["passed"] and pair["exact_bits"] and not entry["errors"],
+        })
     return rows
 
 
-def main() -> int:
+def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", action="store_true", help="Schedule binaries and replay both wave orders")
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--aiter-cache", type=Path, default=None)
     parser.add_argument("-o", "--output", type=Path, required=True)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     results = []
     for target in ("gfx942", "gfx950"):
@@ -178,7 +161,19 @@ def main() -> int:
         results.extend(_eval_aiter(args.aiter_cache, args.seed, binary=args.binary))
 
     passed = all(r["passed"] for r in results)
+    options = ["--seed", str(args.seed)]
+    if args.binary:
+        options.append("--binary")
+    revision = aiter.MANIFEST["revision"] if args.aiter_cache is not None else None
+    summaries = {
+        suite: summarize_runs([r for r in results if r["suite"] == suite])
+        for suite in sorted({r["suite"] for r in results})
+    }
     payload = {
+        "provenance": provenance("tools.optimize_waits_eval", options, revision),
+        "summary": summaries,
+        "hardware": "NOT_RUN",
+        "check_async": args.binary,
         "optimizer": "binary" if args.binary else "waits",
         "seed": args.seed,
         "total": len(results),
@@ -188,6 +183,11 @@ def main() -> int:
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    for suite, counts in summaries.items():
+        static = counts["static"]
+        print(f"{suite} {counts['passed']}/{counts['runs']} passed, {counts['unique_images']} images, "
+              f"instructions {static['before_instrs']} -> {static['after_instrs']}, "
+              f"waits {static['before_waits']} -> {static['after_waits']}")
     return 0 if passed else 1
 
 

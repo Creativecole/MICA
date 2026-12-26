@@ -156,25 +156,28 @@ pub fn emulate_checked_seeded(
     async_schedules: usize,
     async_seed: u64,
 ) -> Result<Report, String> {
-    if !check_async && async_schedules == 0 {
-        return emulate_with_trace(image, symbol, groups, args, buffers, config);
+    if async_schedules > 64 {
+        return Err("expected async_schedules in 0..64".into());
     }
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    let mut schedules = Vec::with_capacity(usize::from(check_async) + async_schedules);
-    if check_async {
-        schedules.push(("reverse".to_owned(), runner::ScheduleMode::Reverse));
-    }
-    for i in 0..async_schedules {
-        let seed = async_seed ^ ((i as u64).wrapping_add(1)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        schedules.push((format!("rand-{i}"), runner::ScheduleMode::Randomized(seed)));
-    }
-    let half_cpus = (cpus / 2).max(1);
+    let reverse = check_async.then_some(("reverse".to_owned(), runner::ScheduleMode::Reverse));
+    let random = (0..async_schedules).map(|i| {
+        let seed = async_seed ^ ((i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        (format!("rand-{i}"), runner::ScheduleMode::Randomized(seed))
+    });
+    let mut schedules = reverse.into_iter().chain(random);
+    let Some((first_label, first_mode)) = schedules.next() else {
+        return emulate_with_trace(image, symbol, groups, args, buffers, config);
+    };
+    // The caller's storage stays pristine until the final swap. Only the first
+    // replay overlaps the baseline, so every later run can reuse the same buffer.
     let mut baseline = buffers.to_vec();
-    let template = baseline.clone();
-    let (res_b, replays) = std::thread::scope(|s| {
-        let h_b = s.spawn(|| {
+    let mut scratch = buffers.to_vec();
+    let half_cpus = (cpus / 2).max(1);
+    let (report, first) = std::thread::scope(|scope| {
+        let forward = scope.spawn(|| {
             runner::execute(
                 image,
                 symbol,
@@ -186,28 +189,42 @@ pub fn emulate_checked_seeded(
                 half_cpus,
             )
         });
-        let mut results = Vec::with_capacity(schedules.len());
-        for (label, mode) in schedules {
-            let mut copy = template.clone();
-            let r = runner::execute(
-                image, symbol, groups, args, &mut copy, None, mode, half_cpus,
-            );
-            results.push((label, r, copy));
-        }
-        let r_b = h_b.join().expect("baseline emulator thread panicked");
-        (r_b, results)
+        let first = runner::execute(
+            image,
+            symbol,
+            groups,
+            args,
+            &mut scratch,
+            None,
+            first_mode,
+            half_cpus,
+        );
+        (forward.join(), first)
     });
-    let report = res_b?;
-    for (label, res, alt) in replays {
-        res?;
-        for (i, (a, b)) in baseline.iter().zip(alt).enumerate() {
-            if let Some(byte) = a.iter().zip(&b).position(|(x, y)| x != y) {
-                return Err(format!(
-                    "async replay differs (schedule {label}) at buffer {i} byte {byte}"
-                ));
-            }
-        }
+    let report = report.map_err(|_| "baseline emulator thread panicked")??;
+    first?;
+    compare_replay(&baseline, &scratch, &first_label)?;
+    for (label, mode) in schedules {
+        scratch.clone_from_slice(buffers);
+        runner::execute(image, symbol, groups, args, &mut scratch, None, mode, cpus)?;
+        compare_replay(&baseline, &scratch, &label)?;
     }
     buffers.swap_with_slice(&mut baseline);
     Ok(report)
+}
+
+fn compare_replay(baseline: &[Vec<u8>], replay: &[Vec<u8>], label: &str) -> Result<(), String> {
+    for (i, (a, b)) in baseline.iter().zip(replay).enumerate() {
+        if a != b {
+            let byte = a
+                .iter()
+                .zip(b)
+                .position(|(x, y)| x != y)
+                .unwrap_or(a.len().min(b.len()));
+            return Err(format!(
+                "async replay differs (schedule {label}) at buffer {i} byte {byte}"
+            ));
+        }
+    }
+    Ok(())
 }

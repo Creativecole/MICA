@@ -50,10 +50,13 @@ class CompiledKernel:
 
     def emulate(
         self, *, grid: tuple[int, int, int], args: Sequence[Any], trace: TraceConfig | bool = False,
-        check_async: bool = False,
+        check_async: bool = False, async_schedules: int = 0, async_seed: int = 0,
     ) -> dict[str, Any]:
         """Execute the emitted machine code on the CPU and return wave and memory counts."""
-        return emulate_co(self.emit_co(), symbol=self.name, grid=grid, args=args, trace=trace, check_async=check_async)
+        return emulate_co(
+            self.emit_co(), symbol=self.name, grid=grid, args=args, trace=trace,
+            check_async=check_async, async_schedules=async_schedules, async_seed=async_seed,
+        )
 
     def emit_llvm(self) -> bytes:
         """Assemble and link with an AMDGPU-enabled LLVM toolchain on PATH."""

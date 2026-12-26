@@ -169,3 +169,64 @@ def test_aiter_fixed_offset_wait_repair(path):
             assert old.split("//")[-1] == new.split("//")[-1]
     assert not [f for r in audit_code_object(fixed, target_hint="gfx950") for f in r["findings"] if f["severity"] == "Error"]
     assert verify_equivalence(fixed, optimize_binary(fixed).rebuilt)["verified"]
+
+
+def test_rewrite_reports_separate_images_and_launches():
+    from tools.rewrite_report import summarize_runs
+
+    rows = [
+        dict(sha256=key, passed=True,
+             stats={"before_instrs": 8, "after_instrs": 6, "issued_total_before": issued})
+        for key, issued in (("one", 8), ("one", 16), ("two", 32))
+    ]
+    assert summarize_runs(rows) == {
+        "unique_images": 2,
+        "runs": 3,
+        "passed": 3,
+        "static": {"before_instrs": 16, "after_instrs": 12},
+        "dynamic": {"issued_total_before": 56},
+    }
+    rows[0]["stats"]["after_instrs"] = 7
+    with pytest.raises(ValueError, match="inconsistent"):
+        summarize_runs(rows)
+
+
+def test_rewrite_benchmark_limits_replay_to_the_requested_image(tmp_path):
+    from mica import benchmark_binary, optimize_binary
+
+    cache, online = _require_aiter_source()
+    _, _, path, _ = run_aiter_kernels.TOPK_FILES[0]
+    image = run_aiter_kernels._load_image(path, cache_dir=cache, download=online)
+    # A single cached image is enough for both renormalization modes.
+    copy = tmp_path / path
+    copy.parent.mkdir(parents=True)
+    copy.write_bytes(image)
+    candidate = optimize_binary(image).rebuilt
+    report = benchmark_binary(image, candidate, aiter_case="topksoftmax", aiter_cache=tmp_path)
+    assert report["cpu_replay"]["file"] == path
+    assert report["cpu_replay"]["runs"] == 2
+    assert report["checks"]["reference"] == report["checks"]["cpu_differential"] == "PASS"
+    assert report["checks"]["hardware"] == "NOT_RUN"
+    with pytest.raises(ValueError, match="no pinned image"):
+        benchmark_binary(image, candidate, aiter_case="pa_gqa8", aiter_cache=tmp_path)
+
+
+def test_rewrite_benchmark_preserves_provenance_and_motion_counts(tmp_path):
+    from tools import bench_rewrite
+
+    cache, online = _require_aiter_source()
+    path = "hsa/gfx942/pa/pa_bf16_pertokenFp8_gqa8_2tg_4w.co"
+    image = run_aiter_kernels._load_image(path, cache_dir=cache, download=online)
+    copy = tmp_path / path
+    copy.parent.mkdir(parents=True)
+    copy.write_bytes(image)
+    out = tmp_path / "report.json"
+    assert bench_rewrite.main(["--aiter-cache", str(tmp_path), "--filter", path,
+                               "--repeat", "1", "-o", str(out)]) == 0
+    report = json.loads(out.read_text())
+    assert report["provenance"]["aiter_revision"] == MANIFEST["revision"]
+    assert len(report["provenance"]["native_sha256"]) == 64
+    assert str(tmp_path) not in json.dumps(report["provenance"])
+    row, = report["results"]
+    assert row["stats"]["cross_block_ops_moved"] >= row["net_cross_block_moves"] > 0
+    assert row["checks"]["cpu_differential"] == "NOT_RUN"

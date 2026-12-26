@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from mica import _native
-from mica.emu import emulate_co
+from mica.emu import _prepare_launch
 from mica.roundtrip import analyze_binary, optimize_binary, optimize_waits, simulate_perf
 
 
@@ -19,46 +19,80 @@ def verify_equivalence(
     candidate: bytes,
     *,
     emulate: dict[str, Any] | None = None,
+    case: str | None = None,
+    seed: int = 7,
 ) -> dict[str, Any]:
     """Independently verify ELF layout, CFG, dependency DAG, waits, and hazards.
 
     When `emulate={"symbol": ..., "grid": ..., "args": ...}` is provided, both
-    images are executed with `check_async=True` and compared bit-for-bit.
+    images run with check_async on the same private buffer snapshot. A named
+    case also checks the reference output, guard and read-only inputs. The
+    checks map records which evidence was collected. Hardware is never run here.
     """
     orig_bytes = bytes(original)
     cand_bytes = bytes(candidate)
     report = json.loads(_native.verify_binary_equivalence(orig_bytes, cand_bytes))
     report["original_sha256"] = hashlib.sha256(orig_bytes).hexdigest()
     report["candidate_sha256"] = hashlib.sha256(cand_bytes).hexdigest()
+    checks = report["checks"] = {
+        "static_equivalence": "PASS",
+        "cpu_differential": "NOT_RUN",
+        "reference": "NOT_RUN",
+        "hardware": "NOT_RUN",
+    }
+    if case is not None:
+        if emulate is not None:
+            raise ValueError("supply either case or emulate")
+        _ensure_repo_root()
+        try:
+            from tools import run_emu_diff as diff_mod
+        except ModuleNotFoundError as exc:
+            raise RuntimeError("--case requires a MICA checkout with tools/run_emu_diff.py") from exc
+        spec = diff_mod.make_case(case, report["target"], seed)
+        emulate = {
+            "symbol": spec.kernel.name,
+            "grid": spec.grid,
+            "args": (*spec.inputs, spec.output(), *spec.scalars),
+        }
     if emulate is not None:
-        import numpy as np
-
-        def _run_copy(image: bytes) -> tuple[list[bytes], dict[str, Any]]:
-            args = tuple(
-                a.copy() if isinstance(a, np.ndarray) else a for a in emulate["args"]
-            )
-            rep = emulate_co(
-                image,
-                symbol=emulate["symbol"],
-                grid=emulate["grid"],
-                args=args,
-                check_async=True,
-            )
-            snaps = [a.tobytes() for a in args if isinstance(a, np.ndarray)]
-            return snaps, rep
-
-        before_snaps, before_rep = _run_copy(orig_bytes)
-        after_snaps, after_rep = _run_copy(cand_bytes)
-        if before_snaps != after_snaps:
-            raise ValueError("CPU differential check failed: output buffer bytes differ")
-        report["cpu_differential"] = {
+        launch, _ = _prepare_launch(emulate["grid"], emulate["args"])
+        if not launch.buffers:
+            raise ValueError("CPU differential check requires at least one buffer")
+        options = {
+            "symbol": emulate["symbol"],
+            "check_async": True,
+            "async_schedules": emulate.get("async_schedules", 0),
+            "async_seed": emulate.get("async_seed", 0),
+        }
+        left, original_buffers = launch.run(orig_bytes, **options)
+        right, candidate_buffers = launch.run(cand_bytes, **options)
+        for i, (a, b) in enumerate(zip(original_buffers, candidate_buffers, strict=True)):
+            if a != b:
+                raise ValueError(f"CPU differential check failed: bytes differ in buffer {i}")
+        checks["cpu_differential"] = "PASS"
+        before, after = _dynamic_metrics(left), _dynamic_metrics(right)
+        differential = report["cpu_differential"] = {
             "passed": True,
             "exact_bits": True,
-            "before_instrs_issued": sum(before_rep["instructions"].values()),
-            "after_instrs_issued": sum(after_rep["instructions"].values()),
-            "before_waits_issued": before_rep["instructions"].get("s_waitcnt", 0),
-            "after_waits_issued": after_rep["instructions"].get("s_waitcnt", 0),
+            "buffers_compared": len(original_buffers),
+            "before_instrs_issued": before["issued_instrs"],
+            "after_instrs_issued": after["issued_instrs"],
+            "before_waits_issued": before["issued_waits"],
+            "after_waits_issued": after["issued_waits"],
+            "before": before,
+            "after": after,
         }
+        if case is not None:
+            import numpy as np
+
+            # Equality covers every byte, so one reference comparison checks both runs.
+            if tuple(original_buffers[:-1]) != launch.buffers[:-1]:
+                raise ValueError(f"{case} modified input buffers")
+            check = diff_mod.compare(np.frombuffer(original_buffers[-1], np.float32), spec.expected)
+            if not check["passed"]:
+                raise ValueError(f"{case} failed CPU reference or guard check: {check}")
+            checks["reference"] = "PASS"
+            differential.update(case=case, seed=seed, reference_passed=True, inputs_unchanged=True)
     return report
 
 
@@ -114,7 +148,9 @@ def benchmark_binary(
     """Compare static metrics, optional CPU replay counts, and optional GPU timing."""
     orig_bytes = bytes(original)
     cand_bytes = bytes(candidate)
-    equiv = verify_equivalence(orig_bytes, cand_bytes)
+    if case is not None and aiter_case is not None:
+        raise ValueError("supply either case or aiter_case")
+    equiv = verify_equivalence(orig_bytes, cand_bytes, case=case, seed=seed)
     before = analyze_binary(orig_bytes)
     after = analyze_binary(cand_bytes)
     bm, am = before["metrics"], after["metrics"]
@@ -163,55 +199,12 @@ def benchmark_binary(
         "after": after,
         "deltas": deltas,
         "perf_sim": perf_sim,
-        "cpu_replay": None,
+        "checks": dict(equiv["checks"]),
+        "cpu_replay": equiv.get("cpu_differential"),
         "hardware": {"status": "NOT_RUN"},
     }
 
-    if case is not None:
-        _ensure_repo_root()
-        try:
-            from tools import run_emu_diff as diff_mod
-        except ModuleNotFoundError as exc:
-            raise RuntimeError("--case requires a MICA repository checkout containing `tools/`") from exc
-        import numpy as np
-
-        spec = diff_mod.make_case(case, before["target"], seed)
-        out_b = spec.output()
-        out_a = spec.output()
-        in_b = tuple(a.copy() for a in spec.inputs)
-        in_a = tuple(a.copy() for a in spec.inputs)
-        rep_b = emulate_co(
-            orig_bytes,
-            symbol=spec.kernel.name,
-            grid=spec.grid,
-            args=(*in_b, out_b, *spec.scalars),
-            check_async=True,
-        )
-        rep_a = emulate_co(
-            cand_bytes,
-            symbol=spec.kernel.name,
-            grid=spec.grid,
-            args=(*in_a, out_a, *spec.scalars),
-            check_async=True,
-        )
-        for label, inputs, output in (("before", in_b, out_b), ("after", in_a, out_a)):
-            if any(x.tobytes() != y.tobytes() for x, y in zip(inputs, spec.inputs, strict=True)):
-                raise ValueError(f"{case} {label} modified input buffers")
-            check = diff_mod.compare(output, spec.expected)
-            if not check["passed"]:
-                raise ValueError(f"{case} {label} failed CPU reference or guard check: {check}")
-        exact = bool(np.array_equal(out_b.view(np.uint8), out_a.view(np.uint8)))
-        if not exact:
-            raise ValueError(f"CPU replay mismatch for case `{case}`")
-        result["cpu_replay"] = {
-            "case": case,
-            "reference_passed": True,
-            "inputs_unchanged": True,
-            "exact_bits": exact,
-            "before": _dynamic_metrics(rep_b),
-            "after": _dynamic_metrics(rep_a),
-        }
-    elif aiter_case is not None:
+    if aiter_case is not None:
         if aiter_cache is None:
             raise ValueError("--aiter-cache is required with --aiter-case")
         _ensure_repo_root()
@@ -219,44 +212,26 @@ def benchmark_binary(
             from tools import run_aiter_kernels as aiter
         except ModuleNotFoundError as exc:
             raise RuntimeError("--aiter-case requires a MICA repository checkout containing `tools/`") from exc
-        import numpy as np
-
-        dyn: dict[str, Any] = {"before": None, "after": None}
-        snaps: dict[str, list[str]] = {}
-
-        def _exec_for(label: str, image_override: bytes):
-            def _exec(image: bytes, *, symbol: str, grid, args, trace):
-                rep = emulate_co(
-                    image_override,
-                    symbol=symbol,
-                    grid=grid,
-                    args=args,
-                    trace=trace,
-                    check_async=True,
-                )
-                snaps[label] = [
-                    hashlib.sha256(a.tobytes()).hexdigest()
-                    for a in args
-                    if isinstance(a, np.ndarray)
-                ]
-                dyn[label] = _dynamic_metrics(rep)
-                return rep
-
-            return _exec
-
-        res_b = aiter.run_suite(
-            aiter_case, cache_dir=aiter_cache, seed=seed, execute=_exec_for("before", orig_bytes)
+        rows = aiter.replay_rewrites(
+            lambda _: cand_bytes, cache_dir=aiter_cache, case=aiter_case,
+            image_sha256=equiv["original_sha256"], seed=seed, check_async=True,
         )
-        res_a = aiter.run_suite(
-            aiter_case, cache_dir=aiter_cache, seed=seed, execute=_exec_for("after", cand_bytes)
-        )
-        if not res_b["passed"] or not res_a["passed"] or snaps["before"] != snaps["after"]:
+        if not all(row["passed"] and row["report"]["exact_bits"] for row in rows):
             raise ValueError(f"AITER CPU replay mismatch for `{aiter_case}`")
+
+        def totals(side: str) -> dict[str, int]:
+            metrics = [_dynamic_metrics(row["report"][side]) for row in rows]
+            return {key: sum(m[key] for m in metrics) for key in metrics[0]}
+
+        result["checks"].update(cpu_differential="PASS", reference="PASS")
         result["cpu_replay"] = {
             "aiter_case": aiter_case,
+            "runs": len(rows),
+            "file": rows[0]["file"],
+            "reference_passed": True,
             "exact_bits": True,
-            "before": dyn["before"],
-            "after": dyn["after"],
+            "before": totals("before"),
+            "after": totals("after"),
         }
 
     if gpu:
@@ -332,6 +307,7 @@ def benchmark_binary(
                 )
             b_ms = times["before"]
             a_ms = times["after"]
+            result["checks"]["hardware"] = "PASS"
             result["hardware"] = {
                 "status": "PASS",
                 "exact_bits": exact_bits,
@@ -350,6 +326,10 @@ def benchmark_binary(
             raise ValueError("--gpu requires --case or --aiter-case to supply launch arguments")
 
     return result
+
+
+def _format_checks(report: dict[str, Any]) -> str:
+    return " ".join(f"{key}={value}" for key, value in report["checks"].items())
 
 
 def _cmd_optimize(argv: list[str]) -> int:
@@ -371,6 +351,7 @@ def _cmd_optimize(argv: list[str]) -> int:
         report = {
             "verified": True,
             "target": equiv["target"],
+            "checks": equiv["checks"],
             "equivalence": equiv,
             **{k: v for k, v in opt.__dict__.items() if k != "rebuilt"},
         }
@@ -389,6 +370,7 @@ def _cmd_optimize(argv: list[str]) -> int:
             f"sunk={report['instructions_sunk']}, hoisted={report.get('load_slots_hoisted', 0)}, "
             f"nops_removed={report.get('nops_removed', 0)}, nops_shrunk={report.get('nops_shrunk', 0)}"
         )
+        print(_format_checks(report))
     return 0
 
 
@@ -400,27 +382,15 @@ def _cmd_verify_equiv(argv: list[str]) -> int:
     parser.add_argument("--equivalence", action="store_true", required=True)
     parser.add_argument("original", type=Path)
     parser.add_argument("candidate", type=Path)
-    parser.add_argument("--case", default=None, help="Also run check_async=True CPU diff on MICA case")
+    parser.add_argument("--case", default=None, help="Also run CPU replay, reference and guard checks")
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     try:
         orig_bytes = args.original.read_bytes()
         cand_bytes = args.candidate.read_bytes()
-        emu = None
-        if args.case is not None:
-            _ensure_repo_root()
-            from tools import run_emu_diff as diff_mod
-
-            target = analyze_binary(orig_bytes)["target"]
-            spec = diff_mod.make_case(args.case, target, args.seed)
-            emu = {
-                "symbol": spec.kernel.name,
-                "grid": spec.grid,
-                "args": (*spec.inputs, spec.output(), *spec.scalars),
-            }
-        report = verify_equivalence(orig_bytes, cand_bytes, emulate=emu)
-    except (OSError, ValueError) as exc:
+        report = verify_equivalence(orig_bytes, cand_bytes, case=args.case, seed=args.seed)
+    except (OSError, ValueError, RuntimeError) as exc:
         if args.json:
             print(json.dumps({"verified": False, "error": str(exc)}))
         else:
@@ -436,6 +406,7 @@ def _cmd_verify_equiv(argv: list[str]) -> int:
             f"waits {report['waits_before']} -> {report['waits_after']}, "
             f"nops {report['nops_before']} -> {report['nops_after']}"
         )
+        print(_format_checks(report))
     return 0
 
 
@@ -485,6 +456,7 @@ def _cmd_benchmark(argv: list[str]) -> int:
             f"vgpr_peak={am['pressure']['peak_live_vgprs']}, "
             f"occ={am['pressure']['estimated_waves_per_simd']}w/SIMD ({am['pressure']['occupancy_limiter']})"
         )
+        print(_format_checks(report))
     return 0
 
 

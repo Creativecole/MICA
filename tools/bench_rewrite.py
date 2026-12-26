@@ -10,6 +10,7 @@ from statistics import median
 from time import perf_counter_ns
 
 from mica import audit_code_object, optimize_binary, repair_waits, verify_equivalence
+from tools.rewrite_report import provenance, static_stats
 
 
 def measure(image: bytes, repeat: int) -> dict:
@@ -30,7 +31,10 @@ def measure(image: bytes, repeat: int) -> dict:
         verify_ms.append((end - middle) / 1e6)
     return dict(status="verified", changed=image != expected,
                 optimize_ms=median(rewrite_ms), verify_ms=median(verify_ms),
-                before_instrs=opt.before_instrs, after_instrs=opt.after_instrs)
+                before_instrs=opt.before_instrs, after_instrs=opt.after_instrs,
+                checks=report["checks"], stats=static_stats(opt),
+                net_cross_block_moves=report["cross_block_moves"],
+                candidate_sha256=report["candidate_sha256"])
 
 
 def analyze_barriers(image: bytes, target: str, repeat: int) -> dict:
@@ -99,11 +103,26 @@ def main(argv=None) -> int:
     if not rows:
         parser.error("no matching samples")
     verified = sum(row["status"] == "verified" for row in rows)
-    payload = dict(revision=manifest["revision"], repeat=args.repeat, total=len(rows),
-                   verified=verified, hardware="NOT_RUN", results=rows)
+    options = ["--repeat", str(args.repeat)]
+    if args.filter:
+        options.extend(["--filter", args.filter])
+    if args.analyze_barriers:
+        options.append("--analyze-barriers")
+    repair_counts = Counter(row["barrier_repair"]["status"] for row in rows if "barrier_repair" in row)
+    payload = {
+        "provenance": provenance("tools.bench_rewrite", options, manifest["revision"]),
+        "revision": manifest["revision"],
+        "repeat": args.repeat,
+        "total": len(rows),
+        "verified": verified,
+        "rejected": len(rows) - verified,
+        "barrier_repairs": dict(repair_counts),
+        "hardware": "NOT_RUN",
+        "results": rows,
+    }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(payload, indent=2) + "\n")
-    print(f"{verified}/{len(rows)} verified")
+    print(f"{verified}/{len(rows)} statically verified, {len(rows) - verified} rejected")
     return int(verified != len(rows))
 
 

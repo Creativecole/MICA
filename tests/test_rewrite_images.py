@@ -38,6 +38,10 @@ def test_multi_target_bundle(tmp_path, capsys):
     src.write_bytes(image)
     assert main(["optimize", str(src), "-o", str(dst), "--json"]) == 0
     report = json.loads(capsys.readouterr().out)
+    assert report["checks"] == {
+        "static_equivalence": "PASS", "cpu_differential": "NOT_RUN",
+        "reference": "NOT_RUN", "hardware": "NOT_RUN",
+    }
     assert report["equivalence"]["kernels_checked"] == 2
     assert report["target"] == "gfx942,gfx950"
     result = dst.read_bytes()

@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import struct
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from urllib.request import urlopen
@@ -13,7 +14,7 @@ from urllib.request import urlopen
 import numpy as np
 
 from mica import roundtrip_co
-from mica.emu import TraceConfig, bf16_bits, emulate_co, fp8_bits
+from mica.emu import TraceConfig, _prepare_launch, bf16_bits, emulate_co, fp8_bits
 from tools import run_aiter_gemm
 
 MANIFEST = json.loads(Path(__file__).with_name("aiter_samples.json").read_text())
@@ -102,9 +103,14 @@ def _err_metrics(actual: np.ndarray, expected: np.ndarray, *, atol: float, rtol:
     )
 
 
-def run_a16w8gemm(cache_dir: Path | None, download: bool, seed: int, execute=emulate_co) -> list[dict]:
+def run_a16w8gemm(
+    cache_dir: Path | None, download: bool, seed: int, execute=emulate_co,
+    *, image_sha256: str | None = None,
+) -> list[dict]:
     results = []
     for rel_path in sorted(run_aiter_gemm.CASES):
+        if image_sha256 is not None and MANIFEST["files"][rel_path] != image_sha256:
+            continue
         image = _load_image(rel_path, cache_dir=cache_dir, download=download)
         res = run_aiter_gemm.run(image, seed, file=rel_path, execute=execute)
         res["family"] = "a16w8gemm"
@@ -572,23 +578,30 @@ def run_suite(
     seed: int = 7,
     trace: bool = False,
     execute=emulate_co,
+    image_sha256: str | None = None,
 ) -> dict:
+    def selected(path: str) -> bool:
+        return image_sha256 is None or MANIFEST["files"][path] == image_sha256
+
+    single_image = {
+        "mhc_seam_gates": (MHC_FILE, run_mhc_seam_gates),
+        "fmha_bwd_odo": (ODO_FILE, run_fmha_bwd_odo),
+        "fmha_bwd_dq_shuffle": (DQ_SHUFFLE_FILE, run_fmha_bwd_dq_shuffle),
+    }
     cases = ALL_CASES if case == "all" else (case,)
     results: list[dict] = []
     for name in cases:
         if name == "a16w8gemm":
-            results.extend(run_a16w8gemm(cache_dir, download, seed, execute))
-        elif name == "mhc_seam_gates":
-            image = _load_image(MHC_FILE, cache_dir=cache_dir, download=download)
-            results.append(run_mhc_seam_gates(image, seed, trace=trace, execute=execute))
-        elif name == "fmha_bwd_odo":
-            image = _load_image(ODO_FILE, cache_dir=cache_dir, download=download)
-            results.append(run_fmha_bwd_odo(image, seed, trace=trace, execute=execute))
-        elif name == "fmha_bwd_dq_shuffle":
-            image = _load_image(DQ_SHUFFLE_FILE, cache_dir=cache_dir, download=download)
-            results.append(run_fmha_bwd_dq_shuffle(image, seed, trace=trace, execute=execute))
+            results.extend(run_a16w8gemm(cache_dir, download, seed, execute, image_sha256=image_sha256))
+        elif name in single_image:
+            path, run = single_image[name]
+            if selected(path):
+                image = _load_image(path, cache_dir=cache_dir, download=download)
+                results.append(run(image, seed, trace=trace, execute=execute))
         elif name == "topksoftmax":
             for target, dtype, rel_path, symbol in TOPK_FILES:
+                if not selected(rel_path):
+                    continue
                 image = _load_image(rel_path, cache_dir=cache_dir, download=download)
                 for renorm in (0, 1):
                     results.append(
@@ -605,6 +618,8 @@ def run_suite(
                     )
         elif name == "pa_gqa8":
             for target, dtype, rel_path, symbol in PA_FILES:
+                if not selected(rel_path):
+                    continue
                 image = _load_image(rel_path, cache_dir=cache_dir, download=download)
                 results.append(
                     run_pa_gqa8(
@@ -620,6 +635,8 @@ def run_suite(
                 )
         else:
             raise ValueError(f"unknown case {name}")
+    if not results:
+        raise ValueError(f"no pinned image matches AITER case {case!r}")
     unique_files = sorted({r["file"] for r in results})
     passed = all(r["passed"] for r in results)
     return dict(
@@ -629,6 +646,45 @@ def run_suite(
         families=sorted({r["family"] for r in results}),
         results=results,
     )
+
+
+def replay_rewrites(
+    rewrite: Callable[[bytes], bytes], *, cache_dir: Path, seed: int, check_async: bool,
+    case: str = "all", image_sha256: str | None = None,
+) -> list[dict]:
+    """Run both images on each launch snapshot, including every variant of a shared file."""
+    def run(transform):
+        def execute(image: bytes, *, symbol: str, grid, args, trace):
+            launch, views = _prepare_launch(grid, args)
+            if not views:
+                raise ValueError("AITER replay requires at least one buffer")
+            report, updated = launch.run(transform(image), symbol=symbol, trace=trace, check_async=check_async)
+            for view, data in zip(views, updated, strict=True):
+                view[:] = data
+            # Fingerprint each buffer separately so boundaries and identical aliases matter.
+            report["_snapshot"] = (
+                symbol, launch.grid, launch.packed,
+                tuple(hashlib.sha256(b).digest() for b in launch.buffers),
+                tuple(hashlib.sha256(b).digest() for b in updated),
+            )
+            return report
+
+        return run_suite(case, cache_dir=cache_dir, seed=seed, execute=execute, image_sha256=image_sha256)
+
+    before, after = run(lambda image: image), run(rewrite)
+    rows = []
+    for original, candidate in zip(before["results"], after["results"], strict=True):
+        if original["file"] != candidate["file"]:
+            raise ValueError("AITER replay changed image order")
+        left, right = original["report"], candidate["report"]
+        exact = left.pop("_snapshot") == right.pop("_snapshot")
+        rows.append({
+            "file": original["file"],
+            "symbol": original["symbol"],
+            "passed": original["passed"] and candidate["passed"],
+            "report": {"before": left, "after": right, "exact_bits": exact},
+        })
+    return rows
 
 
 def main() -> int:

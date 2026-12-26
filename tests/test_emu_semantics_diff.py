@@ -390,3 +390,21 @@ def test_randomized_async_replay_catches_racy_multi_wave_kernel(tmp_path: Path) 
             co, symbol="racy_wg", grid=(1, 1, 1), args=(inp, out, 64),
             check_async=True, async_schedules=6, async_seed=42,
         )
+    assert not out.any()
+
+
+@pytest.mark.parametrize("check_async", [False, True])
+def test_compiled_kernel_seeded_replay_and_limits(check_async):
+    kernel = mica_compile(build_vadd(target="gfx942"))
+    x = np.arange(64, dtype=np.float32)
+    y = x + 3
+    z = np.zeros_like(x)
+    args = (x, y, z, x.size)
+    kernel.emulate(grid=vadd_grid(x.size), args=args, check_async=check_async,
+                   async_schedules=64, async_seed=2**64 - 1)
+    np.testing.assert_array_equal(z, x + y)
+    for key, bad in (("async_schedules", 65), ("async_schedules", -1),
+                     ("async_schedules", 0.5), ("async_seed", True),
+                     ("async_seed", 2**64), ("async_seed", 1.0)):
+        with pytest.raises(ValueError, match=key):
+            kernel.emulate(grid=vadd_grid(x.size), args=args, **{key: bad})

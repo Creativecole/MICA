@@ -23,22 +23,48 @@ class TraceConfig:
     group_z: int = 0
 
 
-def emulate_co(
-    image: bytes, *, symbol: str, grid: tuple[int, int, int], args: Sequence[Any],
-    trace: TraceConfig | bool = False, check_async: bool = False,
-    async_schedules: int = 0, async_seed: int = 0,
-) -> dict[str, Any]:
-    """Execute an X, XY or XYZ grid with writable contiguous buffers and raw u32 scalars.
+def _bounded_int(value: int, upper: int, name: str) -> int:
+    if not isinstance(value, bool):
+        try:
+            n = operator.index(value)
+        except TypeError:
+            pass
+        else:
+            if 0 <= n <= upper:
+                return n
+    raise ValueError(f"expected {name} as an integer in 0..{upper}")
 
-    Buffer writes are committed only after successful execution. Identical views
-    share device storage. Partially overlapping views are unsupported.
-    check_async replays in reverse workgroup and wave order with delayed stores.
-    async_schedules adds seeded randomized wave-interleaving schedules (0..64).
-    """
-    if isinstance(async_schedules, bool) or not 0 <= async_schedules <= 64:
-        raise ValueError("expected async_schedules in 0..64")
-    if isinstance(async_seed, bool) or not 0 <= async_seed < 2**64:
-        raise ValueError("expected async_seed as u64")
+
+@dataclass(frozen=True)
+class _Launch:
+    """One immutable input snapshot, shared by all executions of a differential check."""
+
+    grid: tuple[int, int, int]
+    packed: tuple[tuple[bool, int], ...]
+    buffers: tuple[bytes, ...]
+
+    def run(
+        self, image: bytes, *, symbol: str, trace: TraceConfig | bool = False,
+        check_async: bool = False, async_schedules: int = 0, async_seed: int = 0,
+    ) -> tuple[dict[str, Any], list[bytes]]:
+        if trace is True:
+            trace = TraceConfig()
+        config = None if trace is False else json.dumps(asdict(trace))
+        report, updated = _native.emulate_co(
+            image, symbol, self.grid, self.packed, self.buffers, config, check_async,
+            _bounded_int(async_schedules, 64, "async_schedules"),
+            _bounded_int(async_seed, 2**64 - 1, "async_seed"),
+        )
+        if len(updated) != len(self.buffers) or any(
+            len(a) != len(b) for a, b in zip(self.buffers, updated, strict=True)
+        ):
+            raise ValueError("emulator returned an unexpected buffer layout")
+        return json.loads(report), updated
+
+
+def _prepare_launch(
+    grid: tuple[int, int, int], args: Sequence[Any],
+) -> tuple[_Launch, list[memoryview]]:
     groups, y, z = map(operator.index, grid)
     if not 0 < groups < 2**32 or not 0 < y <= 65535 or not 0 < z <= 65535:
         raise ValueError("expected grid (positive u32, 1..65535, 1..65535)")
@@ -74,23 +100,30 @@ def emulate_co(
                 raise ValueError("expected raw u32/i32 scalar")
             packed.append((False, value & 0xFFFF_FFFF))
 
-    if trace is True:
-        trace = TraceConfig()
-    config = None if trace is False else json.dumps(asdict(trace))
-    report, updated = _native.emulate_co(
-        image,
-        symbol,
-        (groups, y, z),
-        packed,
-        [bytes(b) for b in buffers],
-        config,
-        check_async,
-        async_schedules,
-        async_seed,
+    launch = _Launch((groups, y, z), tuple(packed), tuple(bytes(b) for b in buffers))
+    return launch, buffers
+
+
+def emulate_co(
+    image: bytes, *, symbol: str, grid: tuple[int, int, int], args: Sequence[Any],
+    trace: TraceConfig | bool = False, check_async: bool = False,
+    async_schedules: int = 0, async_seed: int = 0,
+) -> dict[str, Any]:
+    """Execute an X, XY or XYZ grid with writable contiguous buffers and raw u32 scalars.
+
+    Buffer writes are committed only after successful execution. Identical views
+    share device storage. Partially overlapping views are unsupported.
+    check_async replays in reverse workgroup and wave order with delayed stores.
+    async_schedules adds seeded randomized wave-interleaving schedules (0..64).
+    """
+    launch, buffers = _prepare_launch(grid, args)
+    report, updated = launch.run(
+        image, symbol=symbol, trace=trace, check_async=check_async,
+        async_schedules=async_schedules, async_seed=async_seed,
     )
     for view, data in zip(buffers, updated, strict=True):
         view[:] = data
-    return json.loads(report)
+    return report
 
 
 def bf16_bits(values: Any) -> Any:

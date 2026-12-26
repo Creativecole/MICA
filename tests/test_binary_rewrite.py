@@ -474,6 +474,10 @@ def test_verify_equivalence_cli_with_case_and_gpu_benchmark_path(tmp_path, monke
     assert main(["verify", "--equivalence", str(orig_p), str(opt_p), "--case", "vadd", "--json"]) == 0
     rep = json.loads(capsys.readouterr().out)
     assert rep["verified"] and rep["cpu_differential"]["exact_bits"] is True
+    assert rep["checks"] == {
+        "static_equivalence": "PASS", "cpu_differential": "PASS",
+        "reference": "PASS", "hardware": "NOT_RUN",
+    }
 
     import struct
     from tools import run_emu_diff as diff_mod
@@ -722,3 +726,90 @@ def test_repair_restores_gemm_dma_and_async_replay(target):
     emulate_co(fixed, symbol=kernel.name, grid=gemm_v2_grid(m, n, k), check_async=True,
                args=(bf16_bits(a), bf16_bits(b), out, m, n, k // 32, 2 * k))
     np.testing.assert_array_equal(out, a @ b.T)
+
+
+_MASKED_ARM = """s_load_dwordx2 s[4:5], s[0:1], 0x0
+v_lshlrev_b32 v1, 2, v0
+v_mov_b32 v2, 3
+s_waitcnt lgkmcnt(0)
+s_cmp_eq_u32 0, 0
+v_mov_b32 v2, 7
+s_cbranch_scc1 .L28
+v_add_u32 v2, 1, v2
+s_branch .L34
+.L28:
+s_mov_b64 exec, 1
+v_mov_b32 v2, 9
+s_mov_b64 exec, -1
+.L34:
+global_store_dword v1, v2, s[4:5]
+s_waitcnt vmcnt(0)
+s_endpgm"""
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+@pytest.mark.parametrize("masked", [True, False])
+def test_branch_sink_observes_the_original_exec_lanes(target, masked):
+    from mica import optimize_binary, verify_equivalence
+
+    template = compile(build_vadd(target=target, wgsize=64)).emit_co()
+    body = _MASKED_ARM if masked else _MASKED_ARM.replace("s_mov_b64 exec, 1\n", "").replace(".L34", ".L30")
+    original = _splice_text(template, body, target)
+    opt = optimize_binary(original)
+    report = verify_equivalence(original, opt.rebuilt)
+    assert opt.cross_block_ops_moved == report["cross_block_moves"] == int(not masked)
+    for image in (original, opt.rebuilt):
+        dst = np.zeros(64, np.uint32)
+        emulate_co(image, symbol="vadd_f32", grid=(1, 1, 1),
+                   args=(dst, dst, dst, 64), check_async=True)
+        assert dst.tolist() == ([9] + [7] * 63 if masked else [9] * 64)
+
+    # Challenge the checker with a hand-written move even when the scheduler refuses it.
+    if masked:
+        moved = body.replace("v_mov_b32 v2, 7\n", "").replace(
+            "v_add_u32 v2", "v_mov_b32 v2, 7\nv_add_u32 v2"
+        )
+        with pytest.raises(ValueError, match="illegal cross-block"):
+            verify_equivalence(original, _splice_text(template, moved, target))
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_differential_uses_private_snapshots_of_every_distinct_span(target, monkeypatch):
+    from mica import _native, verify_equivalence
+
+    image = compile(build_vadd(target=target)).emit_co()
+    a = np.arange(64, dtype=np.float32)
+    out = bytearray(a.nbytes)
+    spec = dict(symbol="vadd_f32", grid=vadd_grid(a.size),
+                args=(a, memoryview(a), memoryview(out), a.size), async_schedules=1)
+    original = a.copy()
+    report = verify_equivalence(image, image, emulate=spec)
+    assert report["checks"] == {
+        "static_equivalence": "PASS", "cpu_differential": "PASS",
+        "reference": "NOT_RUN", "hardware": "NOT_RUN",
+    }
+    assert report["cpu_differential"]["buffers_compared"] == 2
+    assert not any(out)
+    np.testing.assert_array_equal(a, original)
+    with pytest.raises(ValueError, match="partially overlapping"):
+        verify_equivalence(image, image, emulate={**spec, "args": (a, a[1:], out, a.size)})
+    with pytest.raises(ValueError, match="at least one buffer"):
+        verify_equivalence(image, image, emulate={**spec, "args": (1,)})
+
+    # Inject a difference after static verification, exclusively in bytearray storage.
+    run = _native.emulate_co
+    calls = 0
+
+    def perturb(*args):
+        nonlocal calls
+        meta, updated = run(*args)
+        calls += 1
+        if calls == 2:
+            updated[-1] = bytes([updated[-1][0] ^ 1]) + updated[-1][1:]
+        return meta, updated
+
+    monkeypatch.setattr(_native, "emulate_co", perturb)
+    with pytest.raises(ValueError, match="differ.*buffer 1"):
+        verify_equivalence(image, image, emulate=spec)
+    assert not any(out)
+    np.testing.assert_array_equal(a, original)
