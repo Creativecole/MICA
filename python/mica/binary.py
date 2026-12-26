@@ -12,6 +12,7 @@ from typing import Any
 from mica import _native
 from mica.emu import _prepare_launch
 from mica.roundtrip import (
+    DEFAULT_PERF_LOOP_ITERS,
     analyze_binary,
     optimize_binary,
     optimize_waits,
@@ -151,7 +152,7 @@ def benchmark_binary(
     seed: int = 7,
     gpu: bool = False,
     include_timeline: bool = False,
-    timeline_loop_iters: int = 4,
+    timeline_loop_iters: int = DEFAULT_PERF_LOOP_ITERS,
     timeline_max_events: int = 4000,
 ) -> dict[str, Any]:
     """Compare static metrics, optional CPU replay counts, and optional GPU timing."""
@@ -187,8 +188,20 @@ def benchmark_binary(
         "estimated_waves_per_simd": ap["estimated_waves_per_simd"] - bp["estimated_waves_per_simd"],
     }
 
-    perf_before = simulate_perf(orig_bytes)
-    perf_after = simulate_perf(cand_bytes)
+    timeline = None
+    if include_timeline:
+        timeline = {
+            side: simulate_perf_timeline(
+                image, loop_iters=timeline_loop_iters, max_events=timeline_max_events
+            )
+            for side, image in (("before", orig_bytes), ("after", cand_bytes))
+        }
+        # The event cap limits recording only. Each summary covers the full simulation.
+        perf_before = timeline["before"]["summary"]
+        perf_after = timeline["after"]["summary"]
+    else:
+        perf_before = simulate_perf(orig_bytes)
+        perf_after = simulate_perf(cand_bytes)
     bc, ac = perf_before["total_cycles"], perf_after["total_cycles"]
     perf_sim = {
         "calibrated_on_silicon": False,
@@ -212,15 +225,8 @@ def benchmark_binary(
         "cpu_replay": equiv.get("cpu_differential"),
         "hardware": {"status": "NOT_RUN"},
     }
-    if include_timeline:
-        result["perf_timeline"] = {
-            "before": simulate_perf_timeline(
-                orig_bytes, loop_iters=timeline_loop_iters, max_events=timeline_max_events
-            ),
-            "after": simulate_perf_timeline(
-                cand_bytes, loop_iters=timeline_loop_iters, max_events=timeline_max_events
-            ),
-        }
+    if timeline is not None:
+        result["perf_timeline"] = timeline
 
     if aiter_case is not None:
         if aiter_cache is None:

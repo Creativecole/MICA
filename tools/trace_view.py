@@ -13,13 +13,15 @@ def build_pipeline_capture(
     after_co: bytes | None = None,
     *,
     label: str = "kernel",
-    loop_iters: int = 4,
+    loop_iters: int | None = None,
     waves: int | None = None,
     max_events: int = 4000,
 ) -> dict[str, Any]:
     """Simulate one binary (or before/after rewrite pair) into a trace_view pipeline capture."""
-    from mica.roundtrip import simulate_perf_timeline
+    from mica.roundtrip import DEFAULT_PERF_LOOP_ITERS, simulate_perf_timeline
 
+    if loop_iters is None:
+        loop_iters = DEFAULT_PERF_LOOP_ITERS
     before = simulate_perf_timeline(before_co, loop_iters=loop_iters, waves=waves, max_events=max_events)
     after = (
         simulate_perf_timeline(after_co, loop_iters=loop_iters, waves=waves, max_events=max_events)
@@ -48,7 +50,7 @@ def render_pipeline(
     after_co: bytes | None = None,
     *,
     label: str = "kernel",
-    loop_iters: int = 4,
+    loop_iters: int | None = None,
     waves: int | None = None,
     max_events: int = 4000,
 ) -> str:
@@ -110,7 +112,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Simulate 1 or 2 AMDGPU .co binaries (before [after]) into a pipeline bubble view",
     )
     parser.add_argument("--label", default=None, help="Capture label in --pipeline mode")
-    parser.add_argument("--loop-iters", type=int, default=4)
+    parser.add_argument("--loop-iters", type=int)
     parser.add_argument("--waves", type=int, default=None)
     parser.add_argument("--max-events", type=int, default=4000)
     parser.add_argument("-o", type=Path, required=True)

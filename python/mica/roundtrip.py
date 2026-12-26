@@ -11,6 +11,8 @@ from pathlib import Path
 
 from mica import _native
 
+DEFAULT_PERF_LOOP_ITERS = 8
+
 
 @dataclass(frozen=True)
 class RoundtripResult:
@@ -174,7 +176,9 @@ def analyze_binary(image: bytes) -> dict:
     return json.loads(_native.analyze_binary(bytes(image)))
 
 
-def simulate_perf(image: bytes, *, loop_iters: int = 8, waves: int | None = None) -> dict:
+def simulate_perf(
+    image: bytes, *, loop_iters: int = DEFAULT_PERF_LOOP_ITERS, waves: int | None = None
+) -> dict:
     """Simulate uncalibrated multi-wavefront SIMD cycles and stall breakdown."""
     return json.loads(_native.simulate_perf(bytes(image), loop_iters, waves))
 
@@ -182,7 +186,7 @@ def simulate_perf(image: bytes, *, loop_iters: int = 8, waves: int | None = None
 def simulate_perf_timeline(
     image: bytes,
     *,
-    loop_iters: int = 4,
+    loop_iters: int = DEFAULT_PERF_LOOP_ITERS,
     waves: int | None = None,
     max_events: int = 4000,
 ) -> dict:

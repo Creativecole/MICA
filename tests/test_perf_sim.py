@@ -311,15 +311,21 @@ def test_perf_timeline_and_benchmark_timeline_json(tmp_path: Path, target: str) 
     assert capped["truncated"] is True
     assert len(capped["issues"]) == 10
 
-    bench = benchmark_binary(orig, opt.rebuilt, include_timeline=True, timeline_loop_iters=2)
-    assert "perf_timeline" in bench
-    assert bench["perf_timeline"]["before"]["issues"]
-    assert bench["perf_timeline"]["after"]["issues"]
+    bench = benchmark_binary(
+        orig, opt.rebuilt, include_timeline=True, timeline_loop_iters=2, timeline_max_events=10
+    )
+    for side, image in (("before", orig), ("after", opt.rebuilt)):
+        timeline = bench["perf_timeline"][side]
+        assert timeline["truncated"] and len(timeline["issues"]) == 10
+        assert timeline["summary"] == bench["perf_sim"][side] == simulate_perf(image, loop_iters=2)
 
     orig_p, opt_p, out_json = tmp_path / "orig.co", tmp_path / "opt.co", tmp_path / "bench_tl.json"
     orig_p.write_bytes(orig)
     opt_p.write_bytes(opt.rebuilt)
     assert binary_main(["benchmark", str(orig_p), str(opt_p), "--timeline-json", str(out_json), "--json"]) == 0
     saved = json.loads(out_json.read_text(encoding="utf-8"))
-    assert saved["perf_timeline"]["before"]["summary"]["target"] == target
-    assert saved["perf_timeline"]["after"]["summary"]["target"] == target
+    for side, image in (("before", orig), ("after", opt.rebuilt)):
+        summary = saved["perf_timeline"][side]["summary"]
+        assert summary["target"] == target
+        assert summary == saved["perf_sim"][side] == simulate_perf(image)
+        assert summary["total_cycles"] == saved["perf_sim"][f"{side}_cycles"]

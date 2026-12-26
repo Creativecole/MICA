@@ -72,6 +72,7 @@ def test_viewer_pipeline_before_after_and_cli(tmp_path):
     assert captures[0]["kind"] == "pipeline"
     assert captures[0]["pipeline"]["before"]["issues"]
     assert captures[0]["pipeline"]["after"]["issues"]
+    assert captures[0]["pipeline"]["before"]["summary"]["loop_iters"] == 2
 
     # 2. Rendering directly from `benchmark_binary(..., include_timeline=True)` JSON report.
     bench_p = tmp_path / "bench.json"
@@ -81,6 +82,8 @@ def test_viewer_pipeline_before_after_and_cli(tmp_path):
     assert caps2[0]["kind"] == "pipeline"
     assert caps2[0]["pipeline"]["before"]["summary"]["target"] == "gfx942"
     assert caps2[0]["pipeline"]["after"]["summary"]["target"] == "gfx942"
+    direct = trace_view.build_pipeline_capture(orig, opt)
+    assert direct["pipeline"] == caps2[0]["pipeline"]
 
 
 def test_compat_batch_preserves_failures(tmp_path):
