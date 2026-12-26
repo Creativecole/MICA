@@ -14,6 +14,7 @@ import torch
 from torch import Tensor
 
 from inference_bench.linear import linear
+from inference_bench.mxfp4 import mxfp4_linear
 from inference_bench.paged import paged_attention
 from kernels.flash_attention import (
     FlashAttnMfmaConfig,
@@ -272,4 +273,4 @@ def _fake_swiglu(gate: Tensor, up: Tensor) -> Tensor:
     return gate.new_empty(gate.shape, dtype=torch.float32)
 
 
-__all__ = ["flash_attention", "linear", "paged_attention", "rmsnorm", "swiglu"]
+__all__ = ["flash_attention", "linear", "mxfp4_linear", "paged_attention", "rmsnorm", "swiglu"]

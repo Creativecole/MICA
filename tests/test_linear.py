@@ -170,7 +170,17 @@ def test_torch_compile_fullgraph_transformer_block():
 
 
 def _check_inference_op(op, args):
-    torch.library.opcheck(op, args)
+    if args[0].dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
+        # PyTorch schema_check_mode calls allclose on FP8 inputs, unsupported
+        # on CPU. Compare their storage exactly across the compiled call.
+        before = [x.view(torch.uint8).clone() for x in args[:2]]
+        torch.library.opcheck(op, args, test_utils=("test_faketensor", "test_aot_dispatch_dynamic"))
+        compiled = torch.compile(op, backend="eager", fullgraph=True)
+        torch.testing.assert_close(compiled(*args), op(*args))
+        for x, snapshot in zip(args[:2], before, strict=True):
+            assert torch.equal(x.view(torch.uint8), snapshot)
+    else:
+        torch.library.opcheck(op, args)
     if target := os.environ.get("MICA_GPU"):
         assert torch.version.hip and torch.cuda.is_available()
         assert torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] == target
@@ -212,3 +222,38 @@ def test_paged_attention_auto_long_sequence():
     out = paged_attention(q, k, v, torch.arange(32, dtype=torch.int32)[None],
                           torch.tensor([512], dtype=torch.int32), scale=0.0)
     torch.testing.assert_close(out, torch.full_like(q, 255.5))
+
+
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fnuz, torch.float8_e4m3fn])
+def test_fp8_v5_linear(dtype):
+    from inference_bench.linear import linear
+
+    g = torch.Generator().manual_seed(27)
+    a, b = [torch.randint(-5, 6, (rows, 67), generator=g).float().to(dtype) for rows in (17, 32)]
+    expected = a.float() @ b.float().T
+    torch.testing.assert_close(linear(a, b, "v5_fp8"), expected, rtol=0, atol=0)
+    target = "gfx942" if dtype == torch.float8_e4m3fnuz else "gfx950"
+    if os.environ.get("MICA_GPU", target) == target:
+        _check_inference_op(linear, (a, b, "v5_fp8"))
+    with pytest.raises(ValueError, match="E4M3"):
+        linear(a.float(), b.float(), "v5_fp8")
+
+
+def test_mxfp4_projection():
+    from inference_bench.ops import mxfp4_linear
+
+    x = torch.full((128, 3), 0x22, dtype=torch.uint8).T
+    w = torch.full((5, 128), 0x22, dtype=torch.uint8)
+    sx = torch.full((3, 8), 127, dtype=torch.uint8)
+    sw = torch.full((5, 8), 126, dtype=torch.uint8)
+    sx[1, 4:] = 128
+    expected = torch.tensor([128., 192., 128.])[:, None].expand(-1, 5)
+    torch.testing.assert_close(mxfp4_linear(x, w, sx, sw), expected)
+    if os.environ.get("MICA_GPU", "gfx950") == "gfx950":
+        _check_inference_op(mxfp4_linear, (x, w, sx, sw))
+    compiled = torch.compile(mxfp4_linear, backend="eager", fullgraph=True)
+    torch.testing.assert_close(compiled(x, w, sx, sw), expected)
+    with pytest.raises(ValueError, match="scale"):
+        mxfp4_linear(x, w, sx[:, :-1], sw)
+    with pytest.raises(ValueError, match="128"):
+        mxfp4_linear(x[:, :-1], w[:, :-1], sx, sw)

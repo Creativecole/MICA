@@ -15,7 +15,10 @@ from mica import compile
 from mica.emu import emulate_co
 from mica.runtime import HipModule, pack_kernargs
 
+_FP8_TARGETS = {torch.float8_e4m3fnuz: "gfx942", torch.float8_e4m3fn: "gfx950"}
+
 _V5_CONFIGS = {
+    "v5_fp8": lambda arch: GemmV5Config(tile_m=64, tile_n=64, input_dtype="fp8", target=arch),
     "v5_32": lambda arch: GemmV5Config(tile_m=32, tile_n=128, tile_k=64, waves_m=2, waves_n=2, target=arch),
     "v5_64": lambda arch: GemmV5Config(tile_m=64, tile_n=128, tile_k=64, waves_m=2, waves_n=2, target=arch),
     "v5": lambda arch: GemmV5Config(tile_m=128, tile_n=128, tile_k=64, waves_m=2, waves_n=2, target=arch),
@@ -49,13 +52,13 @@ def _check_contract(x: Tensor, w: Tensor, kind: str) -> None:
         raise ValueError("expected nonempty [M,K] and [N,K]")
     if x.device != w.device or x.dtype != w.dtype or x.requires_grad or w.requires_grad:
         raise ValueError("inference tensors must share device and dtype")
-    if x.dtype not in (torch.float32, torch.bfloat16):
+    if kind == "v5_fp8":
+        if x.dtype not in _FP8_TARGETS:
+            raise ValueError("v5_fp8 requires E4M3 inputs")
+    elif kind not in ("auto", *BUILDERS) or x.dtype not in (torch.float32, torch.bfloat16):
         raise ValueError("expected a known kernel and FP32 or BF16 tensors")
-    if kind != "auto":
-        if kind not in BUILDERS:
-            raise ValueError("expected a known kernel and FP32 or BF16 tensors")
-        if kind not in ("decode", "v1") and x.dtype != torch.bfloat16:
-            raise ValueError("MFMA kernels require BF16 inputs")
+    elif kind not in ("auto", "decode", "v1") and x.dtype != torch.bfloat16:
+        raise ValueError("MFMA kernels require BF16 inputs")
     torch._check(x.shape[1] == w.shape[1], lambda: "expected nonempty [M,K] and [N,K]")
     torch._check(x.shape[0] >= 1, lambda: "expected nonempty [M,K] and [N,K]")
     torch._check(x.shape[1] >= 1, lambda: "expected nonempty [M,K] and [N,K]")
@@ -65,17 +68,12 @@ def _check_contract(x: Tensor, w: Tensor, kind: str) -> None:
 def select(x, w, kind):
     if x.ndim != 2 or w.ndim != 2 or x.shape[1] != w.shape[1] or min(*x.shape, w.shape[0]) < 1:
         raise ValueError("expected nonempty [M,K] and [N,K]")
-    if x.device != w.device or x.dtype != w.dtype or x.requires_grad or w.requires_grad:
-        raise ValueError("inference tensors must share device and dtype")
+    _check_contract(x, w, kind)
     if kind == "auto":
         if x.dtype == torch.float32:
             kind = "decode" if x.shape[0] <= 16 else "v1"
         else:
             kind = "decode" if x.shape[0] <= 16 else "v2" if x.shape[0] <= 64 else "v3"
-    if kind not in BUILDERS or x.dtype not in (torch.float32, torch.bfloat16):
-        raise ValueError("expected a known kernel and FP32 or BF16 tensors")
-    if kind not in ("decode", "v1") and x.dtype != torch.bfloat16:
-        raise ValueError("MFMA kernels require BF16 inputs")
     return kind
 
 
@@ -90,7 +88,10 @@ def prepare(x, w, kind):
         cfg = _V5_CONFIGS[kind]("gfx942")
         m, n, k = m + (-m) % cfg.tile_m, n + (-n) % cfg.tile_n, k + (-k) % cfg.tile_k
         grid = gemm_v5_grid(m, n, k, cfg)
-        scalars = (m, n, k // cfg.tile_k, k * 2)
+        steps = k // cfg.tile_k
+        scalars = (m, n, steps, steps * cfg.row_bytes)
+        if kind == "v5_fp8":
+            x, w = x.view(torch.uint8), w.view(torch.uint8)
 
         def expand(t, rows):
             return t if t.shape == (rows, k) else pad(t, (0, k - t.shape[1], 0, rows - t.shape[0]))
@@ -121,12 +122,14 @@ def linear(x: Tensor, w: Tensor, kind: str = "auto") -> Tensor:
             raise RuntimeError("ROCm PyTorch is required")
         with torch.cuda.device(x.device):
             arch = torch.cuda.get_device_properties(x.device).gcnArchName.split(":")[0]
+            if kind == "v5_fp8" and arch != _FP8_TARGETS[x.dtype]:
+                raise ValueError(f"{x.dtype} encoding does not match {arch}")
             specs = binary(kind, arch)[3]
             values = dict(zip((s["name"] for s in specs), (*tensors, *scalars), strict=True))
             stream = torch.cuda.current_stream()
             module(kind, arch, x.device).launch(grid, pack_kernargs(specs, values), stream=stream.cuda_stream)
     else:
-        image, name, _, _ = binary(kind, "gfx942")
+        image, name, _, _ = binary(kind, _FP8_TARGETS.get(x.dtype, "gfx942"))
         arrays = [t.view(torch.int16).numpy() if t.dtype == torch.bfloat16 else t.numpy() for t in tensors]
         emulate_co(image, symbol=name, grid=grid, args=(*arrays, *scalars))
     return out[: x.shape[0], : w.shape[0]].contiguous()
