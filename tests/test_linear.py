@@ -239,6 +239,37 @@ def test_fp8_v5_linear(dtype):
         linear(a.float(), b.float(), "v5_fp8")
 
 
+def test_grouped_linear_and_moe():
+    from inference_bench.ops import grouped_linear, moe
+
+    g = torch.Generator().manual_seed(18)
+
+    def tensor(*shape):
+        return (torch.randn(shape, generator=g) * 0.25).bfloat16()
+
+    x, gate_up, down = tensor(5, 17), tensor(4, 26, 17), tensor(4, 17, 13)
+    logits = torch.tensor([[1., 1., 1., -3.], [0., 2., 0., 1.], [3., 1., 2., 0.],
+                           [0., 3., 1., 2.], [1., 1., 1., 1.]])
+    ids = logits.argsort(descending=True, stable=True)[:, :2]
+    weights = logits.gather(1, ids).softmax(1)
+    ref = torch.stack([w.float() @ a.float() for a, w in zip(x, gate_up[ids[:, 0]])])
+    torch.testing.assert_close(grouped_linear(x, gate_up, ids[:, 0]), ref, atol=1e-5, rtol=1e-5)
+    expected = torch.zeros_like(x, dtype=torch.float32)
+    for t in range(len(x)):
+        for i, e in enumerate(ids[t]):
+            gate, up = (gate_up[e].float() @ x[t].float()).chunk(2)
+            hidden = (torch.nn.functional.silu(gate) * up).bfloat16()
+            expected[t] += weights[t, i] * (down[e].float() @ hidden.float())
+    _check_inference_op(grouped_linear, (x, gate_up, ids[:, 0]))
+    _check_inference_op(moe, (x, logits, gate_up, down))
+    actual = moe(x, logits, gate_up, down)
+    torch.testing.assert_close(actual, expected, atol=2e-4, rtol=2e-4)
+    compiled = torch.compile(moe, fullgraph=True)
+    torch.testing.assert_close(compiled(x, logits, gate_up, down), actual)
+    with pytest.raises(ValueError, match="expert ID"):
+        grouped_linear(x, gate_up, ids[:, 0] + 4)
+
+
 def test_mxfp4_projection():
     from inference_bench.ops import mxfp4_linear
 

@@ -13,6 +13,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from inference_bench.grouped import grouped_linear, moe
 from inference_bench.linear import linear
 from inference_bench.mxfp4 import mxfp4_linear
 from inference_bench.paged import paged_attention
@@ -273,4 +274,4 @@ def _fake_swiglu(gate: Tensor, up: Tensor) -> Tensor:
     return gate.new_empty(gate.shape, dtype=torch.float32)
 
 
-__all__ = ["flash_attention", "linear", "mxfp4_linear", "paged_attention", "rmsnorm", "swiglu"]
+__all__ = ["flash_attention", "grouped_linear", "linear", "moe", "mxfp4_linear", "paged_attention", "rmsnorm", "swiglu"]
