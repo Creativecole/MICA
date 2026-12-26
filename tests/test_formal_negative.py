@@ -94,6 +94,12 @@ def test_certificate_tamper_and_cli_check_cert(tmp_path: Path) -> None:
     save_proof_artifact(cert, cert_path)
     assert verify_cli_main(["--check-cert", str(cert_path), "--kernel", "vadd", "--target", "gfx942"]) == 0
 
+    altered = json.loads(cert_path.read_text())
+    altered["proved_properties"][0]["statement"] = "unrelated property"
+    save_proof_artifact(altered, cert_path)
+    assert verify_cli_main(["--check-cert", str(cert_path), "--kernel", "vadd"]) == 1
+    save_proof_artifact(cert, cert_path)
+
     # Tamper status / IR digest on disk -> CLI must exit 1!
     tampered = json.loads(cert_path.read_text(encoding="utf-8"))
     tampered["input_artifact"]["canonical_inputs"]["ir_sha256"] = "0" * 64
@@ -117,7 +123,8 @@ def test_live_ir_adversarial_exploits_all_rejected() -> None:
             pytest.fail("MICA_REQUIRE_FORMAL=1 but z3-solver missing")
         pytest.skip("z3-solver not installed")
     results = run_live_ir_adversarial_controls()
-    assert len(results) == 11
+    required = json.loads((ROOT / "formal/specs/coverage_manifest.json").read_text())["required_negative_categories"]
+    assert sorted(row["case_id"] for row in results) == sorted(cid for cid in required if cid.startswith("ir_"))
     for item in results:
         assert item["passed"] is True, f"live IR exploit {item['case_id']} slipped past Z3: {item}"
 

@@ -191,10 +191,14 @@ def gemm_v5_grid(m: int, n: int, k: int, cfg: GemmV5Config) -> tuple[int, int, i
     return gx, gy, gz
 
 
-def gemm_v5_reduce_grid(m: int, n: int, *, wgsize: int = 256) -> tuple[int, int, int]:
+def gemm_v5_reduce_grid(m: int, n: int, *, split_k: int = 1, wgsize: int = 256) -> tuple[int, int, int]:
     """Return 1-D launch grid for `build_gemm_v5_splitk_reduce`."""
-    if m <= 0 or n <= 0:
-        raise ValueError("M and N must be positive")
+    if min(m, n, split_k) <= 0:
+        raise ValueError("M, N and split_k must be positive")
+    if m * n * split_k * 4 >= 1 << 32:
+        raise ValueError("partial planes exceed the 32-bit descriptor limit")
+    if not 64 <= wgsize <= 1024 or wgsize % 64:
+        raise ValueError("wgsize must be a multiple of 64 in [64, 1024]")
     if n % 2 != 0:
         raise ValueError("N must be even for BF16/FP32 vectorized reduction")
     return cdiv(m * n, wgsize), 1, 1
@@ -785,7 +789,8 @@ def build_gemm_v5_splitk_reduce(
             s_off = b.s("s_off")
             b.emit(O.s_mov_b32(s_off, 0))
             left = b.s("sk_left")
-            b.emit(O.s_mov_b32(left, split_k))
+            # s_cbranch_scc0 repeats until subtraction borrows, including the zero iteration.
+            b.emit(O.s_sub_u32(left, split_k, 1))
             lbl = b.label(".L_v5_sk_red")
             v = b.V.f32()
             b.emit(O.buffer_load(v, base_off, rp, soffset=s_off))

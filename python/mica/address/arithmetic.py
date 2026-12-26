@@ -9,6 +9,22 @@ from mica.address.model import SymVal, _U32_LIMIT, _U32_MASK, _mul_i24_u32, _mul
 from mica.address.state import Instruction, SymbolicState
 
 
+def minimum_u32(state: SymbolicState, ins: Instruction) -> None:
+    z3 = state.z3
+    a, b = (state._read_operand(op, ins.pc) for op in ins.srcs)
+    ni, nb = state._combine_nowrap(a, b)
+    state.scc_bv = z3.ULT(a.bv, b.bv)
+    state.scc_int = None
+    state.scc_kind = "cmp"
+    exact = None
+    if a.exact is not None and b.exact is not None:
+        ni.extend(z3.And(0 <= v, v < _U32_LIMIT) for v in (a.exact, b.exact))
+        state.scc_int = a.exact < b.exact
+        exact = z3.If(state.scc_int, a.exact, b.exact)
+    value = SymVal(bv=z3.If(state.scc_bv, a.bv, b.bv), exact=exact, nowrap_int=ni, nowrap_bv=nb)
+    state._write_operand(ins.dsts[0], value, ins.pc)
+
+
 def add(state: SymbolicState, ins: Instruction) -> None:
     z3 = state.z3
     a = state._read_operand(ins.srcs[0], ins.pc)
@@ -75,12 +91,11 @@ def add(state: SymbolicState, ins: Instruction) -> None:
         aligned_lo=aligned_lo,
     )
     # Preserve exact 64-bit addend metadata for immediate s_addc_u32 pairing.
-    setattr(res, "_add_lo_operands", (a, b))
     if ins.mnemonic == "s_add_u32":
         state.scc_bv = carry_bv
         state.scc_int = (exact_val >= _U32_LIMIT) if exact_val is not None else None
         state.scc_kind = "unsigned_add_carry"
-        setattr(state, "_last_add_lo_pair", (a, b, res))
+        state.last_add_lo = a, b, res
     elif ins.mnemonic == "v_add_co_u32":
         state.vcc_bv = carry_bv
     state._write_operand(ins.dsts[0], res, ins.pc)
@@ -119,15 +134,16 @@ def add_carry(state: SymbolicState, ins: Instruction) -> None:
     ptr64_expected66: Any | None = None
     ptr64_paired_lo: SymVal | None = None
     ptr64_subs: list[tuple[Any, Any]] = []
-    if ins.mnemonic == "s_addc_u32" and carry_valid and hasattr(state, "_last_add_lo_pair"):
-        lo_a, lo_b, lo_res = getattr(state, "_last_add_lo_pair")
+    base_hi_op = lo_other = None
+    if ins.mnemonic == "s_addc_u32" and carry_valid and state.last_add_lo is not None:
+        lo_a, lo_b, lo_res = state.last_add_lo
         base_hi_op = a if a.ptr64_exact is not None else (b if b.ptr64_exact is not None else None)
         hi_other = b if base_hi_op is a else a
         if base_hi_op is not None and base_hi_op.ptr64_expected66 is not None and base_hi_op.ptr64_paired_lo is not None:
-            expected_lo_sexpr = base_hi_op.ptr64_paired_lo.bv.sexpr()
-            if lo_a.bv.sexpr() == expected_lo_sexpr:
+            expected_lo = base_hi_op.ptr64_paired_lo.bv
+            if lo_a.bv.eq(expected_lo):
                 lo_other = lo_b
-            elif lo_b.bv.sexpr() == expected_lo_sexpr:
+            elif lo_b.bv.eq(expected_lo):
                 lo_other = lo_a
             else:
                 lo_other = None
@@ -188,6 +204,7 @@ def add_carry(state: SymbolicState, ins: Instruction) -> None:
         exact=None,
         nowrap_int=ni,
         nowrap_bv=nb,
+        pointer_arg=a.pointer_arg or b.pointer_arg,
         ptr64_exact=ptr64_exact,
         ptr64_carry_valid=carry_valid,
         ptr64_no_overflow_bv=combined_no_ovf,
@@ -195,10 +212,8 @@ def add_carry(state: SymbolicState, ins: Instruction) -> None:
         ptr64_paired_lo=ptr64_paired_lo,
         ptr64_subs=ptr64_subs,
     )
-    ptr_name = getattr(a, "_ptr_arg_name", None) or getattr(b, "_ptr_arg_name", None)
-    if ptr_name is not None:
-        setattr(res, "_ptr_arg_name", ptr_name)
     if ins.mnemonic == "s_addc_u32":
+        state.last_add_lo = None
         state.scc_bv = carry_out
         state.scc_int = None
         state.scc_kind = "unsigned_add_carry"
@@ -265,7 +280,6 @@ def multiply_low(state: SymbolicState, ins: Instruction) -> None:
     a = state._read_operand(ins.srcs[0], ins.pc)
     b = state._read_operand(ins.srcs[1], ins.pc)
     key, prod64_sym = state._get_mul64_prod(a, b)
-    bv_res = z3.Extract(31, 0, prod64_sym) if (a.const is None and b.const is None) else (a.bv * b.bv)
     prod64_actual = z3.ZeroExt(32, a.bv) * z3.ZeroExt(32, b.bv)
     no_hi_bv = z3.Extract(63, 32, prod64_actual) == z3.BitVecVal(0, 32)
 

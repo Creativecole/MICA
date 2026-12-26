@@ -17,10 +17,6 @@ def _u32(x: int) -> int:
     return x & _U32_MASK
 
 
-def _u64(x: int) -> int:
-    return x & _U64_MASK
-
-
 def _sext24_to_i32(x: int) -> int:
     v = x & 0xFF_FFFF
     if v & 0x80_0000:
@@ -59,11 +55,13 @@ class SymVal:
     nowrap_int: list[Any] = field(default_factory=list)
     nowrap_bv: list[Any] = field(default_factory=list)
     # Optional 64-bit split-multiply provenance for (s_mul_i32, s_mul_hi_u32) pairs.
-    mul64_key: tuple[str, str] | None = None
+    mul64_key: tuple[int, int] | None = None
     mul64_part: str | None = None  # "lo" or "hi"
     mul64_prod_bv: Any | None = None  # shared BitVec(64) for matched (lo, hi) pair
     mul64_exact: Any | None = None  # exact integer a * b (may exceed 2^32)
     # Optional 64-bit pointer provenance when produced by s_add_u32 / s_addc_u32.
+    pointer_arg: str | None = None
+    kernarg_part: str | None = None
     ptr64_exact: Any | None = None  # exact 64-bit integer address for hi-word of ptr
     ptr64_carry_valid: bool = True  # False if s_addc_u32 consumed a non-unsigned carry (e.g. s_add_i32)
     ptr64_no_overflow_bv: Any | None = None  # BitVec(64) no-carry-out condition
@@ -158,6 +156,8 @@ class KernelVerifyContext:
     loop_iters_list: list[Any] | None = None
     smem_value_bindings: dict[str, SymVal] = field(default_factory=dict)
     allow_zero_trip_loop: bool = False
+    # The BV predicate is proved against compiled EXEC at every guarded access.
+    lane_guard: tuple[Any, Any] | None = None
 
 
 def _identify_buffer_for_srsrc(
@@ -166,12 +166,7 @@ def _identify_buffer_for_srsrc(
 ) -> tuple[str, BufferSpec] | None:
     """Identifies which declared tensor buffer backs `srsrc = (base_lo, base_hi, num_records, flags)`."""
     base_hi = srsrc[1]
-    arg_name = getattr(base_hi, "_ptr_arg_name", None)
-    if arg_name in buffers:
-        return arg_name, buffers[arg_name]
-    if base_hi.ptr64_exact is not None:
-        expr_s = base_hi.ptr64_exact.sexpr()
-        for name, bspec in buffers.items():
-            if bspec.base_int.sexpr() in expr_s:
-                return name, bspec
-    return None
+    name = base_hi.pointer_arg
+    if name is None or name not in buffers:
+        return None
+    return name, buffers[name]

@@ -509,46 +509,49 @@ private def runSelfTest : IO UInt32 := do
   IO.println summary.pretty
   return if failed == 0 then 0 else 1
 
+private def invalid (message : String) : Json :=
+  Json.mkObj [("valid", Json.bool false), ("error", Json.str message)]
+
+private def checkOne (j : Json) : Nat × Json :=
+  match dispatchJson j with
+  | .error err => (2, invalid err)
+  | .ok (valid, out) => (if valid then 0 else 1, out)
+
+/-- Keep each domain rejection (1) distinct from malformed input (2) in a batch. -/
+def checkInput (input : String) (batch : Bool) : IO UInt32 := do
+  match Json.parse input with
+  | .error err =>
+      IO.println (invalid s!"JSON parse error: {err}").compress
+      return 2
+  | .ok j =>
+      if batch then
+        let .arr specs := j | do
+          IO.println (invalid "expected a JSON array of layout specifications").compress
+          return 2
+        let results := specs.map fun spec =>
+          let (code, detail) := checkOne spec
+          Json.mkObj [("code", Json.num code), ("detail", detail)]
+        IO.println (Json.arr results).compress
+        return 0
+      let (code, detail) := checkOne j
+      IO.println detail.pretty
+      return code.toUInt32
+
 end Mica.LayoutCheckCli
 
+open Mica.LayoutCheckCli in
 def main (args : List String) : IO UInt32 := do
   match args with
-  | ["--self-test"] => Mica.LayoutCheckCli.runSelfTest
-  | [] | ["-"] =>
-      let input ← (← IO.getStdin).readToEnd
-      match Json.parse input with
-      | .error err =>
-          IO.println (Json.mkObj [("valid", Json.bool false), ("error", Json.str s!"JSON parse error: {err}")]).pretty
-          return 2
-      | .ok j =>
-          match Mica.LayoutCheckCli.dispatchJson j with
-          | .error err =>
-              IO.println (Json.mkObj [("valid", Json.bool false), ("error", Json.str err)]).pretty
-              return 2
-          | .ok (ok, out) =>
-              IO.println out.pretty
-              return if ok then 0 else 1
+  | ["--self-test"] => runSelfTest
+  | [] | ["-"] | ["--batch"] =>
+      checkInput (← (← IO.getStdin).readToEnd) (args == ["--batch"])
   | [path] =>
       let input ← try
         IO.FS.readFile path
-      catch e =>
-        IO.println (Json.mkObj [("valid", Json.bool false), ("error", Json.str s!"failed to read `{path}`: {e}")]).pretty
+      catch _ =>
+        IO.println (invalid "could not read specification").compress
         return 2
-      match Json.parse input with
-      | .error err =>
-          IO.println (Json.mkObj [("valid", Json.bool false), ("error", Json.str s!"JSON parse error: {err}")]).pretty
-          return 2
-      | .ok j =>
-          match Mica.LayoutCheckCli.dispatchJson j with
-          | .error err =>
-              IO.println (Json.mkObj [("valid", Json.bool false), ("error", Json.str err)]).pretty
-              return 2
-          | .ok (ok, out) =>
-              IO.println out.pretty
-              return if ok then 0 else 1
+      checkInput input false
   | _ =>
-      IO.println (Json.mkObj [
-        ("valid", Json.bool false),
-        ("error", Json.str "usage: mica-layout-check [--self-test | - | <spec.json>]")
-      ]).pretty
+      IO.println (invalid "usage: mica-layout-check [--self-test | --batch | - | <spec.json>]").compress
       return 2

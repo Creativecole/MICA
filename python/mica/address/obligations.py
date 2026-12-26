@@ -22,15 +22,14 @@ def _build_memory_obligations(
     z3: Any,
     machine: CDNASymbolicMachine,
     ctx: KernelVerifyContext,
-) -> tuple[list[ProofObligation], list[ProofObligation], list[ProofObligation], dict[str, int]]:
+) -> tuple[list[ProofObligation], list[ProofObligation], dict[str, int]]:
     """Generates exact BitVec and Int proof obligations for every captured memory operation."""
     int_obs: list[ProofObligation] = []
     bv_obs: list[ProofObligation] = []
-    bv64_obs: list[ProofObligation] = []
 
     proved_mem_count = 0
     suppressed_mem_count = 0
-    checked_srsrcs_64: set[tuple[str, str, str, str]] = set()
+    checked_srsrcs_64: set[tuple[int, int, int, int]] = set()
 
     for idx, acc in enumerate(machine.mem_accesses):
         tag = f"mem{idx}_pc{acc.pc}_{acc.kind}"
@@ -49,7 +48,7 @@ def _build_memory_obligations(
             buf_name, bspec = buf_match
 
             # 1. 64-bit descriptor base + rsrc3 flags + carry chain soundness (checked per distinct descriptor).
-            srsrc_key = (r0.bv.sexpr(), r1.bv.sexpr(), r2.bv.sexpr(), r3.bv.sexpr())
+            srsrc_key = (r0.bv.get_id(), r1.bv.get_id(), r2.bv.get_id(), r3.bv.get_id())
             if srsrc_key not in checked_srsrcs_64:
                 checked_srsrcs_64.add(srsrc_key)
                 # Verify CDNA MUBUF rsrc3 descriptor flags (`DATA_FORMAT=4` / `OOB_SELECT`).
@@ -157,6 +156,20 @@ def _build_memory_obligations(
                     f"and all lanes satisfy eff + {acc.width} <= num_records"
                 )
 
+            safety = z3.And(*nowrap_conds, bounds_cond)
+            if ctx.lane_guard is not None:
+                active_int, active_bv = ctx.lane_guard
+                # The host launches whole workgroups. Derive the lane domain from
+                # the compiled mask before using it in the exact integer proof.
+                bv_obs.append(ProofObligation(
+                    id=f"{tag}_{buf_name}_exec", domain="active_lanes",
+                    statement=f"pc {acc.pc}: EXEC selects exactly the in-range output elements",
+                    backend="z3-bitvec", query_kind="bv", expr=acc.exec_mask_bv == active_bv,
+                    extra_pre=list(acc.path_cond_bv),
+                ))
+                safety = z3.Implies(active_int, safety)
+                stmt = f"pc {acc.pc}: active lanes of {acc.mnemonic} on '{buf_name}' fit the descriptor without wrap"
+
             int_obs.append(
                 ProofObligation(
                     id=f"{tag}_{buf_name}_bounds_nowrap",
@@ -164,7 +177,7 @@ def _build_memory_obligations(
                     statement=stmt,
                     backend="z3-int",
                     query_kind="int",
-                    expr=z3.And(*nowrap_conds, bounds_cond),
+                    expr=safety,
                     extra_pre=list(acc.path_cond_int),
                     batch_group=f"mem_{acc.phase}_{buf_name}",
                 )
@@ -208,6 +221,7 @@ def _build_memory_obligations(
                 lane_delta = lane_in_wave * z3.BitVecVal(acc.width, 32)
                 lds_addr33 = z3.ZeroExt(1, acc.m0_val.bv) + z3.ZeroExt(1, lane_delta)
                 lds_conds = [
+                    *acc.m0_val.nowrap_bv,
                     z3.ULE(lds_addr33 + z3.BitVecVal(acc.width, 33), z3.BitVecVal(machine.lds_bytes, 33)),
                     (acc.m0_val.bv & z3.BitVecVal(3, 32)) == z3.BitVecVal(0, 32),
                 ]
@@ -279,7 +293,7 @@ def _build_memory_obligations(
                     statement=f"pc {acc.pc}: s_load_dword offset on '{buf_name}' is 4-byte aligned",
                     backend="z3-bitvec",
                     query_kind="bv",
-                    expr=z3.Implies(acc.exec_mask_bv, (acc.voffset.bv & z3.BitVecVal(3, 32)) == z3.BitVecVal(0, 32)),
+                    expr=(acc.voffset.bv & z3.BitVecVal(3, 32)) == z3.BitVecVal(0, 32),
                     extra_pre=list(acc.path_cond_bv),
                 )
             )
@@ -315,7 +329,7 @@ def _build_memory_obligations(
         "proved_memory_ops": proved_mem_count,
         "masked_or_suppressed_ops": suppressed_mem_count,
     }
-    return int_obs, bv_obs, bv64_obs, counts
+    return int_obs, bv_obs, counts
 
 
 def _verify_bv64_row_bases(
@@ -327,14 +341,14 @@ def _verify_bv64_row_bases(
     """Proves in pure Z3 BitVec(64) that EVERY MUBUF descriptor's `Concat(r1, r0)` equals its exact 64-bit base pointer."""
     proved: list[dict[str, Any]] = []
     cxs: list[dict[str, Any]] = []
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[int, int]] = set()
     overall = "PROVED"
 
     for idx, acc in enumerate(machine.mem_accesses):
         if acc.srsrc_regs is None:
             continue
         r0, r1, _, _ = acc.srsrc_regs
-        key = (r0.bv.sexpr(), r1.bv.sexpr())
+        key = (r0.bv.get_id(), r1.bv.get_id())
         if key in seen:
             continue
         seen.add(key)

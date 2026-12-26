@@ -112,21 +112,18 @@ def shift_right(state: SymbolicState, ins: Instruction) -> None:
         if (tid_only and val.tid_table is not None and sh.tid_table is not None)
         else None
     )
-    if ins.mnemonic in ("s_and_b32", "s_or_b32"):
-        state.scc_bv = bv_res != z3.BitVecVal(0, 32)
-        state.scc_int = None
-        state.scc_kind = "salu_nonzero"
     exact_val: Any | None = None
     new_align = 1
     if val.exact is not None and sh.const is not None and 0 <= sh.const < 32:
         if sh.const == 0:
             exact_val = val.exact
-            new_align = val.aligned_mod
+            new_align = state._align_of(val)
         else:
             div = 1 << sh.const
             ni.append(z3.And(val.exact >= 0, val.exact < _U32_LIMIT))
             exact_val = val.exact / div
-            new_align = (val.aligned_mod // div) if (val.aligned_mod % div == 0) else 1
+            # The high summand alone says nothing about the low bits of the sum.
+            new_align = max(1, state._align_of(val) // div)
     state._write_operand(
         ins.dsts[0],
         SymVal(

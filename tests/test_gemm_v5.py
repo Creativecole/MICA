@@ -170,7 +170,7 @@ def test_gemm_v5_splitk_and_fused_reduce(split_k: int, out_dtype: str):
     emulate_co(
         red_co,
         symbol=red_def.name,
-        grid=gemm_v5_reduce_grid(m, n),
+        grid=gemm_v5_reduce_grid(m, n, split_k=split_k),
         args=(partials, bias, out, m, n, split_k),
         check_async=True,
     )
@@ -178,6 +178,21 @@ def test_gemm_v5_splitk_and_fused_reduce(split_k: int, out_dtype: str):
     got = _decode_bf16(out.reshape(m, n)) if out_dtype == "bf16" else out.reshape(m, n)
     tol = 2e-2 if out_dtype == "bf16" else 2e-3
     assert np.allclose(got, ref, atol=tol, rtol=tol), f"split_k={split_k} max_err={np.max(np.abs(got - ref))}"
+
+
+@pytest.mark.parametrize("n", [32, 256, 258])
+@pytest.mark.parametrize("split_k", [1, 2, 4])
+def test_splitk_reduction_reads_each_plane_once(n, split_k):
+    kernel = build_gemm_v5_splitk_reduce()
+    partials = np.arange(split_k * n, dtype=np.float32).reshape(split_k, n)
+    out = np.zeros(n, np.float32)
+    report = emulate_co(
+        compile(kernel).emit_co(), symbol=kernel.name,
+        grid=gemm_v5_reduce_grid(1, n, split_k=split_k),
+        args=(partials, out, 1, n, split_k), check_async=True,
+    )
+    np.testing.assert_array_equal(out, partials.sum(axis=0))
+    assert report["suppressed"] == 0
 
 
 def test_gemm_v5_xcd_swizzle_matches_unswizzled():

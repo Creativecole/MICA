@@ -171,16 +171,15 @@ def _check_obligations_batch(
 
     # Group all obligations by `(batch_group, extra_pre)` so independent nonlinear spaces
     # (e.g. A, B, C tensor bounds) are never coupled into one monolithic query.
-    groups: dict[tuple[str, tuple[str, ...]], list[ProofObligation]] = {}
+    groups: dict[tuple[str, tuple[int, ...]], list[ProofObligation]] = {}
     for ob in obligations:
-        key = (ob.batch_group, tuple(e.sexpr() for e in ob.extra_pre))
+        key = (ob.batch_group, tuple(e.get_id() for e in ob.extra_pre))
         groups.setdefault(key, []).append(ob)
 
-    # Anti-vacuity check per distinct `(base_pre + extra_pre)` group BEFORE discharging obligations!
-    checked_pre_groups: set[tuple[str, ...]] = set()
+    # A precondition set can be reused only after a satisfiable result.
+    checked_pre_groups: set[tuple[int, ...]] = set()
     for (_, extra_key), obs in groups.items():
         if extra_key not in checked_pre_groups:
-            checked_pre_groups.add(extra_key)
             s_pre = _make_batch_solver(obs[0].query_kind)
             s_pre.add(*base_pre)
             if obs[0].extra_pre:
@@ -210,6 +209,7 @@ def _check_obligations_batch(
                         }
                     )
                 continue
+            checked_pre_groups.add(extra_key)
 
         t_g = time.perf_counter()
         s = _make_batch_solver(obs[0].query_kind)

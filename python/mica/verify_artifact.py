@@ -12,12 +12,23 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
+
+if TYPE_CHECKING:
+    from mica.compiler import CompiledKernel
 
 SCHEMA_VERSION = "mica.proof.v1"
 SPEC_VERSION = "mica.formal.v1"
 VERIFIER_VERSION = "0.1.0"
+
+KERNEL_TARGETS = {"gemm_mxfp4": ("gfx950",)}
+
+
+def kernel_targets(key: str) -> tuple[str, ...]:
+    return KERNEL_TARGETS.get(key, ("gfx942", "gfx950"))
+
 
 VALID_STATUSES: tuple[str, ...] = (
     "PROVED",
@@ -69,6 +80,29 @@ _REQUIRED_COVERAGE_FIELDS: tuple[str, ...] = (
 )
 
 _COVERAGE_MANIFEST = "formal/specs/coverage_manifest.json"
+
+
+def lean_inventory_errors(audit: Mapping[str, Any], required: Mapping[str, Any]) -> list[str]:
+    """Match names as well as counts so duplicate records cannot hide missing locks."""
+    errors: list[str] = []
+    if audit.get("status") != "ok":
+        errors.append("Lean kernel audit did not finish successfully")
+    for field in ("spec_version", "lean_toolchain", "allowed_axioms"):
+        if audit.get(field) != required[field]:
+            errors.append(f"Lean audit {field} differs from the specification")
+    rows = audit.get("theorems")
+    theorem_names = [r.get("name") if isinstance(r, dict) else None for r in rows] if isinstance(rows, list) else []
+    for field, count, names in (
+        ("required_definitions", "locked_def_count", audit.get("locked_defs")),
+        ("required_theorems", "theorem_count", theorem_names),
+    ):
+        expected = required.get(field)
+        if not expected or len(expected) != len(set(expected)):
+            errors.append(f"{field} must list unique names")
+        elif (not isinstance(names, list) or not all(isinstance(n, str) for n in names)
+              or sorted(names) != sorted(expected) or audit.get(count) != len(expected)):
+            errors.append(f"Lean audit {count} or names differ from {field}")
+    return errors
 
 
 def protected_paths(repo_root: Path) -> dict[str, str]:
@@ -161,6 +195,46 @@ def compute_spec_sha256(repo_root: str | Path | None = None) -> str:
 def compute_verifier_sha256(repo_root: str | Path | None = None) -> str:
     """Hash all declared verifier sources, including ISA tables and instruction semantics."""
     return _surface_digest(repo_root, "verifier")
+
+
+@dataclass(frozen=True)
+class ProofSurface:
+    """A single invocation binds all its artifacts to the same source snapshot."""
+
+    root: Path
+    spec: str
+    verifier: str
+
+    @classmethod
+    def read(cls, root: str | Path | None = None) -> ProofSurface:
+        path = default_repo_root() if root is None else Path(root)
+        return cls(path, compute_spec_sha256(path), compute_verifier_sha256(path))
+
+
+@dataclass
+class KernelProof:
+    """One compilation for the two checks of a single kernel and target."""
+
+    surface: ProofSurface
+    key: str
+    target: str
+    compiled: CompiledKernel | None = None
+    code: bytes | None = None
+    live_inputs: dict[str, Any] = field(default_factory=dict)
+
+    def artifact(self, *, ir: Any, args: Any, compile_options: Any, preconditions: Sequence[str],
+                 **metadata: Any) -> dict[str, Any]:
+        compiled = self.compiled
+        if compiled is None or compiled.target != self.target:
+            raise ValueError("missing or mismatched compilation for kernel proof")
+        if self.code is None:
+            self.code = compiled.emit_co()
+        self.live_inputs = dict(target=self.target, ir=ir, asm=compiled.asm, co=self.code,
+                                args=args, compile_options=compile_options, preconditions=preconditions)
+        return build_proof_artifact(
+            **self.live_inputs, **metadata, kernel_symbol=compiled.name,
+            spec_sha256=self.surface.spec, verifier_sha256=self.surface.verifier, repo_root=self.surface.root,
+        )
 
 
 def compute_input_artifact_sha256(

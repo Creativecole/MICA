@@ -87,42 +87,78 @@ def _find_counted_loops(instrs: Sequence[Mapping[str, Any]]) -> list[dict[str, A
     return loops
 
 
+Register = tuple[str, int]
+_M0 = ("m0", 0)
+
+
+def _registers(operands: Sequence[Mapping[str, Any]]) -> set[Register]:
+    regs = set()
+    for op in operands:
+        if "Phys" in op:
+            p = op["Phys"]
+            regs.update((p["file"], p["start"] + i) for i in range(p["count"]))
+        elif str(op.get("Named", "")).lower() == "m0":
+            regs.add(_M0)
+    return regs
+
+
 def _collect_written_regs_in_range(
     instrs: Sequence[Mapping[str, Any]], start: int, end: int
-) -> set[tuple[str, int]]:
-    written: set[tuple[str, int]] = set()
-    for idx in range(start, end + 1):
-        for op in instrs[idx].get("dsts", []):
-            if "Phys" in op:
-                p = op["Phys"]
-                f, s, c = str(p["file"]), int(p["start"]), int(p["count"])
-                for r in range(s, s + c):
-                    written.add((f, r))
-    return written
+) -> set[Register]:
+    return {key for ins in instrs[start:end + 1] for key in _registers(ins.get("dsts", ()))}
+
+
+def _segment_uses_defs(
+    instrs: Sequence[Mapping[str, Any]], start: int, end: int
+) -> tuple[set[Register], set[Register]]:
+    """At a forward skip a definition kills the old value only on paths that execute it."""
+    defined: set[Register] = set()
+    exposed: set[Register] = set()
+    skips: dict[str, set[Register]] = {}
+    for ins in instrs[start:end + 1]:
+        label = ins.get("label")
+        if label in skips:
+            defined.intersection_update(skips.pop(label))
+        srcs = ins.get("srcs", ())
+        reads = _registers(srcs)
+        if any(m.get("Flag", "").lower() == "lds" for m in ins.get("mods", ())):
+            reads.add(_M0)
+        exposed.update(reads - defined)
+        if ins.get("mnemonic", "").lower() == "s_cbranch_execz" and srcs:
+            target = srcs[0].get("Label")
+            if target:
+                skips.setdefault(target, defined.copy()).intersection_update(defined)
+        defined.update(_registers(ins.get("dsts", ())))
+    for skipped in skips.values():
+        defined.intersection_update(skipped)
+    return exposed, defined
 
 
 def _upward_exposed_uses(
     instrs: Sequence[Mapping[str, Any]], start: int, end: int
-) -> set[tuple[str, int]]:
-    """Registers read before being defined in `[start, end]` (true live-in registers)."""
-    killed: set[tuple[str, int]] = set()
-    used_before_def: set[tuple[str, int]] = set()
-    for idx in range(start, end + 1):
-        ins = instrs[idx]
-        for op in ins.get("srcs", []):
-            if "Phys" in op:
-                p = op["Phys"]
-                f, s, c = str(p["file"]), int(p["start"]), int(p["count"])
-                for r in range(s, s + c):
-                    if (f, r) not in killed:
-                        used_before_def.add((f, r))
-        for op in ins.get("dsts", []):
-            if "Phys" in op:
-                p = op["Phys"]
-                f, s, c = str(p["file"]), int(p["start"]), int(p["count"])
-                for r in range(s, s + c):
-                    killed.add((f, r))
-    return used_before_def
+) -> set[Register]:
+    return _segment_uses_defs(instrs, start, end)[0]
+
+
+def _join_flags(state: CDNASymbolicMachine, other: CDNASymbolicMachine, pc: int) -> None:
+    """Do not carry path-specific mask or carry provenance through a join."""
+    if not state.exec_bv.eq(other.exec_bv):
+        raise UnsupportedError(f"pc:{pc}", "EXEC differs between incoming paths")
+    if (state.m0 is None) != (other.m0 is None) or (
+        state.m0 is not None and other.m0 is not None and not state.m0.bv.eq(other.m0.bv)
+    ):
+        raise UnsupportedError(f"pc:{pc}", "M0 differs between incoming paths")
+    if state.scc_kind != other.scc_kind or not state.scc_bv.eq(other.scc_bv) or state.last_add_lo is not other.last_add_lo:
+        state.scc_kind = "unknown"
+        state.scc_int = None
+        state.scc_bv = state.z3.FreshBool("scc_join")
+        state.last_add_lo = None
+    if not state.vcc_bv.eq(other.vcc_bv):
+        state.vcc_bv = state.z3.FreshBool("vcc_join")
+    state.named_masks = {
+        key: mask for key, mask in state.named_masks.items()
+        if key in other.named_masks and mask.eq(other.named_masks[key])
+    }
 
 
 class ControlFlow:
@@ -135,8 +171,12 @@ class ControlFlow:
         self.labels = {str(ins["label"]): i for i, ins in enumerate(self.instrs) if ins.get("label")}
         self.obligations: list[ProofObligation] = []
         self.witnesses: dict[str, Any] = {}
+        self.epilogue_skips: dict[int, list[CDNASymbolicMachine]] = {}
 
     def execute(self) -> None:
+        for pc, ins in enumerate(self.instrs[:-1]):
+            if ins.get("mnemonic", "").lower() == "s_endpgm":
+                raise UnsupportedError(f"pc:{pc}", "instructions after s_endpgm")
         loops = _find_counted_loops(self.instrs)
         if not loops:
             self._exec_straight(self.machine, 0, len(self.instrs), "main")
@@ -152,16 +192,20 @@ class ControlFlow:
             state, start = self._run_loop(state, loop, i, bounds[i], start, limit)
         self._exec_straight(state, start, len(self.instrs), "epilogue")
 
-    def _join_execz_skip(self, state: CDNASymbolicMachine, saved: dict[tuple[str, int], SymVal], pc_idx: int) -> None:
-        z3 = self.machine.z3
-        for rkey, cur_v in list(state.regs.items()):
-            old_v = saved.get(rkey)
-            if old_v is None or old_v.opaque != cur_v.opaque or (not old_v.opaque and old_v.bv.sexpr() != cur_v.bv.sexpr()):
-                state.regs[rkey] = SymVal(bv=z3.BitVec(f"execz_join_{rkey[0]}{rkey[1]}_pc{pc_idx}", 32), exact=None, opaque=True)
+    def _join_execz_skip(self, state: CDNASymbolicMachine, saved: CDNASymbolicMachine, pc_idx: int) -> None:
+        _join_flags(state, saved, pc_idx)
+        for key, value in list(state.regs.items()):
+            old = saved.regs.get(key)
+            if old is None:
+                del state.regs[key]
+            elif old.opaque != value.opaque or not old.bv.eq(value.bv):
+                state.regs[key] = SymVal(bv=state.z3.FreshConst(state.z3.BitVecSort(32), "execz_join"), opaque=True)
 
     def _exec_straight(self, state: CDNASymbolicMachine, start: int, end: int, phase: str) -> None:
         instrs = self.instrs
-        execz_joins: dict[int, list[dict[tuple[str, int], SymVal]]] = {}
+        execz_joins = self.epilogue_skips
+        if any(pc < start or pc >= end for pc in execz_joins):
+            raise UnsupportedError("execz", "loop guard does not reconverge in the epilogue")
         for pc in range(start, end):
             if pc in execz_joins:
                 for saved in execz_joins.pop(pc):
@@ -171,9 +215,12 @@ class ControlFlow:
                 mn = str(instrs[pc].get("mnemonic", "")).lower()
                 tgt_idx = self.labels.get(target_lbl)
                 if mn == "s_cbranch_execz" and tgt_idx is not None and pc < tgt_idx <= end:
-                    execz_joins.setdefault(tgt_idx, []).append(dict(state.regs))
+                    execz_joins.setdefault(tgt_idx, []).append(state.clone())
                     continue
                 raise UnsupportedError(f"pc:{pc}", f"unexpected branch to '{target_lbl}' in {phase}")
+
+        for saved in execz_joins.pop(end, []):
+            self._join_execz_skip(state, saved, end)
 
     def _run_loop(
         self,
@@ -196,7 +243,7 @@ class ControlFlow:
 
         zero_trip_exits: dict[int, list[tuple[CDNASymbolicMachine, list[Any], list[Any]]]] = {}
         loop_entry_path_int: list[Any] = []
-        pro_execz: dict[int, list[dict[tuple[str, int], SymVal]]] = {}
+        pro_execz: dict[int, list[CDNASymbolicMachine]] = {}
         for pc in range(seg_start, header_idx):
             if pc in pro_execz:
                 for saved in pro_execz.pop(pc):
@@ -206,7 +253,11 @@ class ControlFlow:
                 mn = str(instrs[pc].get("mnemonic", "")).lower()
                 tgt_idx = self.labels.get(target_lbl)
                 if mn == "s_cbranch_execz" and tgt_idx is not None and pc < tgt_idx <= header_idx:
-                    pro_execz.setdefault(tgt_idx, []).append(dict(cur_state.regs))
+                    pro_execz.setdefault(tgt_idx, []).append(cur_state.clone())
+                    continue
+                if (mn == "s_cbranch_execz" and tgt_idx is not None and next_limit == len(instrs)
+                        and backedge_idx < tgt_idx < next_limit and not exit_branches):
+                    self.epilogue_skips.setdefault(tgt_idx, []).append(cur_state.clone())
                     continue
                 if tgt_idx is not None and tgt_idx >= backedge_idx + 1 and mn in ("s_cbranch_scc0", "s_cbranch_scc1") and cur_state.scc_int is not None:
                     skip_cond = cur_state.scc_int if mn == "s_cbranch_scc1" else z3.Not(cur_state.scc_int)
@@ -227,17 +278,21 @@ class ControlFlow:
                         )
                         continue
                 raise UnsupportedError(f"pc:{pc}", f"unexpected branch '{target_lbl}' in prologue")
+        for saved in pro_execz.pop(header_idx, []):
+            self._join_execz_skip(cur_state, saved, header_idx)
         entry_state = cur_state.clone()
 
         written_in_loop = _collect_written_regs_in_range(instrs, header_idx + 1, backedge_idx)
         first_exit = min((pc for pc, _, _, _ in exit_branches), default=backedge_idx)
-        killed_before_exit = _collect_written_regs_in_range(instrs, header_idx + 1, first_exit)
+        _, killed_before_exit = _segment_uses_defs(instrs, header_idx + 1, first_exit)
         epilogue_exposed = _upward_exposed_uses(instrs, epilogue_idx, len(instrs) - 1) - killed_before_exit
         loop_live_in = _upward_exposed_uses(instrs, header_idx + 1, backedge_idx) | epilogue_exposed
         loop_carried_candidates = sorted(written_in_loop & loop_live_in)
+        if _M0 in loop_carried_candidates:
+            raise UnsupportedError("loop_iv:m0", "loop-carried M0 needs an explicit induction model")
 
         dry = entry_state.clone()
-        dry_execz: dict[int, list[dict[tuple[str, int], SymVal]]] = {}
+        dry_execz: dict[int, list[CDNASymbolicMachine]] = {}
         for pc in range(header_idx + 1, backedge_idx):
             if pc in dry_execz:
                 for saved in dry_execz.pop(pc):
@@ -245,12 +300,14 @@ class ControlFlow:
             ins = instrs[pc]
             mn = str(ins.get("mnemonic", "")).lower()
             if pc in execz_branches:
-                dry_execz.setdefault(execz_branches[pc], []).append(dict(dry.regs))
+                dry_execz.setdefault(execz_branches[pc], []).append(dry.clone())
                 continue
             if "branch" in mn:
                 continue
             dry.step(pc, ins, phase="dry_pass", record_mem=False)
 
+        for saved in dry_execz.pop(backedge_idx, []):
+            self._join_execz_skip(dry, saved, backedge_idx)
         iter_int = z3.Int(f"{pfx}loop_iter")
         iter_bv = z3.BitVec(f"{pfx}loop_iter_bv", 32)
         self.witnesses[f"{pfx}loop_iter"] = iter_int
@@ -316,7 +373,7 @@ class ControlFlow:
         path_bv: list[Any] = []
         exit_branch_map = {pc: (mn, tgt_idx) for pc, mn, tgt_idx, _ in exit_branches}
         exit_by_target: dict[int, list[tuple[CDNASymbolicMachine, list[Any], list[Any]]]] = dict(zero_trip_exits)
-        body_execz: dict[int, list[dict[tuple[str, int], SymVal]]] = {}
+        body_execz: dict[int, list[CDNASymbolicMachine]] = {}
 
         for pc in range(header_idx + 1, backedge_idx):
             if pc in body_execz:
@@ -338,10 +395,12 @@ class ControlFlow:
             target_lbl = loop_state.step(pc, instrs[pc], phase="loop_body", path_cond_int=path_int, path_cond_bv=path_bv)
             if target_lbl is not None:
                 if pc in execz_branches:
-                    body_execz.setdefault(execz_branches[pc], []).append(dict(loop_state.regs))
+                    body_execz.setdefault(execz_branches[pc], []).append(loop_state.clone())
                     continue
                 raise UnsupportedError(f"pc:{pc}", f"unexpected internal branch to '{target_lbl}'")
 
+        for saved in body_execz.pop(backedge_idx, []):
+            self._join_execz_skip(loop_state, saved, backedge_idx)
         if backedge_mn == "s_cbranch_scc0":
             if loop_state.scc_int is None:
                 raise UnsupportedError(f"pc:{backedge_idx}", "loop backedge 's_cbranch_scc0' reads non-exact SCC")
@@ -409,7 +468,7 @@ class ControlFlow:
         else:
             raise UnsupportedError(f"pc:{backedge_idx}", f"unsupported backedge '{backedge_mn}'")
 
-        if loop_state.exec_bv.sexpr() != entry_state.exec_bv.sexpr():
+        if not loop_state.exec_bv.eq(entry_state.exec_bv):
             raise UnsupportedError("loop_backedge:exec", "EXEC mask changed across loop backedge without restoring entry value")
 
         for rkey, (pre_v, delta_int, _) in iv_map.items():
@@ -435,17 +494,14 @@ class ControlFlow:
             reads = _upward_exposed_uses(instrs, read_start, len(instrs) - 1)
             base_st = states[0][0]
             for ex_idx, (other_st, _, _) in enumerate(states[1:], start=1):
-                if (base_st.m0 is None) != (other_st.m0 is None) or (
-                    base_st.m0 is not None and other_st.m0 is not None and base_st.m0.bv.sexpr() != other_st.m0.bv.sexpr()
-                ):
-                    raise UnsupportedError("epilogue_join:m0", f"exit #{ex_idx} disagrees on M0")
+                _join_flags(base_st, other_st, read_start)
                 for rkey in sorted(reads):
                     in0, in1 = rkey in base_st.regs, rkey in other_st.regs
                     if in0 != in1:
                         raise UnsupportedError(f"epilogue_join:{rkey[0]}{rkey[1]}", f"exit #{ex_idx} disagrees on initialization of {rkey[0]}{rkey[1]}")
                     if in0 and in1:
                         v0, v1 = base_st.regs[rkey], other_st.regs[rkey]
-                        if v0.opaque != v1.opaque or (not v0.opaque and v0.bv.sexpr() != v1.bv.sexpr()):
+                        if v0.opaque != v1.opaque or (not v0.opaque and not v0.bv.eq(v1.bv)):
                             raise UnsupportedError(f"epilogue_join:{rkey[0]}{rkey[1]}", f"exit #{ex_idx} disagrees on epilogue register {rkey[0]}{rkey[1]}")
             return base_st
 
@@ -482,9 +538,12 @@ class ControlFlow:
         base_st = arriving[0][0]
         epi_reads = _upward_exposed_uses(instrs, reconv_pc, len(instrs) - 1)
         for other_st, _, _ in arriving[1:]:
+            _join_flags(base_st, other_st, reconv_pc)
             for rkey in sorted(epi_reads):
+                if (rkey in base_st.regs) != (rkey in other_st.regs):
+                    raise UnsupportedError(f"pc:{reconv_pc}", f"drain arms disagree on initialization of {rkey}")
                 if rkey in base_st.regs and rkey in other_st.regs:
                     v0, v1 = base_st.regs[rkey], other_st.regs[rkey]
-                    if v0.opaque != v1.opaque or (not v0.opaque and v0.bv.sexpr() != v1.bv.sexpr()):
+                    if v0.opaque != v1.opaque or (not v0.opaque and not v0.bv.eq(v1.bv)):
                         base_st.regs[rkey] = SymVal(bv=z3.BitVec(f"drain_join_{rkey[0]}{rkey[1]}", 32), exact=None, opaque=True)
         return base_st, reconv_pc

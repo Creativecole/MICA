@@ -345,15 +345,14 @@ def moe_topk_router(z3: Any, *, target: str) -> KernelVerifyContext:
     )
 
 
-def flash_attention(z3: Any, *, target: str) -> KernelVerifyContext:
+def flash_attention(z3: Any, *, target: str, head_dim: int = 64, causal: bool = False) -> KernelVerifyContext:
     from kernels.flash_attention import build_flash_attention
 
     wg = 64
-    head_dim = 64
     row_bytes = head_dim * 4
-    kdef = build_flash_attention(target=target, head_dim=head_dim, causal=False)
+    kdef = build_flash_attention(target=target, head_dim=head_dim, causal=causal)
     compiled, pp = _compile_physical(kdef)
-    opts = {"target": target, "wgsize": wg, "head_dim": head_dim, "insert_hazards": True, "verify_waits": True}
+    opts = {"target": target, "wgsize": wg, "head_dim": head_dim, "causal": causal, "insert_hazards": True, "verify_waits": True}
 
     q_lo, q_hi, q64, q_int = _make_ptr_pair(z3, "q")
     k_lo, k_hi, k64, k_int = _make_ptr_pair(z3, "k")
@@ -395,11 +394,11 @@ def flash_attention(z3: Any, *, target: str) -> KernelVerifyContext:
     ]
     pre_bv = [z3.UGT(sq_sym.bv, 0), z3.UGT(skv_sym.bv, 0), z3.ULT(tid_bv, wg)]
     pre_texts = [
-        "wgsize == 64, head_dim == 64, row_bytes == 256, causal == False",
+        f"wgsize == 64, head_dim == {head_dim}, row_bytes == {row_bytes}, causal == {causal}",
         "1 <= batch_heads <= 65535, 1 <= seq_q <= 65535, seq_kv >= 1",
-        "batch_heads * seq_kv < 2^32, seq_kv * 256 < 2^32",
+        f"batch_heads * seq_kv < 2^32, seq_kv * {row_bytes} < 2^32",
         "0 <= wgid_x < seq_q, 0 <= wgid_y < batch_heads, 0 <= tid_x < 64",
-        "q/out + BH*Sq*256 <= 2^64, k/v + BH*Skv*256 <= 2^64",
+        f"q/out + BH*Sq*{row_bytes} <= 2^64, k/v + BH*Skv*{row_bytes} <= 2^64",
     ]
     buffers = {
         "q": BufferSpec("q", q_int, q64, cap_q),
@@ -437,7 +436,7 @@ def flash_attention(z3: Any, *, target: str) -> KernelVerifyContext:
         tid_val=tid_sym,
         tid_bv=tid_bv,
         buffers=buffers,
-        total_iters_int=skv_int,
+        total_iters_int=z3.If(wgx_int + 1 < skv_int, wgx_int + 1, skv_int) if causal else skv_int,
     )
 
 
@@ -632,16 +631,15 @@ def rmsnorm(z3: Any, *, target: str, wgsize: int | None = None) -> KernelVerifyC
     )
 
 
-def paged_attention(z3: Any, *, target: str) -> KernelVerifyContext:
+def paged_attention(z3: Any, *, target: str, gqa_ratio: int = 1, block_size: int = 16) -> KernelVerifyContext:
     from kernels.paged_attention import build_paged_attention
 
     wg = 64
     head_dim = 64
-    block_size = 16
     row_bytes = head_dim * 4
-    kdef = build_paged_attention(target=target, head_dim=head_dim, block_size=block_size, gqa_ratio=1)
+    kdef = build_paged_attention(target=target, head_dim=head_dim, block_size=block_size, gqa_ratio=gqa_ratio)
     compiled, pp = _compile_physical(kdef)
-    opts = {"target": target, "wgsize": wg, "head_dim": head_dim, "block_size": block_size, "gqa_ratio": 1}
+    opts = {"target": target, "wgsize": wg, "head_dim": head_dim, "block_size": block_size, "gqa_ratio": gqa_ratio}
 
     q_lo, q_hi, q64, q_int = _make_ptr_pair(z3, "q")
     k_lo, k_hi, k64, k_int = _make_ptr_pair(z3, "k_cache")
@@ -653,7 +651,8 @@ def paged_attention(z3: Any, *, target: str) -> KernelVerifyContext:
     ns_int, nh_int, mb_int, nb_int = z3.Ints("num_seqs num_heads max_blocks num_blocks")
     ctx_int, pblk_int, wgx_int, wgy_int = z3.Ints("ctx_len phys_blk wgid_x wgid_y")
     nh_sym = _make_scalar_sym(z3, "num_heads", nh_int)
-    nkh_sym = _make_scalar_sym(z3, "num_kv_heads", nh_int)
+    nkh_int = z3.Int("num_kv_heads")
+    nkh_sym = _make_scalar_sym(z3, "num_kv_heads", nkh_int)
     mb_sym = _make_scalar_sym(z3, "max_blocks", mb_int)
     scale_sym = SymVal(bv=z3.BitVec("scale", 32), opaque=True)
     ctx_sym = _make_scalar_sym(z3, "ctx_len", ctx_int)
@@ -663,7 +662,7 @@ def paged_attention(z3: Any, *, target: str) -> KernelVerifyContext:
     tid_sym, tid_bv, tid_int = _make_tid_sym(z3, wg)
 
     cap_q = ns_int * nh_int * row_bytes
-    cap_kv = nb_int * nh_int * block_size * row_bytes
+    cap_kv = nb_int * nkh_int * block_size * row_bytes
     cap_bt = ns_int * mb_int * 4
     cap_cl = ns_int * 4
     pre_int = [
@@ -673,10 +672,17 @@ def paged_attention(z3: Any, *, target: str) -> KernelVerifyContext:
         nh_int <= 65535,
         mb_int >= 1,
         mb_int <= 65535,
+        mb_int * block_size < _U32_LIMIT,
+        nh_int == nkh_int * gqa_ratio,
+        nkh_int >= 1,
+        # Implied by 0 <= wgid_x < num_heads = num_kv_heads * gqa_ratio.
+        # Expose the quotient bound before multiplying by the physical block.
+        wgx_int / gqa_ratio >= 0,
+        wgx_int / gqa_ratio < nkh_int,
         nb_int >= 1,
         ns_int * nh_int < _U32_LIMIT,
         ns_int * mb_int * 4 < _U32_LIMIT,
-        nb_int * nh_int * block_size < _U32_LIMIT,
+        nb_int * nkh_int * block_size < _U32_LIMIT,
         ctx_int >= 1,
         ctx_int <= mb_int * block_size,
         pblk_int >= 0,
@@ -702,11 +708,13 @@ def paged_attention(z3: Any, *, target: str) -> KernelVerifyContext:
     ]
     pre_bv = [z3.UGT(nh_sym.bv, 0), z3.ULT(nh_sym.bv, 65536), z3.ULT(tid_bv, wg)]
     pre_texts = [
-        "wgsize == 64, head_dim == 64, block_size == 16, gqa_ratio == 1",
+        f"wgsize == 64, head_dim == 64, block_size == {block_size}, gqa_ratio == {gqa_ratio}",
+        "num_heads == num_kv_heads * gqa_ratio, max_blocks * block_size < 2^32",
         "1 <= num_seqs, num_heads, max_blocks <= 65535, num_blocks >= 1",
-        "host invariant: 1 <= context_lens[seq] <= max_blocks * 16",
+        "0 <= wgid_x / gqa_ratio < num_kv_heads",
+        "host invariant: 1 <= context_lens[seq] <= max_blocks * block_size",
         "host invariant: 0 <= block_tables[seq, b] < num_blocks",
-        "num_seqs*num_heads < 2^32, num_seqs*max_blocks*4 < 2^32, num_blocks*num_kv_heads*16 < 2^32",
+        "num_seqs*num_heads < 2^32, num_seqs*max_blocks*4 < 2^32, num_blocks*num_kv_heads*block_size < 2^32",
         "all 6 buffer allocations fit in 64-bit address space (base + cap <= 2^64)",
     ]
     buffers = {
@@ -729,6 +737,7 @@ def paged_attention(z3: Any, *, target: str) -> KernelVerifyContext:
         witness_vars_int={
             "num_seqs": ns_int,
             "num_heads": nh_int,
+            "num_kv_heads": nkh_int,
             "max_blocks": mb_int,
             "num_blocks": nb_int,
             "ctx_len": ctx_int,

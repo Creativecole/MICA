@@ -7,7 +7,7 @@ Enforces:
 2. Defense-in-depth source scan across `formal/lean/Mica/*.lean` for forbidden bypasses
    (`sorry`, `admit`, `axiom`, `native_decide`, `bv_decide`, `unsafe`, `implemented_by`, `extern`).
 3. Verification report policy check (`--report path/to/report.json`):
-   - All required modules, kernels (5), and targets (gfx942, gfx950) present and non-empty.
+   - All required modules, registered kernels, and targets (gfx942, gfx950) present and non-empty.
    - Zero `FAILED`, `UNKNOWN`, `TIMEOUT`, `UNAVAILABLE`, or `UNSUPPORTED` artifacts.
    - Every SMT `PROVED` artifact has `preconditions_satisfiable == True` and `ir_verified == True`.
    - Live `spec_sha256` and `verifier_sha256` match the current repository.
@@ -35,6 +35,7 @@ from mica.verify_artifact import (
     compute_spec_sha256,
     compute_verifier_sha256,
     default_repo_root,
+    lean_inventory_errors,
     protected_paths,
     sha256_json,
 )
@@ -52,6 +53,10 @@ _FORBIDDEN_LEAN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("implemented_by", re.compile(r"@\[[^\]]*\bimplemented_by\b")),
     ("extern_attr", re.compile(r"@\[[^\]]*\bextern\b")),
 )
+
+
+# A quote inside a character literal must not consume the rest of the file.
+_LEAN_CHAR = re.compile(r"'(?:[^'\\\n]|\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.))'")
 
 
 def _strip_lean_comments_and_strings(source: str) -> str:
@@ -75,6 +80,8 @@ def _strip_lean_comments_and_strings(source: str) -> str:
                 i += 1
             continue
         if in_str:
+            if source[i] == "\n":
+                out.append("\n")
             if source[i] == "\\" and i + 1 < n:
                 i += 2
             elif source[i] == '"':
@@ -89,8 +96,13 @@ def _strip_lean_comments_and_strings(source: str) -> str:
                 i += 1
             continue
         if i + 1 < n and source[i : i + 2] == "/-":
+            out.append(" ")
             block_depth = 1
             i += 2
+            continue
+        if source[i] == "'" and (ch := _LEAN_CHAR.match(source, i)):
+            out.append("''")
+            i = ch.end()
             continue
         if source[i] == '"':
             in_str = True
@@ -105,7 +117,9 @@ def scan_lean_sources(repo_root: Path) -> list[str]:
     """Defense-in-depth scan of `formal/lean/Mica/*.lean` for forbidden proof bypasses."""
     lean_dir = repo_root / "formal" / "lean" / "Mica"
     errors: list[str] = []
-    lean_files = sorted(lean_dir.glob("*.lean"))
+    lean_files = sorted(lean_dir.rglob("*.lean"))
+    if (entry := lean_dir.with_suffix(".lean")).is_file():
+        lean_files.append(entry)
     if not lean_files:
         return [f"no Lean proof files found in {lean_dir}"]
     for path in lean_files:
@@ -169,23 +183,17 @@ def check_lean_kernel_audit(repo_root: Path) -> tuple[list[str], dict[str, Any] 
             errors.append(f"invalid JSON slice from AuditAxioms.lean: {raw[s : min(e + 1, s + 300)]}")
             return errors, None
 
-    if audit_doc.get("status") != "ok":
-        errors.append(f"AuditAxioms.lean reported non-ok status: {audit_doc.get('status')!r}")
-    if int(audit_doc.get("locked_def_count", 0)) < 14:
-        errors.append(
-            f"AuditAxioms.lean locked_def_count={audit_doc.get('locked_def_count', 0)} < 14 (core spec defs unlocked)"
-        )
-
-    by_name = {row["name"]: row for row in audit_doc.get("theorems", [])}
-    if not required_theorems:
-        errors.append("required_theorems.json has an empty required_theorems list")
-
+    errors.extend(lean_inventory_errors(audit_doc, req_doc))
+    by_name = {
+        row["name"]: row for row in audit_doc.get("theorems", [])
+        if isinstance(row, dict) and isinstance(row.get("name"), str)
+    }
     for name in required_theorems:
         row = by_name.get(name)
         if row is None:
             errors.append(f"required Lean theorem missing from kernel audit: `{name}`")
             continue
-        if not row.get("spec_locked", False):
+        if row.get("spec_locked") is not True or row.get("kind") != "theorem":
             errors.append(f"theorem `{name}` is not verified against SpecLock")
         axioms = set(row.get("axioms", []))
         bad_forbid = sorted(axioms & forbidden_axioms)
@@ -230,22 +238,15 @@ def check_report_policy(repo_root: Path, report_path: Path) -> list[str]:
     seen_addr: set[tuple[str, str]] = set()
     seen_reg: set[tuple[str, str]] = set()
 
-    kernel_symbol_to_key = {
-        "vadd_f32": "vadd",
-        "gemm_v1_naive": "gemm_v1",
-        "gemm_v2_lds_mfma": "gemm_v2",
-        "gemm_v3_swizzle_db": "gemm_v3",
-        "decode_gemv_stream": "decode_gemv",
-        "gemm_fp8_splitk": "gemm_v4",
-        "gemm_v5_128x128x64_w2x2": "gemm_v5",
-        "flash_attn_f32": "flash_attention",
-        "paged_attn_f32": "paged_attention",
-        "rmsnorm_f32": "rmsnorm",
-        "rope_f32": "rope",
-        "swiglu_f32": "swiglu",
-        "moe_topk_router_f32": "moe_topk_router",
-    }
+    from mica.verify_regalloc import _build_kernel_def
 
+    symbols = {
+        (_build_kernel_def(key, target).name, target): key
+        for target in manifest["required_targets"]
+        for key in set(manifest["required_kernels"]) | set(manifest["required_regalloc_kernels"])
+        if target in manifest["kernel_targets"].get(key, manifest["required_targets"])
+    }
+    seen_artifacts: set[tuple[str, str, str]] = set()
     for idx, art in enumerate(artifacts):
         label = f"artifact[{idx}]({art.get('kernel_symbol')}/{art.get('target')})"
         if art.get("schema_version") != SCHEMA_VERSION:
@@ -268,6 +269,10 @@ def check_report_policy(repo_root: Path, report_path: Path) -> list[str]:
             continue
         kind = str(input_art.get("kind", ""))
         seen_kinds.add(kind)
+        identity = kind, str(art.get("kernel_symbol")), str(art.get("target"))
+        if identity in seen_artifacts:
+            errors.append(f"{label}: duplicate proof artifact {kind}")
+        seen_artifacts.add(identity)
 
         ci = input_art.get("canonical_inputs")
         if not isinstance(ci, dict):
@@ -334,8 +339,10 @@ def check_report_policy(repo_root: Path, report_path: Path) -> list[str]:
                 for hkey in ("ir_sha256", "asm_sha256", "co_sha256", "args_sha256", "compile_options_sha256"):
                     if not isinstance(ci.get(hkey), str) or not _SHA256_RE.match(ci[hkey]):
                         errors.append(f"{label}: missing/invalid {hkey} in canonical_inputs")
-            kkey = kernel_symbol_to_key.get(str(art.get("kernel_symbol")))
-            if kkey:
+            kkey = symbols.get(identity[1:])
+            if not kkey:
+                errors.append(f"{label}: unknown kernel or target")
+            else:
                 seen_addr.add((kkey, str(art.get("target"))))
         elif kind == "regalloc_translation_validation":
             if not cov.get("ir_verified") or cov.get("host_only"):
@@ -346,8 +353,10 @@ def check_report_policy(repo_root: Path, report_path: Path) -> list[str]:
                 for hkey in ("ir_sha256", "asm_sha256", "co_sha256", "args_sha256", "compile_options_sha256"):
                     if not isinstance(ci.get(hkey), str) or not _SHA256_RE.match(ci[hkey]):
                         errors.append(f"{label}: missing/invalid {hkey} in canonical_inputs")
-            kkey = kernel_symbol_to_key.get(str(art.get("kernel_symbol")))
-            if kkey:
+            kkey = symbols.get(identity[1:])
+            if not kkey:
+                errors.append(f"{label}: unknown kernel or target")
+            else:
                 seen_reg.add((kkey, str(art.get("target"))))
         elif kind == "lean4_theorems":
             if status != "PROVED":
@@ -363,24 +372,29 @@ def check_report_policy(repo_root: Path, report_path: Path) -> list[str]:
         elif kind == "layout_certificate_bridge":
             if status != "CHECKED":
                 errors.append(f"{label}: layout_certificate_bridge must have status CHECKED, got {status!r}")
-            if chk_ob < 10:
-                errors.append(f"{label}: layout_certificate_bridge checked_obligations={chk_ob} < 10")
+            cases = [p.get("id") for p in proved_props if isinstance(p, dict)]
+            if sorted(cases) != sorted(manifest["required_layout_cases"]) or chk_ob != len(cases):
+                errors.append(f"{label}: checked layout cases differ from the manifest")
 
     required_targets = list(manifest["required_targets"])
     required_kernels = list(manifest["required_kernels"])
     required_regalloc_kernels = list(manifest.get("required_regalloc_kernels", required_kernels))
 
-    if "lean4_theorems" not in seen_kinds:
-        errors.append("missing required `lean4_theorems` artifact in report")
-    if "layout_certificate_bridge" not in seen_kinds:
-        errors.append("missing required `layout_certificate_bridge` artifact in report")
+    required_modules = manifest["required_modules"]
+    if sorted(seen_kinds) != sorted(required_modules):
+        errors.append(f"proof modules {sorted(seen_kinds)} differ from {required_modules}")
+    for kind in ("lean4_theorems", "layout_certificate_bridge"):
+        if kind not in seen_kinds:
+            errors.append(f"missing required `{kind}` artifact in report")
+        elif sum(k == kind for k, _, _ in seen_artifacts) != 1:
+            errors.append(f"expected exactly one {kind} artifact")
 
     for tgt in required_targets:
         for k in required_kernels:
-            if (k, tgt) not in seen_addr:
+            if tgt in manifest["kernel_targets"].get(k, required_targets) and (k, tgt) not in seen_addr:
                 errors.append(f"missing required SMT address safety proof for ({k}, {tgt})")
         for k in required_regalloc_kernels:
-            if (k, tgt) not in seen_reg:
+            if tgt in manifest["kernel_targets"].get(k, required_targets) and (k, tgt) not in seen_reg:
                 errors.append(f"missing required regalloc validation for ({k}, {tgt})")
 
     return errors

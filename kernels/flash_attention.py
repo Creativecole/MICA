@@ -24,6 +24,8 @@ def flash_attention_grid(
         raise ValueError("flash_attention supports head_dim in (64, 128)")
     if seq_q > 65535 or batch_heads > 65535:
         raise ValueError("grid dimensions exceed 16-bit limit")
+    if batch_heads * seq_kv >= 1 << 32 or seq_kv * head_dim * 4 >= 1 << 32:
+        raise ValueError("KV row index or descriptor byte count exceeds 32 bits")
     return seq_q, batch_heads, 1
 
 

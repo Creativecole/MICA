@@ -98,7 +98,7 @@ def test_rmsnorm(target: str, wgsize: int, hidden: int) -> None:
     w = rng.normal(1, 0.2, (hidden,)).astype(np.float32)
     kdef = build_rmsnorm(target=target, wgsize=wgsize)
     orig, opt = _compile_verify_opt(kdef, target)
-    grid = rmsnorm_grid(rows, hidden)
+    grid = rmsnorm_grid(rows, hidden, wgsize=wgsize)
 
     def make_args():
         return (x.copy(), w.copy(), np.full((rows, hidden), -9.0, dtype=np.float32), rows, hidden, eps)
@@ -206,7 +206,11 @@ def test_paged_attention_gqa(target: str) -> None:
         gqa_ratio=num_heads // num_kv_heads,
     )
     orig, opt = _compile_verify_opt(kdef, target)
-    grid = paged_attention_grid(num_seqs, num_heads, head_dim)
+    grid = paged_attention_grid(
+        num_seqs, num_heads, head_dim,
+        num_kv_heads=num_kv_heads, num_blocks=num_blocks, max_blocks=max_blocks,
+        block_size=block_size, gqa_ratio=num_heads // num_kv_heads,
+    )
 
     def make_args():
         return (
@@ -275,7 +279,7 @@ def test_gemm_fp8_splitk_and_reduce(target: str) -> None:
     k_red = build_splitk_reduce(target=target)
     orig_r, opt_r = _compile_verify_opt(k_red, target)
     total = m * n
-    grid_r = splitk_reduce_grid(total)
+    grid_r = splitk_reduce_grid(total, split_k=split_k)
 
     def make_r_args():
         return (partials.copy(), np.zeros((m, n), dtype=np.float32), total, split_k)
@@ -364,3 +368,47 @@ def test_moe_topk_router_and_ties(target: str, top_k: int, renorm: bool) -> None
             ref_w = ref_w / np.sum(ref_w)
         np.testing.assert_array_equal(got_id[t], order.astype(np.uint32))
         np.testing.assert_allclose(got_w[t], ref_w, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("wgsize", range(64, 1025, 64))
+def test_last_fp32_workgroup_fits_byte_offsets(wgsize):
+    limit = min((1 << 30) - 1, ((1 << 30) // wgsize) * wgsize)
+    for grid in (swiglu_grid, lambda n, **kw: rmsnorm_grid(1, n, **kw)):
+        assert grid(limit, wgsize=wgsize)
+        with pytest.raises(ValueError):
+            grid(limit + 1, wgsize=wgsize)
+
+
+@pytest.mark.parametrize("heads,dim", [(1, 64), (1, 128), (65535, 64)])
+def test_flash_kv_row_and_byte_limits(heads, dim):
+    limit = ((1 << 32) - 1) // max(heads, 4 * dim)
+    assert flash_attention_grid(heads, 1, limit, dim) == (1, heads, 1)
+    with pytest.raises(ValueError):
+        flash_attention_grid(heads, 1, limit + 1, dim)
+
+
+def test_paged_table_and_kv_limits():
+    options = dict(num_kv_heads=2, gqa_ratio=2, num_blocks=(1 << 27) - 1, max_blocks=16384)
+    assert paged_attention_grid(65535, 4, 64, **options) == (4, 65535, 1)
+    for changes in (
+        {"max_blocks": 16385}, {"num_blocks": 1 << 27}, {"num_kv_heads": 3},
+        {"max_blocks": 0}, {"num_blocks": 0}, {"block_size": 3}, {"gqa_ratio": 4},
+        {"block_size": 1 << 20, "num_blocks": 1},
+    ):
+        with pytest.raises(ValueError):
+            paged_attention_grid(65535, 4, 64, **(options | changes))
+
+
+def test_descriptor_limits_cover_partial_planes_and_mxfp4():
+    from kernels import gemm_v5_reduce_grid
+
+    for grid in (lambda n, s: splitk_reduce_grid(n, split_k=s),
+                 lambda n, s: gemm_v5_reduce_grid(1, n, split_k=s)):
+        assert grid((1 << 29) - 2, 2)[0] == 1 << 21
+        for n, parts in [(1 << 29, 2), (2, 0), (2, -1)]:
+            with pytest.raises(ValueError):
+                grid(n, parts)
+    assert gemm_mxfp4_grid(16, 16, (1 << 29) - 128) == (1, 1, 1)
+    for dims in ((16, 16, 1 << 29), (32768, 32768, 128)):
+        with pytest.raises(ValueError, match="32-bit"):
+            gemm_mxfp4_grid(*dims)

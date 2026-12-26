@@ -15,7 +15,7 @@ from mica.address.state import Instruction, SymbolicState
 
 def scalar_load(state: SymbolicState, ins: Instruction) -> None:
     base_pair = state._read_phys_tuple(ins.srcs[0], 2, ins.pc)
-    if not (getattr(base_pair[0], "_is_kernarg_lo", False) and getattr(base_pair[1], "_is_kernarg_hi", False)):
+    if (base_pair[0].kernarg_part, base_pair[1].kernarg_part) != ("lo", "hi"):
         if ins.mnemonic != "s_load_dword":
             raise UnsupportedError(f"pc:{ins.pc}", f"{ins.mnemonic} from non-kernarg base pointer")
         off_sym = state._read_operand(ins.srcs[1], ins.pc)
@@ -60,12 +60,14 @@ def scalar_load(state: SymbolicState, ins: Instruction) -> None:
     if ins.mnemonic == "s_load_dwordx2":
         if sz != 8 or hi is None or count != 2:
             raise UnsupportedError(f"pc:{ins.pc}", f"s_load_dwordx2 size mismatch at offset {off}")
-        state.regs[(f, start)] = lo
-        state.regs[(f, start + 1)] = hi
+        state._write_register(f, start, lo)
+        state._write_register(f, start + 1, hi)
     else:
         if sz != 4 or count != 1:
             raise UnsupportedError(f"pc:{ins.pc}", f"s_load_dword size mismatch at offset {off}")
-        state.regs[(f, start)] = lo
+        state._write_register(f, start, lo)
+    if ins.record_mem:
+        state.kernarg_pcs.add(ins.pc)
 
 
 def buffer_load(state: SymbolicState, ins: Instruction) -> None:

@@ -25,6 +25,7 @@ _NON_ADDRESS_DATA_OPS: frozenset[str] = frozenset(
         "v_mfma_f32_32x32x8_f16",
         "v_mfma_f32_16x16x32_bf16",
         "v_mfma_f32_16x16x32_fp8_fp8",
+        "v_mfma_scale_f32_16x16x128_f8f6f4",
         "v_exp_f32",
         "v_rcp_f32",
         "v_rsq_f32",
@@ -38,6 +39,7 @@ _SYNC_AND_NOP_OPS: frozenset[str] = frozenset(
         "s_waitcnt",
         "s_nop",
         "s_barrier",
+        "s_setprio",
         "s_endpgm",
     }
 )
@@ -50,6 +52,7 @@ _EFFECTS: dict[str, Callable[[SymbolicState, Instruction], None]] = {
     "s_add_i32": arithmetic.add_signed,
     "s_addc_u32": arithmetic.add_carry,
     "v_addc_co_u32": arithmetic.add_carry,
+    "s_min_u32": arithmetic.minimum_u32,
     "s_sub_u32": arithmetic.subtract,
     "v_sub_u32": arithmetic.subtract,
     "s_subb_u32": arithmetic.subtract_borrow,
@@ -133,9 +136,17 @@ class CDNASymbolicMachine(SymbolicState):
         effect = masks.compare if mn.startswith(("v_cmp_", "s_cmp_")) else _EFFECTS.get(mn)
         if effect is None:
             raise UnsupportedError(f"pc:{pc}", f"unrecognized instruction '{mn}'")
+        try:
+            offset = int(kv.get("offset", "0"), 0)
+        except ValueError as exc:
+            raise UnsupportedError(f"pc:{pc}", "expected an integer offset") from exc
+        if mn.startswith("ds_") and not 0 <= offset < 1 << 16:
+            raise UnsupportedError(f"pc:{pc}", f"DS offset {offset} exceeds the 16-bit encoding")
+        if mn == "ds_bpermute_b32" and offset:
+            raise UnsupportedError(f"pc:{pc}", "ds_bpermute_b32 with a nonzero offset")
         effect(self, Instruction(
             pc=pc, mnemonic=mn, dsts=dsts, srcs=srcs, flags=flags,
-            offset=int(kv.get("offset", "0")), lds_access=instr.get("lds_access"),
+            offset=offset, lds_access=instr.get("lds_access"),
             phase=phase, path_cond_int=path_cond_int, path_cond_bv=path_cond_bv,
             record_mem=record_mem,
         ))

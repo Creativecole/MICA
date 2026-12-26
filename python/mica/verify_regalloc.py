@@ -16,11 +16,10 @@ from typing import Any, Callable, Mapping, Sequence
 from mica import _native
 from mica.compiler import CompiledKernel, compile
 from mica.dsl import Args, Builder, KernelDef
+from mica.regalloc_check import cross_check_regalloc_with_z3
 from mica.verify_artifact import (
-    build_proof_artifact,
-    compute_spec_sha256,
-    compute_verifier_sha256,
-    default_repo_root,
+    KernelProof,
+    ProofSurface,
     ensure_repo_on_syspath,
 )
 
@@ -38,6 +37,11 @@ SUPPORTED_KERNELS: tuple[str, ...] = (
     "rope",
     "swiglu",
     "moe_topk_router",
+    "splitk_reduce",
+    "gemm_v5_splitk_reduce",
+    "gemm_mxfp4",
+    "gemm_v5_streamk",
+    "gemm_v5_streamk_fixup",
 )
 
 SUPPORTED_TARGETS: tuple[str, ...] = ("gfx942", "gfx950")
@@ -49,15 +53,18 @@ TRUSTED_REGALLOC_ASSUMPTIONS: tuple[str, ...] = (
 )
 
 
-def _build_kernel_def(kernel_key: str, target: str) -> KernelDef:
+def _build_kernel_def(kernel_key: str, target: str, *, cfg: Any = None) -> KernelDef:
     ensure_repo_on_syspath()
     from kernels.decode_gemv import build_decode_gemv
     from kernels.flash_attention import build_flash_attention
     from kernels.gemm_v1_naive import build_gemm_v1_naive
     from kernels.gemm_v2_lds_mfma import build_gemm_v2_lds_mfma
     from kernels.gemm_v3_swizzle_db import build_gemm_v3_swizzle_db
-    from kernels.gemm_v4_fp8_splitk import build_gemm_fp8_splitk
-    from kernels.gemm_v5_tiled import GemmV5Config, build_gemm_v5_tiled
+    from kernels.gemm_v4_fp8_splitk import build_gemm_fp8_splitk, build_gemm_mxfp4_cdna4, build_splitk_reduce
+    from kernels.gemm_v5_tiled import (
+        GemmV5Config, build_gemm_v5_splitk_reduce, build_gemm_v5_streamk,
+        build_gemm_v5_streamk_fixup, build_gemm_v5_tiled,
+    )
     from kernels.moe_topk_router import build_moe_topk_router
     from kernels.paged_attention import build_paged_attention
     from kernels.rmsnorm import build_rmsnorm
@@ -65,6 +72,15 @@ def _build_kernel_def(kernel_key: str, target: str) -> KernelDef:
     from kernels.swiglu import build_swiglu
     from kernels.vadd import build_vadd
 
+    if kernel_key in ("gemm_v5", "gemm_v5_streamk", "gemm_v5_streamk_fixup"):
+        tile = GemmV5Config(target=target) if cfg is None else cfg
+        if not isinstance(tile, GemmV5Config) or tile.target != target:
+            raise ValueError("expected a GEMM v5 configuration matching the verification target")
+        if kernel_key == "gemm_v5_streamk_fixup":
+            return build_gemm_v5_streamk_fixup(tile.tile_m, tile.tile_n, target=target)
+        return (build_gemm_v5_tiled if kernel_key == "gemm_v5" else build_gemm_v5_streamk)(tile)
+    if cfg is not None:
+        raise ValueError(f"{kernel_key} does not accept cfg")
     builders: dict[str, Callable[..., KernelDef]] = {
         "vadd": build_vadd,
         "gemm_v1": build_gemm_v1_naive,
@@ -72,7 +88,9 @@ def _build_kernel_def(kernel_key: str, target: str) -> KernelDef:
         "gemm_v3": build_gemm_v3_swizzle_db,
         "decode_gemv": build_decode_gemv,
         "gemm_v4": build_gemm_fp8_splitk,
-        "gemm_v5": lambda *, target: build_gemm_v5_tiled(GemmV5Config(target=target)),
+        "gemm_v5_splitk_reduce": build_gemm_v5_splitk_reduce,
+        "splitk_reduce": build_splitk_reduce,
+        "gemm_mxfp4": build_gemm_mxfp4_cdna4,
         "flash_attention": build_flash_attention,
         "paged_attention": build_paged_attention,
         "rmsnorm": build_rmsnorm,
@@ -127,186 +145,34 @@ def validate_compiled_regalloc(compiled: CompiledKernel) -> dict[str, Any]:
     return json.loads(_native.validate_compiled_regalloc_json(compiled._artifact_json))
 
 
-def cross_check_regalloc_with_z3(
-    virtual_prog: Mapping[str, Any],
-    claim: Mapping[str, Any],
-    *,
-    timeout_ms: int = 10000,
-) -> dict[str, Any]:
-    """Independently cross-checks register bounds, alignment, pinning, and live-set disjointness in Z3."""
-    t0 = time.perf_counter()
-    try:
-        import z3  # type: ignore[import-untyped]
-    except ImportError:
-        return {
-            "status": "UNAVAILABLE",
-            "reason": "z3-solver is not installed",
-            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
-        }
-
-    values = virtual_prog["values"]
-    instrs = virtual_prog["instrs"]
-    assignments = {int(k): int(v) for k, v in claim["assignments"].items()}
-    file_limits = {"V": 256, "S": 102, "A": 256}
-
-    # Build minimal independent CFG and backward liveness in Python.
-    n = len(instrs)
-    labels: dict[str, int] = {}
-    for idx, ins in enumerate(instrs):
-        if ins.get("label"):
-            labels[ins["label"]] = idx
-    succs: list[list[int]] = [[] for _ in range(n)]
-    for idx, ins in enumerate(instrs):
-        mnem = str(ins.get("mnemonic", ""))
-        if ins.get("label") and not mnem:
-            if idx + 1 < n:
-                succs[idx].append(idx + 1)
-            continue
-        if mnem == "s_endpgm":
-            continue
-        if mnem == "s_branch" or mnem.startswith("s_cbranch_"):
-            for op in list(ins.get("srcs", [])) + list(ins.get("dsts", [])):
-                if isinstance(op, dict) and "Label" in op and op["Label"] in labels:
-                    succs[idx].append(labels[op["Label"]])
-            if mnem != "s_branch" and idx + 1 < n:
-                succs[idx].append(idx + 1)
-        elif idx + 1 < n:
-            succs[idx].append(idx + 1)
-
-    defs: list[set[int]] = [set() for _ in range(n)]
-    whole_defs: list[set[int]] = [set() for _ in range(n)]
-    uses: list[set[int]] = [set() for _ in range(n)]
-    for idx, ins in enumerate(instrs):
-        mnem = str(ins.get("mnemonic", "")).lower()
-        is_rmw = mnem.startswith(
-            ("s_addk_", "s_mulk_", "s_bitset0_", "s_bitset1_", "v_fmac_", "v_mac_", "v_pk_fmac_", "v_dot")
-        )
-        for op in ins.get("dsts", []):
-            if isinstance(op, dict) and "Virt" in op:
-                vid = int(op["Virt"])
-                defs[idx].add(vid)
-                if is_rmw:
-                    uses[idx].add(vid)
-                else:
-                    whole_defs[idx].add(vid)
-            elif isinstance(op, dict) and "VirtSlice" in op:
-                vid = int(op["VirtSlice"]["id"])
-                defs[idx].add(vid)
-        for op in ins.get("srcs", []):
-            if isinstance(op, dict) and "Virt" in op:
-                uses[idx].add(int(op["Virt"]))
-            elif isinstance(op, dict) and "VirtSlice" in op:
-                uses[idx].add(int(op["VirtSlice"]["id"]))
-
-    live_in: list[set[int]] = [set() for _ in range(n)]
-    live_out: list[set[int]] = [set() for _ in range(n)]
-    changed = True
-    while changed:
-        changed = False
-        for idx in range(n - 1, -1, -1):
-            out_s: set[int] = set()
-            for sc in succs[idx]:
-                out_s |= live_in[sc]
-            in_s = (out_s - whole_defs[idx]) | uses[idx]
-            if out_s != live_out[idx] or in_s != live_in[idx]:
-                live_out[idx] = out_s
-                live_in[idx] = in_s
-                changed = True
-    if n > 0:
-        for v in values:
-            if v.get("entry_live"):
-                live_in[0].add(int(v["id"]))
-
-    pairs: set[tuple[int, int]] = set()
-    by_id = {int(v["id"]): v for v in values}
-
-    def add_pair(a: int, b: int) -> None:
-        if a != b and by_id[a]["file"] == by_id[b]["file"]:
-            pairs.add((a, b) if a < b else (b, a))
-
-    for idx in range(n):
-        lin = sorted(live_in[idx])
-        for i in range(len(lin)):
-            for j in range(i + 1, len(lin)):
-                add_pair(lin[i], lin[j])
-        lout = sorted(live_out[idx])
-        for i in range(len(lout)):
-            for j in range(i + 1, len(lout)):
-                add_pair(lout[i], lout[j])
-        for d in defs[idx]:
-            for o in lout:
-                add_pair(d, o)
-            for d2 in defs[idx]:
-                add_pair(d, d2)
-
-    # Encode concrete assignment constraints in Z3 and check satisfiability (valid iff SAT).
-    s = z3.Solver()
-    s.set("timeout", timeout_ms)
-    reg_vars: dict[int, Any] = {}
-    for v in values:
-        vid = int(v["id"])
-        if vid not in assignments:
-            return {
-                "status": "FAILED",
-                "reason": f"missing assignment for value {vid}",
-                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
-            }
-        rv = z3.Int(f"r_{vid}")
-        reg_vars[vid] = rv
-        dwords = int(v["dwords"])
-        align = max(1, int(v["align"]))
-        limit = file_limits[str(v["file"])]
-        s.add(rv == assignments[vid])
-        s.add(rv >= 0, rv + dwords <= limit, (rv % align) == 0)
-        if v.get("pinned") is not None:
-            s.add(rv == int(v["pinned"]))
-
-    for a, b in sorted(pairs):
-        wa = int(by_id[a]["dwords"])
-        wb = int(by_id[b]["dwords"])
-        s.add(z3.Or(reg_vars[a] + wa <= reg_vars[b], reg_vars[b] + wb <= reg_vars[a]))
-
-    res = s.check()
-    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-    if res == z3.sat:
-        return {
-            "status": "CHECKED",
-            "pairs_checked": len(pairs),
-            "values_checked": len(values),
-            "elapsed_ms": elapsed_ms,
-        }
-    if res == z3.unsat:
-        return {
-            "status": "FAILED",
-            "reason": "Z3 found concrete assignment violates bounds, alignment, pinning, or interference constraints",
-            "pairs_checked": len(pairs),
-            "elapsed_ms": elapsed_ms,
-        }
-    reason = str(s.reason_unknown())
-    st = "TIMEOUT" if "timeout" in reason.lower() or "canceled" in reason.lower() else "UNKNOWN"
-    return {"status": st, "reason": reason, "elapsed_ms": elapsed_ms}
-
-
 def verify_kernel_regalloc(
     kernel_key: str,
     *,
     target: str = "gfx942",
     z3_crosscheck: bool = True,
+    cfg: Any = None,
     timeout_ms: int = 10000,
     repo_root: str | Path | None = None,
     proof_artifact_location: str = "",
 ) -> dict[str, Any]:
     """Compiles a kernel and independently validates its register allocation, returning `mica.proof.v1`."""
-    t0 = time.perf_counter()
-    norm_target = target.lower()
-    if norm_target not in SUPPORTED_TARGETS:
-        raise ValueError(f"unsupported target {target!r}")
-    root = Path(repo_root) if repo_root is not None else default_repo_root()
-    spec_sha = compute_spec_sha256(root)
-    verifier_sha = compute_verifier_sha256(root)
+    run = KernelProof(ProofSurface.read(repo_root), kernel_key, target.lower())
+    if cfg is not None:
+        run.compiled = compile(_build_kernel_def(kernel_key, run.target, cfg=cfg))
+    return _verify_regalloc(run, z3_crosscheck=z3_crosscheck, timeout_ms=timeout_ms,
+                            proof_artifact_location=proof_artifact_location)
 
-    kdef = _build_kernel_def(kernel_key, norm_target)
-    compiled = compile(kdef)
+
+def _verify_regalloc(
+    run: KernelProof, *, z3_crosscheck: bool, timeout_ms: int, proof_artifact_location: str = "",
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    kernel_key, norm_target = run.key, run.target
+    if norm_target not in SUPPORTED_TARGETS:
+        raise ValueError(f"unsupported target {norm_target!r}")
+    if run.compiled is None:
+        run.compiled = compile(_build_kernel_def(kernel_key, norm_target))
+    compiled = run.compiled
     pre, phys, claim = extract_regalloc_triple(compiled)
     rust_rep = validate_compiled_regalloc(compiled)
 
@@ -361,7 +227,6 @@ def verify_kernel_regalloc(
             overall_status = _merge_status(overall_status, str(z3_rep["status"]))
             counterexamples.append({"kind": "z3_regalloc_crosscheck", "detail": z3_rep})
 
-    co_bytes = compiled.emit_co()
     preconditions = [
         f"target == {norm_target}",
         f"wgsize == {phys['wgsize']}",
@@ -369,10 +234,8 @@ def verify_kernel_regalloc(
         "physical_ir allows only pure s_nop 0..=15 hazard insertions relative to virtual_ir",
     ]
     checked_count = sum(1 for p in props if p["status"] == "CHECKED")
-    return build_proof_artifact(
+    return run.artifact(
         kind="regalloc_translation_validation",
-        target=norm_target,
-        kernel_symbol=compiled.name,
         proof_backend="mica-verify:0.1.0+z3" if z3_crosscheck else "mica-verify:0.1.0",
         status=overall_status,
         preconditions=preconditions,
@@ -396,13 +259,8 @@ def verify_kernel_regalloc(
         },
         elapsed_ms=(time.perf_counter() - t0) * 1000.0,
         ir={"virtual": pre, "physical": phys},
-        asm=compiled.asm,
-        co=co_bytes,
         args=phys["args"],
         compile_options={"insert_hazards": True, "verify_waits": True, "verify_regalloc": True},
-        spec_sha256=spec_sha,
-        verifier_sha256=verifier_sha,
-        repo_root=root,
     )
 
 
@@ -452,13 +310,24 @@ def _recompute_alloc_counts(virtual_prog: Mapping[str, Any], assignments: Mappin
     return alloc["V"], alloc["S"], alloc["A"]
 
 
-def run_regalloc_mutation_suite() -> list[dict[str, Any]]:
-    """Injects 11 distinct register-allocation defects and verifies `mica-verify` rejects every single one."""
+def run_regalloc_mutation_suite(*, z3_crosscheck: bool = False) -> list[dict[str, Any]]:
+    """Require the expected diagnostic for each independent allocation mutation."""
     results: list[dict[str, Any]] = []
+
+    def validate(pre, phys, claim, **kwargs):
+        report = validate_regalloc_raw(pre, phys, claim, **kwargs)
+        if z3_crosscheck:
+            report["cross_check"] = cross_check_regalloc_with_z3(pre, claim)
+        return report
 
     def record(case_id: str, description: str, rep: Mapping[str, Any], expected_codes: Sequence[str]) -> None:
         codes = [str(v["code"]) for v in rep.get("violations", [])]
         caught = rep.get("status") == "FAILED" and any(c in expected_codes for c in codes)
+        cross = rep.get("cross_check")
+        if cross is not None:
+            # The two physical-only mutations do not alter the virtual IR or allocation claim.
+            physical_only = case_id in ("regalloc_file_mismatch", "regalloc_mutated_src_operand")
+            caught &= cross["status"] == ("CHECKED" if physical_only else "FAILED")
         results.append(
             {
                 "case_id": case_id,
@@ -467,6 +336,7 @@ def run_regalloc_mutation_suite() -> list[dict[str, Any]]:
                 "violation_codes": codes,
                 "expected_codes": list(expected_codes),
                 "passed": caught,
+                "cross_check": cross,
                 "violations": rep.get("violations", []),
             }
         )
@@ -474,12 +344,12 @@ def run_regalloc_mutation_suite() -> list[dict[str, Any]]:
     # Base compiled kernel: vadd_f32 (real compiled virtual/physical triple).
     vadd_compiled = compile(_build_kernel_def("vadd", "gfx942"))
     vadd_pre, vadd_phys, vadd_claim = extract_regalloc_triple(vadd_compiled)
-    assert validate_regalloc_raw(vadd_pre, vadd_phys, vadd_claim, allow_inserted_nops=True)["status"] == "CHECKED"
+    assert validate(vadd_pre, vadd_phys, vadd_claim, allow_inserted_nops=True)["status"] == "CHECKED"
 
     # Base compiled kernel: gemm_v1_naive (has a K loop!).
     gemm1_compiled = compile(_build_kernel_def("gemm_v1", "gfx942"))
     gemm1_pre, gemm1_phys, gemm1_claim = extract_regalloc_triple(gemm1_compiled)
-    assert validate_regalloc_raw(gemm1_pre, gemm1_phys, gemm1_claim, allow_inserted_nops=True)["status"] == "CHECKED"
+    assert validate(gemm1_pre, gemm1_phys, gemm1_claim, allow_inserted_nops=True)["status"] == "CHECKED"
 
     by_name_vadd = {v["name"]: int(v["id"]) for v in vadd_pre["values"]}
 
@@ -493,7 +363,7 @@ def run_regalloc_mutation_suite() -> list[dict[str, Any]]:
     record(
         "regalloc_live_overlap",
         "Assign two simultaneously live VGPRs (a, c in vadd) to the same physical VGPR",
-        validate_regalloc_raw(vadd_pre, m1_phys, m1_claim, allow_inserted_nops=False),
+        validate(vadd_pre, m1_phys, m1_claim, allow_inserted_nops=False),
         ("LIVE_OVERLAP", "ASYNC_LOAD_OVERWRITE"),
     )
 
@@ -507,7 +377,7 @@ def run_regalloc_mutation_suite() -> list[dict[str, Any]]:
     record(
         "regalloc_partial_tuple_overlap",
         "Partially overlap 4-SGPR descriptors rsrc_x and rsrc_y by 2 dwords",
-        validate_regalloc_raw(vadd_pre, m2_phys, m2_claim, allow_inserted_nops=False),
+        validate(vadd_pre, m2_phys, m2_claim, allow_inserted_nops=False),
         ("LIVE_OVERLAP", "ALIGNMENT_VIOLATION"),
     )
 
@@ -520,7 +390,7 @@ def run_regalloc_mutation_suite() -> list[dict[str, Any]]:
     record(
         "regalloc_broken_pinned",
         "Break hardware ABI pinned constraint by moving tid_x from v0 to v15",
-        validate_regalloc_raw(vadd_pre, m3_phys, m3_claim, allow_inserted_nops=False),
+        validate(vadd_pre, m3_phys, m3_claim, allow_inserted_nops=False),
         ("PINNED_MISMATCH",),
     )
 
@@ -533,7 +403,7 @@ def run_regalloc_mutation_suite() -> list[dict[str, Any]]:
     record(
         "regalloc_broken_alignment",
         "Break 4-SGPR alignment constraint on rsrc_x (assign to s[42:45])",
-        validate_regalloc_raw(vadd_pre, m4_phys, m4_claim, allow_inserted_nops=False),
+        validate(vadd_pre, m4_phys, m4_claim, allow_inserted_nops=False),
         ("ALIGNMENT_VIOLATION",),
     )
 
@@ -545,7 +415,7 @@ def run_regalloc_mutation_suite() -> list[dict[str, Any]]:
     record(
         "regalloc_exceeds_limit",
         "Exceed gfx942 256-VGPR hardware limit by assigning out to v256",
-        validate_regalloc_raw(vadd_pre, m5_phys, m5_claim, allow_inserted_nops=False),
+        validate(vadd_pre, m5_phys, m5_claim, allow_inserted_nops=False),
         ("PHYS_RANGE_EXCEEDS_LIMIT",),
     )
 
@@ -554,7 +424,7 @@ def run_regalloc_mutation_suite() -> list[dict[str, Any]]:
     record(
         "regalloc_file_mismatch",
         "Change register file of VGPR `out` to SGPR in physical IR",
-        validate_regalloc_raw(vadd_pre, m6_phys, vadd_claim, allow_inserted_nops=False),
+        validate(vadd_pre, m6_phys, vadd_claim, allow_inserted_nops=False),
         ("REG_FILE_MISMATCH", "OPERAND_REWRITE_MISMATCH"),
     )
 
@@ -565,7 +435,7 @@ def run_regalloc_mutation_suite() -> list[dict[str, Any]]:
     record(
         "regalloc_missing_assignment",
         "Delete physical assignment for virtual value `out`",
-        validate_regalloc_raw(vadd_pre, vadd_phys, m7_claim, allow_inserted_nops=True),
+        validate(vadd_pre, vadd_phys, m7_claim, allow_inserted_nops=True),
         ("MISSING_ASSIGNMENT",),
     )
 
@@ -581,7 +451,7 @@ def run_regalloc_mutation_suite() -> list[dict[str, Any]]:
     record(
         "regalloc_mutated_src_operand",
         "Mutate one source operand physical register index in v_add_f32",
-        validate_regalloc_raw(vadd_pre, m8_phys, vadd_claim, allow_inserted_nops=True),
+        validate(vadd_pre, m8_phys, vadd_claim, allow_inserted_nops=True),
         ("OPERAND_REWRITE_MISMATCH",),
     )
 
@@ -595,7 +465,7 @@ def run_regalloc_mutation_suite() -> list[dict[str, Any]]:
     record(
         "regalloc_loop_early_reuse",
         "Reuse loop-carried `acc` VGPR for `prod_0` inside gemm_v1 K-loop",
-        validate_regalloc_raw(gemm1_pre, m9_phys, m9_claim, allow_inserted_nops=False),
+        validate(gemm1_pre, m9_phys, m9_claim, allow_inserted_nops=False),
         ("LIVE_OVERLAP",),
     )
 
@@ -623,7 +493,7 @@ def run_regalloc_mutation_suite() -> list[dict[str, Any]]:
     record(
         "regalloc_async_load_overwrite",
         "Overwrite unwaited async buffer_load_dword destination before s_waitcnt vmcnt(0)",
-        validate_regalloc_raw(apre, m10_phys, m10_claim, allow_inserted_nops=False),
+        validate(apre, m10_phys, m10_claim, allow_inserted_nops=False),
         ("ASYNC_LOAD_OVERWRITE",),
     )
 
@@ -633,7 +503,7 @@ def run_regalloc_mutation_suite() -> list[dict[str, Any]]:
     record(
         "regalloc_forged_resource_stats",
         "Under-report allocated VGPR count in allocation resource summary",
-        validate_regalloc_raw(vadd_pre, vadd_phys, m11_claim, allow_inserted_nops=True),
+        validate(vadd_pre, vadd_phys, m11_claim, allow_inserted_nops=True),
         ("RESOURCE_ALLOCATED_MISMATCH",),
     )
 
@@ -663,7 +533,7 @@ def run_regalloc_mutation_suite() -> list[dict[str, Any]]:
     record(
         "regalloc_async_saturation_16_overwrite",
         "Overwrite oldest of 16 unwaited ds_read_b32 destinations past lgkmcnt saturation cap (15)",
-        validate_regalloc_raw(sat_pre, m12_phys, m12_claim, allow_inserted_nops=False),
+        validate(sat_pre, m12_phys, m12_claim, allow_inserted_nops=False),
         ("ASYNC_LOAD_OVERWRITE",),
     )
 
@@ -709,7 +579,7 @@ def run_regalloc_mutation_suite() -> list[dict[str, Any]]:
     record(
         "regalloc_explicit_phys_clobber",
         "Assign virtual `tmp` to explicit Phys v10 live across `tmp`'s definition",
-        validate_regalloc_raw(ppre_mut, m13_phys, m13_claim, allow_inserted_nops=False),
+        validate(ppre_mut, m13_phys, m13_claim, allow_inserted_nops=False),
         ("EXPLICIT_PHYS_CONFLICT",),
     )
 
@@ -739,8 +609,49 @@ def run_regalloc_mutation_suite() -> list[dict[str, Any]]:
     record(
         "regalloc_rmw_bitset_clobber",
         "Alias `s_other` with RMW destination `s_acc` across `s_bitset0_b32`",
-        validate_regalloc_raw(rpre, m14_phys, m14_claim, allow_inserted_nops=False),
+        validate(rpre, m14_phys, m14_claim, allow_inserted_nops=False),
         ("LIVE_OVERLAP",),
     )
 
+    # Register effects are easiest to isolate in short fragments of the compiled IR.
+    def fragment(case_id, file, instructions, slots, expected):
+        values = [dict(vadd_pre["values"][0], name=f"t{i}", id=i, file=file, dwords=1,
+                       align=1, pinned=None, entry_live=False) for i in range(len(slots))]
+        pre = dict(vadd_pre, values=values, instrs=[*instructions, vadd_pre["instrs"][-1]])
+        assignment = dict(enumerate(slots))
+        nv, ns, na = _recompute_alloc_counts(pre, assignment)
+        claim = dict(assignments=assignment, vgpr_allocated=nv, sgpr_allocated=ns, agpr_allocated=na,
+                     sgpr_peak_live=None, vgpr_peak_live=None, agpr_peak_live=None)
+        phys = _rewrite_phys_from_assignments(pre, assignment)
+        record(case_id, instructions[0]["mnemonic"], validate(pre, phys, claim), (expected,))
+
+    def op(name, dst, *srcs, mods=()):
+        return dict(vadd_pre["instrs"][0], mnemonic=name, dsts=[dst], srcs=list(srcs),
+                    mods=list(mods), comment=None)
+
+    x, y, z = ({"Virt": i} for i in range(3))
+    zero = {"Int": 0}
+    for kind, producer in (
+        ("ds", op("ds_add_rtn_u32", x, y, z)),
+        ("global", op("global_atomic_add_f32", x, y, z, {"Named": "off"}, mods=[{"Flag": "glc"}])),
+    ):
+        fragment(f"regalloc_{kind}_atomic_raw", "V", [producer, op("v_mov_b32", y, x)],
+                 (0, 1, 2), "ASYNC_LOAD_UNWAITED_READ")
+        fragment(f"regalloc_{kind}_atomic_waw", "V", [producer, op("v_mov_b32", x, zero)],
+                 (0, 1, 2), "ASYNC_LOAD_OVERWRITE")
+    for key, name, file in (("cmovk", "s_cmovk_i32", "S"), ("sr_fp8", "v_cvt_sr_fp8_f32", "V"),
+                            ("dpp", "v_mov_b32_dpp", "V")):
+        mov = "s_mov_b32" if file == "S" else "v_mov_b32"
+        fragment(f"regalloc_rmw_{key}", file, [op(mov, x, zero), op(mov, y, zero), op(name, x, zero)],
+                 (0, 0), "LIVE_OVERLAP")
+    fragment("regalloc_uppercase_exec", "V", [
+        op("v_mov_b32", x, zero), op("s_mov_b64", {"Named": "EXEC"}, {"Int": 1}),
+        op("v_mov_b32", y, zero), op("v_mov_b32", x, zero),
+    ], (0, 0), "LIVE_OVERLAP")
+    fragment("regalloc_swap_second_dst", "V", [
+        op("ds_read_b32", x, y), op("v_swap_b32", z, x),
+    ], (0, 1, 2), "ASYNC_LOAD_OVERWRITE")
+    fragment("regalloc_mfma_multiplicand_overlap", "V", [
+        op("v_mfma_f32_16x16x16_bf16", x, y, z, zero),
+    ], (0, 0, 1), "MATRIX_INPUT_OVERLAP")
     return results

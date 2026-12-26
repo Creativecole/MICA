@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import itertools
 from dataclasses import dataclass
 from typing import Any, Mapping, Self, Sequence
 
@@ -71,21 +72,18 @@ class SymbolicState:
         # Register files: ("S", idx), ("V", idx), ("A", idx)
         self.regs: dict[tuple[str, int], SymVal] = {}
         self.m0: SymVal | None = None
-        self.scc_bv: Any = z3.BoolVal(False)
-        self.scc_int: Any = z3.BoolVal(False)
+        self.scc_bv: Any = z3.Bool("entry_scc")
+        self.scc_int: Any | None = None
         self.scc_kind: str = "none"  # "unsigned_add_carry", "signed_add_overflow", "unsigned_sub_borrow", "cmp"
-        self.vcc_bv: Any = z3.BoolVal(True)
+        self.vcc_bv: Any = z3.Bool("entry_vcc")
         self.exec_bv: Any = z3.BoolVal(True)
         self.named_masks: dict[tuple[str, int], Any] = {}
 
         # Track kernarg pointer identity (`s[0:1]` at entry) before registers get reused.
-        self._kernarg_tag = ("KERNARG_BASE_LO", "KERNARG_BASE_HI")
-        k_lo = SymVal(bv=z3.BitVec("kernarg_ptr_lo", 32), opaque=False)
-        k_hi = SymVal(bv=z3.BitVec("kernarg_ptr_hi", 32), opaque=False)
-        setattr(k_lo, "_is_kernarg_lo", True)
-        setattr(k_hi, "_is_kernarg_hi", True)
-        self.regs[("S", 0)] = k_lo
-        self.regs[("S", 1)] = k_hi
+        self.regs[("S", 0)] = SymVal(bv=z3.BitVec("kernarg_ptr_lo", 32), kernarg_part="lo")
+        self.regs[("S", 1)] = SymVal(bv=z3.BitVec("kernarg_ptr_hi", 32), kernarg_part="hi")
+        self.kernarg_pcs: set[int] = set()
+        self.last_add_lo: tuple[SymVal, SymVal, SymVal] | None = None
 
         next_s = 2
         wg_ids = program.get("workgroup_ids", [True, False, False])
@@ -98,17 +96,18 @@ class SymbolicState:
         self.regs[("V", 0)] = tid_val
 
         # Shared 64-bit product registry for exact (s_mul_i32, s_mul_hi_u32) pairing.
-        self._mul64_symbols: dict[tuple[str, str], Any] = {}
-        # Cache of Z3-BitVec-proved tid_only range/alignment bridges: id(expr) -> (int_var, lo, hi, align)
-        self._tid_bridge_cache: dict[str, tuple[Any, int, int, int]] = {}
+        self._mul64_symbols: dict[tuple[int, int], Any] = {}
+        # Keep references alive across clones. Z3 can reuse the ID of a collected AST.
+        self._asts: dict[int, Any] = {}
+        self._tid_bridge_cache: dict[tuple[int, ...], Any] = {}
         self.tid_bridge_constraints_int: list[Any] = []
         self.tid_bridge_obligations_bv: list[ProofObligation] = []
         self.uniformity_obligations_bv: list[ProofObligation] = []
         self.xor_lemma_obligations_bv: list[ProofObligation] = []
         self.mem_accesses: list[MemAccessRecord] = []
         self.unsupported: list[dict[str, str]] = []
-        self._fresh_seq = 0
-        self._proved_xor_mods: set[int] = set()
+        self._fresh_seq = itertools.count(1)
+        self._proved_xor_mods: set[tuple[int, int]] = set()
 
     def clone(self) -> Self:
         """Shallow-clones register/flag state while sharing caches and obligation lists."""
@@ -118,8 +117,12 @@ class SymbolicState:
         return m
 
     def _fresh_int(self, prefix: str) -> Any:
-        self._fresh_seq += 1
-        return self.z3.Int(f"{prefix}_{self._fresh_seq}")
+        return self.z3.Int(f"{prefix}_{next(self._fresh_seq)}")
+
+    def _ast_id(self, expr: Any) -> int:
+        key = expr.get_id()
+        self._asts.setdefault(key, expr)
+        return key
 
     def _const_sym(self, val: int) -> SymVal:
         u = _u32(val)
@@ -144,9 +147,9 @@ class SymbolicState:
         if not sym.tid_only or sym.tid_table is None:
             raise UnsupportedError(label, "cannot lift non-tid_only BitVec without exact Int track")
 
-        key = sym.bv.sexpr()
+        key = (self._ast_id(sym.bv), *(self._ast_id(cond) for cond in sym.nowrap_bv))
         if key in self._tid_bridge_cache:
-            return self._tid_bridge_cache[key][0]
+            return self._tid_bridge_cache[key]
 
         z3 = self.z3
         lo = min(sym.tid_table)
@@ -181,13 +184,13 @@ class SymbolicState:
         q_hi = hi // align
         self.tid_bridge_constraints_int.append(z3.And(q >= q_lo, q <= q_hi))
         exact_expr = q if align == 1 else (align * q)
-        self._tid_bridge_cache[key] = (exact_expr, lo, hi, align)
+        self._tid_bridge_cache[key] = exact_expr
         sym.exact = exact_expr
         return exact_expr
 
-    def _get_mul64_prod(self, a: SymVal, b: SymVal) -> tuple[tuple[str, str], Any]:
+    def _get_mul64_prod(self, a: SymVal, b: SymVal) -> tuple[tuple[int, int], Any]:
         """Returns canonical shared BitVec(64) product for commutative `(a, b)`."""
-        ka, kb = a.bv.sexpr(), b.bv.sexpr()
+        ka, kb = self._ast_id(a.bv), self._ast_id(b.bv)
         key = (ka, kb) if ka <= kb else (kb, ka)
         if key not in self._mul64_symbols:
             self._mul64_symbols[key] = self.z3.BitVec(f"mul64_p{len(self._mul64_symbols)}", 64)
@@ -197,8 +200,7 @@ class SymbolicState:
         if "Int" in op:
             return self._const_sym(int(op["Int"]))
         if "Float" in op:
-            self._fresh_seq += 1
-            return SymVal(bv=self.z3.BitVec(f"f32_lit_{self._fresh_seq}", 32), exact=None, opaque=True)
+            return SymVal(bv=self.z3.BitVec(f"f32_lit_{next(self._fresh_seq)}", 32), exact=None, opaque=True)
         if "Phys" in op:
             p = op["Phys"]
             f, start, count = str(p["file"]), int(p["start"]), int(p["count"])
@@ -234,13 +236,20 @@ class SymbolicState:
             out.append(self.regs[key])
         return tuple(out)
 
+    def _write_register(self, file: str, index: int, value: SymVal) -> None:
+        if file == "S":
+            # Either half of a saved mask may be reused by the allocator.
+            self.named_masks.pop((file, index), None)
+            self.named_masks.pop((file, index - 1), None)
+        self.regs[(file, index)] = value
+
     def _write_operand(self, op: Mapping[str, Any], val: SymVal, pc: int) -> None:
         if "Phys" in op:
             p = op["Phys"]
             f, start, count = str(p["file"]), int(p["start"]), int(p["count"])
             if count != 1:
                 raise UnsupportedError(f"pc:{pc}", f"single-value write to {count}-dword tuple {op!r}")
-            self.regs[(f, start)] = val
+            self._write_register(f, start, val)
             return
         if "Named" in op:
             name = str(op["Named"]).lower()
@@ -257,9 +266,8 @@ class SymbolicState:
                 p = op["Phys"]
                 f, start, count = str(p["file"]), int(p["start"]), int(p["count"])
                 for idx in range(start, start + count):
-                    self.regs[(f, idx)] = SymVal(
-                        bv=z3.BitVec(f"opaque_{f}{idx}_{pc}", 32),
-                        opaque=True,
+                    self._write_register(
+                        f, idx, SymVal(bv=z3.BitVec(f"opaque_{f}{idx}_{pc}", 32), opaque=True)
                     )
 
     @staticmethod

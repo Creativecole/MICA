@@ -1,4 +1,7 @@
-import Lean
+import Lean.Meta.Basic
+import Lean.Meta.ExprDefEq
+import Lean.Util.CollectAxioms
+import Lean.Data.Json
 import Mica.Soundness
 import Mica.SpecLock
 
@@ -86,7 +89,43 @@ private def lockedDefs : List (Name × Name) := [
   (`Mica.RegAlloc.checkValue, `Mica.SpecLock.lock_RegAlloc_checkValue),
   (`Mica.RegAlloc.checkInterferenceEdge, `Mica.SpecLock.lock_RegAlloc_checkInterferenceEdge),
   (`Mica.RegAlloc.checkRewrite, `Mica.SpecLock.lock_RegAlloc_checkRewrite),
-  (`Mica.RegAlloc.checkAllocation, `Mica.SpecLock.lock_RegAlloc_checkAllocation)
+  (`Mica.RegAlloc.checkAllocation, `Mica.SpecLock.lock_RegAlloc_checkAllocation),
+  (`Mica.Layout.validShapeBool, `Mica.SpecLock.lock_Layout_validShapeBool),
+  (`Mica.Layout.offsetInt, `Mica.SpecLock.lock_Layout_offsetInt),
+  (`Mica.Layout.size, `Mica.SpecLock.lock_Layout_size),
+  (`Mica.Layout.maxOffset, `Mica.SpecLock.lock_Layout_maxOffset),
+  (`Mica.Layout.rowMajorStrides, `Mica.SpecLock.lock_Layout_rowMajorStrides),
+  (`Mica.Layout.colMajorStridesAux, `Mica.SpecLock.lock_Layout_colMajorStridesAux),
+  (`Mica.Layout.colMajorStrides, `Mica.SpecLock.lock_Layout_colMajorStrides),
+  (`Mica.Layout.rowMajor, `Mica.SpecLock.lock_Layout_rowMajor),
+  (`Mica.Layout.colMajor, `Mica.SpecLock.lock_Layout_colMajor),
+  (`Mica.Layout.padded2D, `Mica.SpecLock.lock_Layout_padded2D),
+  (`Mica.Layout.tile2D, `Mica.SpecLock.lock_Layout_tile2D),
+  (`Mica.Layout.radixSortedOk, `Mica.SpecLock.lock_Layout_radixSortedOk),
+  (`Mica.Layout.radixSortedOkBool, `Mica.SpecLock.lock_Layout_radixSortedOkBool),
+  (`Mica.Layout.allValidCoords, `Mica.SpecLock.lock_Layout_allValidCoords),
+  (`Mica.Swizzle.swizzleIter, `Mica.SpecLock.lock_Swizzle_swizzleIter),
+  (`Mica.Swizzle.swizzleInvAux, `Mica.SpecLock.lock_Swizzle_swizzleInvAux),
+  (`Mica.Swizzle.maxSwizzledByteOffset, `Mica.SpecLock.lock_Swizzle_maxSwizzledByteOffset),
+  (`Mica.Swizzle.bytesRequired, `Mica.SpecLock.lock_Swizzle_bytesRequired),
+  (`Mica.Swizzle.insertBankDw, `Mica.SpecLock.lock_Swizzle_insertBankDw),
+  (`Mica.Swizzle.recordLaneDwords, `Mica.SpecLock.lock_Swizzle_recordLaneDwords),
+  (`Mica.Swizzle.phaseMaxWays, `Mica.SpecLock.lock_Swizzle_phaseMaxWays),
+  (`Mica.Swizzle.chunkListGo, `Mica.SpecLock.lock_Swizzle_chunkListGo),
+  (`Mica.Swizzle.chunkList, `Mica.SpecLock.lock_Swizzle_chunkList),
+  (`Mica.Swizzle.analyzeLdsBanks, `Mica.SpecLock.lock_Swizzle_analyzeLdsBanks),
+  (`Mica.Swizzle.gemmV3LaneOffset, `Mica.SpecLock.lock_Swizzle_gemmV3LaneOffset),
+  (`Mica.Swizzle.gemmV3RawOffsets, `Mica.SpecLock.lock_Swizzle_gemmV3RawOffsets),
+  (`Mica.Swizzle.gemmV3SwizzledOffsets, `Mica.SpecLock.lock_Swizzle_gemmV3SwizzledOffsets),
+  (`Mica.Address.sAddU32Carry, `Mica.SpecLock.lock_Address_sAddU32Carry),
+  (`Mica.Address.sAddI32SignedOverflow, `Mica.SpecLock.lock_Address_sAddI32SignedOverflow),
+  (`Mica.Address.mulI32I24, `Mica.SpecLock.lock_Address_mulI32I24),
+  (`Mica.RegAlloc.RegRange.contains, `Mica.SpecLock.lock_RegAlloc_RegRange_contains),
+  (`Mica.RegAlloc.intervalsDisjointBool, `Mica.SpecLock.lock_RegAlloc_intervalsDisjointBool),
+  (`Mica.RegAlloc.checkPhysBlock, `Mica.SpecLock.lock_RegAlloc_checkPhysBlock),
+  (`Mica.RegAlloc.checkAsyncPair, `Mica.SpecLock.lock_RegAlloc_checkAsyncPair),
+  (`Mica.RegAlloc.findValue, `Mica.SpecLock.lock_RegAlloc_findValue),
+  (`Mica.RegAlloc.operandImage, `Mica.SpecLock.lock_RegAlloc_operandImage)
 ]
 
 private def runAudit : MetaM Unit := do

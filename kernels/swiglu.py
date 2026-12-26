@@ -16,7 +16,7 @@ def swiglu_grid(n: int, *, wgsize: int = 256) -> tuple[int, int, int]:
         raise ValueError("swiglu requires positive n")
     if not 64 <= wgsize <= 1024 or wgsize % 64:
         raise ValueError("wgsize must be a multiple of 64 in [64, 1024]")
-    if n >= (1 << 30):
+    if n >= 1 << 30 or cdiv(n, wgsize) * wgsize > 1 << 30:
         raise ValueError("swiglu n exceeds 32-bit byte size limit")
     return cdiv(n, wgsize), 1, 1
 

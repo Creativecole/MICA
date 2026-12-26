@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -17,28 +18,30 @@ import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from mica.compiler import compile
 from mica.layout import Layout, Swizzle, SwizzledLayout, analyze_lds_banks
 from mica.verify_address import (
     SUPPORTED_KERNELS as ADDRESS_KERNELS,
     SUPPORTED_TARGETS,
-    verify_kernel_address_safety,
+    _verify_address,
 )
 from mica.verify_artifact import (
     SCHEMA_VERSION,
+    KernelProof,
+    ProofSurface,
     build_proof_artifact,
     compute_spec_sha256,
     compute_verifier_sha256,
     default_repo_root,
     ensure_repo_on_syspath,
+    kernel_targets,
+    lean_inventory_errors,
     load_proof_artifact,
     save_proof_artifact,
     verify_proof_artifact_binding,
 )
 from mica.verify_regalloc import (
     SUPPORTED_KERNELS as REGALLOC_KERNELS,
-    _build_kernel_def,
-    verify_kernel_regalloc,
+    _verify_regalloc,
 )
 
 TRUSTED_LEAN_ASSUMPTIONS: tuple[str, ...] = (
@@ -232,16 +235,14 @@ def verify_lean_proofs(
         )
 
     allowed = set(required_doc["allowed_axioms"])
-    audited_rows = {row["name"]: row for row in audit_json.get("theorems", [])}
-    violations: list[dict[str, Any]] = []
-    if int(audit_json.get("locked_def_count", 0)) < 9:
-        violations.append(
-            {
-                "kind": "locked_def_count_too_low",
-                "locked_def_count": audit_json.get("locked_def_count", 0),
-                "expected_min": 9,
-            }
-        )
+    audited_rows = {
+        row["name"]: row for row in audit_json.get("theorems", [])
+        if isinstance(row, dict) and isinstance(row.get("name"), str)
+    }
+    violations = [
+        {"kind": "lean_inventory_mismatch", "error": error}
+        for error in lean_inventory_errors(audit_json, required_doc)
+    ]
     proved_props: list[dict[str, Any]] = []
     for name in required_theorems:
         row = audited_rows.get(name)
@@ -250,7 +251,7 @@ def verify_lean_proofs(
             continue
         axioms = list(row.get("axioms", []))
         disallowed = [a for a in axioms if a not in allowed]
-        if disallowed or not row.get("spec_locked", False):
+        if disallowed or row.get("spec_locked") is not True or row.get("kind") != "theorem":
             violations.append(
                 {
                     "kind": "policy_violation",
@@ -331,6 +332,28 @@ def run_lean_layout_check(
     except json.JSONDecodeError:
         parsed = {"raw_output": raw}
     return proc.returncode, parsed
+
+
+def run_lean_layout_batch(
+    specs: Sequence[Mapping[str, Any]], *, repo_root: str | Path | None = None,
+) -> list[tuple[int, dict[str, Any]]]:
+    """Check a sequence in one Lean process. Missing or malformed results fail the entire batch."""
+    root = Path(repo_root) if repo_root is not None else default_repo_root()
+    checker = _find_layout_checker_bin(root)
+    try:
+        proc = subprocess.run([str(checker), "--batch"], input=json.dumps(specs), text=True, capture_output=True)
+        rows = json.loads(proc.stdout)
+        if proc.returncode or not isinstance(rows, list) or len(rows) != len(specs):
+            raise ValueError("Lean layout result count mismatch")
+        results = []
+        for row in rows:
+            code, detail = row["code"], row["detail"]
+            if type(code) is not int or code not in (0, 1, 2) or detail["valid"] is not (code == 0):
+                raise ValueError("invalid Lean layout result")
+            results.append((code, detail))
+        return results
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        return [(2, {"valid": False, "error": str(exc)}) for _ in specs]
 
 
 def verify_layout_bridge(
@@ -483,11 +506,9 @@ def verify_layout_bridge(
 
     proved_props: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
-    for cid, spec, expect_valid in cases:
-        ct0 = time.perf_counter()
-        rc, out = run_lean_layout_check(spec, repo_root=root)
-        cms = round((time.perf_counter() - ct0) * 1000.0, 3)
-        ok = (rc == 0) if expect_valid else (rc == 1)
+    results = run_lean_layout_batch([spec for _, spec, _ in cases], repo_root=root)
+    for (cid, spec, expect_valid), (rc, out) in zip(cases, results, strict=True):
+        ok = rc == (0 if expect_valid else 1)
         if ok:
             proved_props.append(
                 {
@@ -497,7 +518,6 @@ def verify_layout_bridge(
                     "status": "CHECKED",
                     "backend": "lean4:mica-layout-check",
                     "theorem_or_query": f"mica-layout-check:{spec['mode']}",
-                    "elapsed_ms": cms,
                 }
             )
         else:
@@ -554,80 +574,67 @@ def verify_certificate_file(
     """Recomputes live artifact digests and verifies a saved `mica.proof.v1` JSON certificate."""
     root = Path(repo_root) if repo_root is not None else default_repo_root()
     cert = load_proof_artifact(cert_path)
-    kind = cert.get("kind") or cert.get("input_artifact", {}).get("kind")
-    eff_target = (target or cert.get("target") or "gfx942").lower()
-
-    live_inputs: dict[str, Any] = {"target": eff_target}
-    expected_kernel_symbol: str | None = None
-    expected_kind: str | None = None
+    if not isinstance(cert, dict) or not isinstance(cert.get("input_artifact"), dict):
+        return False, ["missing certificate input_artifact"], {}
+    kind = cert["input_artifact"].get("kind")
+    eff_target = target or cert.get("target")
+    if kernel_key is None or eff_target not in SUPPORTED_TARGETS:
+        return False, ["--kernel and a supported target are required for live verification"], cert
+    surface = ProofSurface.read(root)
+    run = KernelProof(surface, kernel_key, eff_target)
     if kind == "kernel_address_safety":
-        if kernel_key is None:
-            return False, ["--kernel is required to verify a kernel_address_safety certificate against live IR"], cert
-        from mica.verify_address import _build_kernel_context, _import_z3
-
-        z3_mod = _import_z3()
-        if z3_mod is None:
-            return False, ["z3-solver is unavailable; cannot live-verify kernel_address_safety certificate"], cert
-        fresh = verify_kernel_address_safety(kernel_key, target=eff_target, repo_root=root)
-        if fresh["status"] != "PROVED":
-            return False, [f"live re-verification returned {fresh['status']} instead of PROVED"], cert
-        ctx = _build_kernel_context(z3_mod, kernel_key, target=eff_target)
-        expected_kernel_symbol = ctx.compiled.name
-        expected_kind = "kernel_address_safety"
-        live_inputs.update(
-            {
-                "ir": ctx.physical_program,
-                "asm": ctx.compiled.asm,
-                "co": ctx.compiled.emit_co(),
-                "args": ctx.physical_program["args"],
-                "compile_options": ctx.compile_options,
-                "preconditions": ctx.precondition_texts,
-            }
-        )
+        fresh = _verify_address(run, timeout_ms=15000)
     elif kind == "regalloc_translation_validation":
-        if kernel_key is None:
-            return False, ["--kernel is required to verify a regalloc certificate against live IR"], cert
         want_z3 = "z3" in str(cert.get("proof_backend", "")).lower()
-        fresh = verify_kernel_regalloc(
-            kernel_key,
-            target=eff_target,
-            z3_crosscheck=want_z3,
-            repo_root=root,
-        )
-        if fresh["status"] != "CHECKED":
-            return False, [f"live regalloc re-verification returned {fresh['status']} instead of CHECKED"], cert
-        kdef = _build_kernel_def(kernel_key, eff_target)
-        compiled = compile(kdef)
-        data = json.loads(compiled._artifact_json)
-        expected_kernel_symbol = compiled.name
-        expected_kind = "regalloc_translation_validation"
-        live_inputs.update(
-            {
-                "ir": {"virtual": data["pre_regalloc_program"], "physical": data["physical_program"]},
-                "asm": compiled.asm,
-                "co": compiled.emit_co(),
-                "args": data["physical_program"]["args"],
-                "compile_options": {"insert_hazards": True, "verify_waits": True, "verify_regalloc": True},
-                "preconditions": [
-                    f"target == {eff_target}",
-                    f"wgsize == {data['physical_program']['wgsize']}",
-                    "virtual_ir is post-wait-lowering IR before register allocation",
-                    "physical_ir allows only pure s_nop 0..=15 hazard insertions relative to virtual_ir",
-                ],
-            }
-        )
+        fresh = _verify_regalloc(run, z3_crosscheck=want_z3, timeout_ms=15000)
     else:
         return False, [f"unsupported certificate kind {kind!r} for --check-cert"], cert
+    if fresh["status"] not in ("PROVED", "CHECKED"):
+        return False, [f"live re-verification returned {fresh['status']}"], cert
 
-    ok, reasons = verify_proof_artifact_binding(
-        cert,
-        live_inputs=live_inputs,
-        expected_spec_sha256=compute_spec_sha256(root),
-        expected_verifier_sha256=compute_verifier_sha256(root),
-        expected_kernel_symbol=expected_kernel_symbol,
-        expected_kind=expected_kind,
+    _, reasons = verify_proof_artifact_binding(
+        cert, live_inputs=run.live_inputs, expected_spec_sha256=surface.spec,
+        expected_verifier_sha256=surface.verifier, expected_kernel_symbol=fresh["kernel_symbol"],
+        expected_kind=kind,
     )
-    return ok, reasons, cert
+    # Timings and satisfying witnesses can differ between solver runs.
+    for field in ("proof_backend", "status", "trusted_assumptions", "coverage", "input_artifact"):
+        if cert.get(field) != fresh[field]:
+            reasons.append(f"{field} differs from live verification")
+
+    def properties(proof):
+        return [{k: v for k, v in prop.items() if k != "elapsed_ms"}
+                for prop in proof["proved_properties"]]
+
+    if not reasons and properties(cert) != properties(fresh):
+        reasons.append("proved_properties differ from live verification")
+    return not reasons, reasons, cert
+
+
+def _verify_pair(task):
+    run, address, regalloc, z3_crosscheck, timeout_ms = task
+    addr = _verify_address(run, timeout_ms=timeout_ms) if address else None
+    reg = _verify_regalloc(run, z3_crosscheck=z3_crosscheck, timeout_ms=timeout_ms) if regalloc else None
+    return (run.target, run.key), (addr, reg)
+
+
+def _kernel_artifacts(surface, targets, address, regalloc, *, jobs, z3_crosscheck, timeout_ms):
+    tasks = [
+        (KernelProof(surface, key, target), key in address, key in regalloc, z3_crosscheck, timeout_ms)
+        for target in targets for key in dict.fromkeys([*address, *regalloc]) if target in kernel_targets(key)
+    ]
+    if jobs > 1 and len(tasks) > 1:
+        import multiprocessing
+        from concurrent.futures import ProcessPoolExecutor
+
+        # Each solver has its own Z3 context. Never fork a process holding live solver state.
+        with ProcessPoolExecutor(max_workers=min(jobs, len(tasks)),
+                                 mp_context=multiprocessing.get_context("spawn")) as pool:
+            pairs = dict(pool.map(_verify_pair, tasks))
+    else:
+        pairs = dict(map(_verify_pair, tasks))
+    return [pairs[target, key][index] for index, keys in enumerate((address, regalloc))
+            for target in targets for key in keys if target in kernel_targets(key)]
 
 
 def _classify_exit_code(statuses: Sequence[str]) -> int:
@@ -676,10 +683,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Verify an existing `mica.proof.v1` JSON certificate against live compiled artifacts",
     )
     parser.add_argument("--no-z3-regalloc", action="store_true", help="Skip optional Z3 regalloc cross-check")
+    parser.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1),
+                        help="Worker processes for independent kernel checks (default up to 4)")
     parser.add_argument("--timeout-ms", type=int, default=15000, help="Z3 solver timeout per query in milliseconds")
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     parser.add_argument("-o", "--output", type=Path, default=None, help="Write JSON report/certificate to path")
     args = parser.parse_args(raw_argv)
+    if args.jobs <= 0 or args.timeout_ms <= 0:
+        parser.error("--jobs and --timeout-ms must be positive")
 
     root = default_repo_root()
 
@@ -713,6 +724,12 @@ def main(argv: list[str] | None = None) -> int:
     run_addr = args.all or args.address or (args.kernel is not None and not args.regalloc and args.kernel in ADDRESS_KERNELS)
     run_reg = args.all or args.regalloc or (args.kernel is not None and not args.address)
 
+    if args.kernel and args.target and args.target not in kernel_targets(args.kernel):
+        parser.error(f"{args.kernel} is unavailable on {args.target}")
+    if args.kernel and run_addr and args.kernel not in ADDRESS_KERNELS:
+        if args.address:
+            parser.error(f"no address contract for {args.kernel}")
+        run_addr = False
     if not any((run_lean, run_layout, run_addr, run_reg)):
         parser.print_help(sys.stderr)
         return 2
@@ -724,33 +741,19 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.perf_counter()
     artifacts: list[dict[str, Any]] = []
 
+    surface = ProofSurface.read(root)
     if run_lean:
         artifacts.append(verify_lean_proofs(repo_root=root, build=True))
     if run_layout:
         artifacts.append(verify_layout_bridge(repo_root=root))
-    if run_addr:
-        for tgt in targets:
-            for k in addr_kernels:
-                artifacts.append(
-                    verify_kernel_address_safety(
-                        k,
-                        target=tgt,
-                        timeout_ms=args.timeout_ms,
-                        repo_root=root,
-                    )
-                )
-    if run_reg:
-        for tgt in targets:
-            for k in reg_kernels:
-                artifacts.append(
-                    verify_kernel_regalloc(
-                        k,
-                        target=tgt,
-                        z3_crosscheck=not args.no_z3_regalloc,
-                        timeout_ms=args.timeout_ms,
-                        repo_root=root,
-                    )
-                )
+    if run_addr or run_reg:
+        artifacts.extend(_kernel_artifacts(
+            surface, targets, addr_kernels if run_addr else [], reg_kernels if run_reg else [],
+            jobs=args.jobs, z3_crosscheck=not args.no_z3_regalloc, timeout_ms=args.timeout_ms,
+        ))
+    if ProofSurface.read(root) != surface:
+        print("verification sources changed during verification", file=sys.stderr)
+        return 2
 
     statuses = [str(a["status"]) for a in artifacts]
     rc = _classify_exit_code(statuses)

@@ -18,7 +18,7 @@ from mica.verify_address import (
     verify_kernel_address_safety,
     verify_physical_ir_unsupported_check,
 )
-from mica.verify_artifact import default_repo_root
+from mica.verify_artifact import default_repo_root, kernel_targets
 
 ROOT = default_repo_root()
 REQUIRE_FORMAL = os.getenv("MICA_REQUIRE_FORMAL") == "1"
@@ -32,8 +32,7 @@ def _require_z3() -> None:
     pytest.skip("z3-solver not installed (install with `uv sync --extra verify` or set MICA_REQUIRE_FORMAL=1)")
 
 
-@pytest.mark.parametrize("target", SUPPORTED_TARGETS)
-@pytest.mark.parametrize("kernel_key", SUPPORTED_KERNELS)
+@pytest.mark.parametrize("kernel_key,target", [(k, t) for k in SUPPORTED_KERNELS for t in kernel_targets(k)])
 def test_kernel_address_safety_proved_on_compiled_ir(kernel_key: str, target: str) -> None:
     _require_z3()
     cert = verify_kernel_address_safety(kernel_key, target=target, repo_root=ROOT)
@@ -127,3 +126,134 @@ def test_unsupported_variant_cannot_certify_the_default_kernel():
         verify_kernel_address_safety("gemm_v5", wgsize=64)
     with pytest.raises(ValueError, match="no address contract for k_unroll"):
         verify_kernel_address_safety("vadd", k_unroll=4)
+
+
+def _test_state():
+    _require_z3()
+    from mica.address.model import SymVal
+    from mica.address.state import SymbolicState
+
+    z3 = _import_z3()
+    tid = z3.BitVec("tid", 32)
+    return SymbolicState(z3, {"workgroup_ids": []}, kernarg_vals={}, wgid_vals={},
+                         tid_val=SymVal(bv=tid), tid_bv=tid, wgsize=64)
+
+
+def _instruction(name, dst, *sources):
+    from mica.address.state import Instruction
+
+    return Instruction(0, name, [dst], sources, set(), 0, None, "body", [], [], False)
+
+
+def test_right_shift_does_not_propagate_alignment_from_only_the_high_part():
+    from mica.address.bitwise import shift_right
+    from mica.address.model import SymVal
+
+    state = _test_state()
+    z3 = state.z3
+    src = {"Phys": {"file": "S", "start": 4, "count": 1}}
+    state.regs["S", 4] = SymVal(
+        bv=z3.BitVecVal(258, 32), exact=z3.IntVal(258), aligned_hi=z3.IntVal(256),
+        aligned_mod=256, aligned_lo=state._const_sym(2),
+    )
+    shift_right(state, _instruction("s_lshr_b32", src, src, {"Int": 1}))
+    shifted = state.regs["S", 4]
+    assert z3.simplify(shifted.exact).as_long() == 129
+    assert state._align_of(shifted) == 1
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_partial_sgpr_overwrite_invalidates_saved_mask_on_only_its_path(reverse):
+    from mica.address.masks import restore_exec, save_exec
+    from mica.address.model import UnsupportedError
+
+    state = _test_state()
+    pair = {"Phys": {"file": "S", "start": 4, "count": 2}}
+    mask = {"Named": "exec"}
+    save_exec(state, _instruction("s_and_saveexec_b64", pair, {"Named": "vcc"}))
+    sources = [mask, pair] if reverse else [pair, mask]
+    branch = state.clone()
+    branch._write_register("S", 5, branch._const_sym(0))
+    with pytest.raises(UnsupportedError, match="unrecorded mask"):
+        restore_exec(branch, _instruction("s_or_b64", mask, *sources))
+    restore_exec(state, _instruction("s_or_b64", mask, *sources))
+    assert state.z3.is_true(state.exec_bv)
+
+
+def test_conditional_m0_write_does_not_kill_upward_exposed_use():
+    from mica.address.control_flow import _segment_uses_defs
+
+    instructions = [
+        {"mnemonic": "s_cbranch_execz", "srcs": [{"Label": "join"}]},
+        {"mnemonic": "s_mov_b32", "dsts": [{"Named": "M0"}]},
+        {"label": "join"},
+        {"mnemonic": "buffer_load_dword", "mods": [{"Flag": "lds"}]},
+    ]
+    reads, writes = _segment_uses_defs(instructions, 0, 3)
+    assert ("m0", 0) in reads and ("m0", 0) not in writes
+
+
+def test_unvisited_kernarg_load_prevents_address_proof(monkeypatch):
+    _require_z3()
+    from mica import verify_address as va
+
+    z3 = _import_z3()
+    ctx = va._build_kernel_context(z3, "vadd", target="gfx942")
+    execute = va.ControlFlow.execute
+
+    def omit_kernarg_loads(flow):
+        execute(flow)
+        flow.machine.kernarg_pcs.clear()
+
+    monkeypatch.setattr(va.ControlFlow, "execute", omit_kernarg_loads)
+    result = va._execute_and_verify_program(z3, ctx, 10000)
+    assert result.status == "UNSUPPORTED" and not result.coverage["ir_verified"]
+    assert any(row["id"].startswith("unvisited_mem_pc") for row in result.unsupported)
+
+
+@pytest.mark.parametrize("target", SUPPORTED_TARGETS)
+@pytest.mark.parametrize("head_dim,causal", [(64, True), (128, False), (128, True)])
+def test_flash_attention_contract_variants(target, head_dim, causal):
+    _require_z3()
+    cert = verify_kernel_address_safety("flash_attention", target=target, head_dim=head_dim, causal=causal)
+    assert cert["status"] == "PROVED", cert["counterexamples"]
+
+
+@pytest.mark.parametrize("target", SUPPORTED_TARGETS)
+@pytest.mark.parametrize("gqa", [2, 4, 8])
+def test_grouped_query_contract_covers_every_valid_head(gqa, target):
+    _require_z3()
+    z3 = _import_z3()
+    q, kv = z3.Ints("q kv")
+    s = z3.Solver()
+    s.add(kv > 0, q >= 0, q < kv * gqa, z3.Not(z3.And(q / gqa >= 0, q / gqa < kv)))
+    assert s.check() == z3.unsat
+    cert = verify_kernel_address_safety("paged_attention", target=target, gqa_ratio=gqa)
+    assert cert["status"] == "PROVED", cert["counterexamples"]
+
+
+@pytest.mark.parametrize("double_buffer", [True, False])
+def test_gemm_v5_all_registered_tiles(double_buffer):
+    from dataclasses import replace
+
+    from kernels import GEMM_V5_PRESETS
+    from mica.verify_regalloc import verify_kernel_regalloc
+
+    _require_z3()
+    for key, preset in GEMM_V5_PRESETS.items():
+        cfg = replace(preset, double_buffer=double_buffer)
+        addr = verify_kernel_address_safety("gemm_v5", target=cfg.target, cfg=cfg)
+        reg = verify_kernel_regalloc("gemm_v5", target=cfg.target, cfg=cfg)
+        assert addr["status"] == "PROVED", (key, addr["counterexamples"])
+        assert reg["status"] == "CHECKED", (key, reg["counterexamples"])
+        assert addr["input_artifact"]["canonical_inputs"]["co_sha256"] == reg["input_artifact"]["canonical_inputs"]["co_sha256"]
+
+
+def test_gemm_v5_unsupported_config_cannot_use_default_contract():
+    from kernels import GemmV5Config
+
+    _require_z3()
+    with pytest.raises(ValueError, match="address contract"):
+        verify_kernel_address_safety("gemm_v5", cfg=GemmV5Config(split_k=2))
+    with pytest.raises(ValueError, match="target"):
+        verify_kernel_address_safety("gemm_v5", cfg=GemmV5Config(target="gfx950"))

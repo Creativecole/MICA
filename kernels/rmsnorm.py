@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-from mica.dsl import Args, Builder, KernelDef
+from mica.dsl import Args, Builder, KernelDef, cdiv
 from mica.ops import O
 from mica.primitives import wave_reduce_sum
 
 
-def rmsnorm_grid(rows: int, hidden: int) -> tuple[int, int, int]:
+def rmsnorm_grid(rows: int, hidden: int, *, wgsize: int = 256) -> tuple[int, int, int]:
     """One workgroup per row; validate positive dimensions and 32-bit byte sizes."""
     if rows <= 0 or hidden <= 0:
         raise ValueError("rmsnorm requires positive rows and hidden")
-    if rows > 65535 or hidden >= (1 << 30):
+    if not 64 <= wgsize <= 1024 or wgsize % 64:
+        raise ValueError("wgsize must be a multiple of 64 in [64, 1024]")
+    # A padded lane must reach MUBUF suppression without wrapping back into the row.
+    if rows > 65535 or hidden >= 1 << 30 or cdiv(hidden, wgsize) * wgsize > 1 << 30:
         raise ValueError("rmsnorm dimensions exceed grid or 32-bit row offset limits")
     return rows, 1, 1
 

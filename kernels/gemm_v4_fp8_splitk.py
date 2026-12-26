@@ -175,10 +175,14 @@ def build_gemm_fp8_splitk(*, target: str = "gfx942") -> KernelDef:
     )
 
 
-def splitk_reduce_grid(total_elems: int, *, wgsize: int = 256) -> tuple[int, int, int]:
+def splitk_reduce_grid(total_elems: int, *, split_k: int = 1, wgsize: int = 256) -> tuple[int, int, int]:
     """Grid for summing `partial[split_k, total_elems]` into `out[total_elems]`."""
-    if total_elems <= 0:
-        raise ValueError("splitk_reduce requires positive total_elems")
+    if min(total_elems, split_k) <= 0:
+        raise ValueError("splitk_reduce requires positive total_elems and split_k")
+    if total_elems * split_k * 4 >= 1 << 32:
+        raise ValueError("partial planes exceed the 32-bit descriptor limit")
+    if not 64 <= wgsize <= 1024 or wgsize % 64:
+        raise ValueError("wgsize must be a multiple of 64 in [64, 1024]")
     return cdiv(total_elems, wgsize), 1, 1
 
 
@@ -197,16 +201,20 @@ def build_splitk_reduce(*, target: str = "gfx942", wgsize: int = 256) -> KernelD
 
         idx = (b.wgid_x * wgsize) + b.tid_x
         with b.lanes(idx < total_elems, skip_if_empty=True):
+            # Advance a uniform plane offset so inactive tail lanes never
+            # participate in the loop-carried vector address calculation.
             off = b.V.u32(idx << 2)
+            plane = b.s("plane_offset")
+            b.emit(O.s_mov_b32(plane, 0))
             acc = b.V.f32(0.0)
             left = b.s("left")
             b.emit(O.s_sub_u32(left, split_k, 1))
             lbl = b.label(".L_sk_red")
             val = b.V.f32()
-            b.emit(O.buffer_load(val, off, rp))
+            b.emit(O.buffer_load(val, off, rp, soffset=plane))
             b.wait(val)
             b.emit(O.v_add_f32(acc, acc, val))
-            b.emit(O.v_add_u32(off, elem_bytes, off))
+            b.emit(O.s_add_u32(plane, plane, elem_bytes))
             b.emit(O.s_sub_u32(left, left, 1))
             b.emit("s_cbranch_scc0", srcs=[lbl])
             b.emit(O.buffer_store(acc, idx << 2, ro))
@@ -224,6 +232,8 @@ def gemm_mxfp4_grid(m: int, n: int, k: int) -> tuple[int, int, int]:
         raise ValueError("gemm_mxfp4 requires m % 16 == 0, n % 16 == 0, k % 128 == 0")
     if n // 16 > 65535 or m // 16 > 65535:
         raise ValueError("grid dimensions exceed 16-bit limit")
+    if max(m * (k // 2), n * (k // 2), m * n * 4) >= 1 << 32:
+        raise ValueError("MXFP4 buffer size exceeds the 32-bit descriptor limit")
     return n // 16, m // 16, 1
 
 

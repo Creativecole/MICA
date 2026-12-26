@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, NamedTuple, Sequence
 
 from mica.address.contracts import SUPPORTED_KERNELS, SUPPORTED_TARGETS, _build_kernel_context
 from mica.address.contracts.common import _make_ptr_pair, _make_scalar_sym, _make_tid_sym
@@ -34,10 +34,10 @@ from mica.address.solver import (
     _model_to_int_dict,
 )
 from mica.verify_artifact import (
+    KernelProof,
+    ProofSurface,
+    kernel_targets,
     build_proof_artifact,
-    compute_spec_sha256,
-    compute_verifier_sha256,
-    default_repo_root,
 )
 
 
@@ -52,190 +52,101 @@ TRUSTED_ADDRESS_ASSUMPTIONS: tuple[str, ...] = (
 )
 
 
-def _execute_and_verify_program(
-    z3: Any,
-    ctx: KernelVerifyContext,
-    timeout_ms: int,
-) -> tuple[str, bool | None, dict[str, int] | None, list[dict[str, Any]], list[dict[str, str]], list[dict[str, Any]], dict[str, Any]]:
-    """Symbolically executes compiled physical IR (including inductive loops) and discharges all obligations."""
-    pp = ctx.physical_program
-    instrs: list[dict[str, Any]] = pp["instrs"]
+__all__ = [
+    "SUPPORTED_KERNELS", "SUPPORTED_TARGETS", "VARIANT_WGSIZES", "NEGATIVE_CASE_IDS",
+    "TRUSTED_ADDRESS_ASSUMPTIONS", "verify_kernel_address_safety", "verify_all_kernels",
+    "verify_physical_ir_unsupported_check", "check_preconditions_vacuity",
+    "run_negative_address_suite", "run_negative_case", "save_negative_counterexamples",
+    "replay_address_counterexample", "CDNASymbolicMachine", "BufferSpec", "KernelVerifyContext",
+    "MemAccessRecord", "ProofObligation", "SymVal", "UnsupportedError",
+]
 
-    # 1. Anti-vacuity check on preconditions BEFORE any proof!
-    s_vac = z3.Solver()
-    s_vac.add(*ctx.pre_int)
-    vac_status, vac_model, vac_reason = _check_solver(s_vac, timeout_ms)
-    if vac_status == "UNSAT":
-        return (
-            "FAILED",
-            False,
-            None,
-            [],
-            [],
-            [{"kind": "vacuous_preconditions", "message": "vacuous preconditions (UNSAT)"}],
-            {
-                "ir_verified": True,
-                "host_only": False,
-                "total_obligations": 1,
-                "proved_obligations": 0,
-                "checked_obligations": 0,
-                "unsupported_obligations": 0,
-                "total_memory_ops": 0,
-                "proved_memory_ops": 0,
-                "masked_or_suppressed_ops": 0,
-                "unmodeled_ops": 0,
-            },
-        )
-    if vac_status != "SAT":
-        return (
-            vac_status,
-            None,
-            None,
-            [],
-            [],
-            [{"kind": "precondition_check_error", "message": str(vac_reason)}],
-            {
-                "ir_verified": True,
-                "host_only": False,
-                "total_obligations": 1,
-                "proved_obligations": 0,
-                "checked_obligations": 0,
-                "unsupported_obligations": 0,
-                "total_memory_ops": 0,
-                "proved_memory_ops": 0,
-                "masked_or_suppressed_ops": 0,
-                "unmodeled_ops": 0,
-            },
-        )
-    pre_witness = _model_to_int_dict(vac_model, ctx.witness_vars_int)
+_MEMORY_PREFIXES = (
+    "buffer_", "tbuffer_", "ds_", "global_", "flat_", "scratch_",
+    "s_load_", "s_store_", "s_atomic_", "s_buffer_", "s_scratch_",
+)
 
-    # Also check BitVec preconditions satisfiability (anti-vacuity on BV track).
-    if ctx.pre_bv:
-        s_vac_bv = z3.Solver()
-        s_vac_bv.add(*ctx.pre_bv)
-        vac_bv_st, _, vac_bv_reason = _check_solver(s_vac_bv, timeout_ms)
-        if vac_bv_st != "SAT":
-            fail_st = "FAILED" if vac_bv_st == "UNSAT" else vac_bv_st
-            return (
-                fail_st,
-                False if vac_bv_st == "UNSAT" else None,
-                None,
-                [],
-                [],
-                [{"kind": "vacuous_bv_preconditions", "message": f"BitVec preconditions {vac_bv_st}: {vac_bv_reason}"}],
-                {
-                    "ir_verified": True,
-                    "host_only": False,
-                    "total_obligations": 1,
-                    "proved_obligations": 0,
-                    "checked_obligations": 0,
-                    "unsupported_obligations": 0,
-                    "total_memory_ops": 0,
-                    "proved_memory_ops": 0,
-                    "masked_or_suppressed_ops": 0,
-                    "unmodeled_ops": 0,
-                },
-            )
 
-    machine = CDNASymbolicMachine(
-        z3,
-        pp,
-        kernarg_vals=ctx.kernarg_vals,
-        wgid_vals=ctx.wgid_vals,
-        tid_val=ctx.tid_val,
-        tid_bv=ctx.tid_bv,
-        wgsize=int(pp["wgsize"]),
-        timeout_ms=timeout_ms,
-        buffers=ctx.buffers,
-        smem_value_bindings=ctx.smem_value_bindings,
-    )
+class _Execution(NamedTuple):
+    status: str
+    satisfiable: bool | None
+    witness: dict[str, int] | None
+    properties: list[dict[str, Any]]
+    unsupported: list[dict[str, str]]
+    counterexamples: list[dict[str, Any]]
+    coverage: dict[str, Any]
 
-    flow = ControlFlow(ctx, machine)
+
+def _incomplete_coverage(total: int = 0, *, unsupported: int = 0, accesses: int = 0) -> dict[str, Any]:
+    return {
+        "ir_verified": False, "host_only": False,
+        "total_obligations": total, "proved_obligations": 0, "checked_obligations": 0,
+        "unsupported_obligations": unsupported, "total_memory_ops": accesses,
+        "proved_memory_ops": 0, "masked_or_suppressed_ops": 0, "unmodeled_ops": unsupported,
+    }
+
+
+def _execute_and_verify_program(z3: Any, ctx: KernelVerifyContext, timeout_ms: int) -> _Execution:
+    """Require a nonempty domain and account for every memory instruction before solving."""
+    witness = None
+    for track, constraints in (("integer", ctx.pre_int), ("bit-vector", ctx.pre_bv)):
+        if track == "bit-vector" and not constraints:
+            continue
+        solver = z3.Solver()
+        solver.add(*constraints)
+        status, model, reason = _check_solver(solver, timeout_ms)
+        if status != "SAT":
+            vacuous = status == "UNSAT"
+            failure = {
+                "kind": "vacuous_preconditions" if vacuous else "precondition_check_error",
+                "message": f"{track} preconditions {status}" + (f" ({reason})" if reason else ""),
+            }
+            return _Execution("FAILED" if vacuous else status, False if vacuous else None,
+                              None, [], [], [failure], _incomplete_coverage(1))
+        if track == "integer":
+            witness = _model_to_int_dict(model, ctx.witness_vars_int)
+
+    program = ctx.physical_program
+    memory_pcs = {
+        pc for pc, ins in enumerate(program["instrs"])
+        if ins.get("mnemonic", "").strip().lower().startswith(_MEMORY_PREFIXES)
+    }
+
+    def unsupported(entries: list[dict[str, str]]) -> _Execution:
+        count = len(entries)
+        coverage = _incomplete_coverage(count, unsupported=count, accesses=len(memory_pcs))
+        return _Execution("UNSUPPORTED", True, witness, [], entries, [], coverage)
+
+    stage = "unsupported_ir"
     try:
+        machine = CDNASymbolicMachine(
+            z3, program, kernarg_vals=ctx.kernarg_vals, wgid_vals=ctx.wgid_vals,
+            tid_val=ctx.tid_val, tid_bv=ctx.tid_bv, wgsize=int(program["wgsize"]),
+            timeout_ms=timeout_ms, buffers=ctx.buffers, smem_value_bindings=ctx.smem_value_bindings,
+        )
+        flow = ControlFlow(ctx, machine)
         flow.execute()
+        # Kernarg reads are checked against the ABI layout in scalar_load.
+        covered = machine.kernarg_pcs | {acc.pc for acc in machine.mem_accesses}
+        if missing := memory_pcs - covered:
+            return unsupported([
+                {"id": f"unvisited_mem_pc{pc}", "location": f"pc:{pc}",
+                 "reason": "memory op not reached by symbolic executor"}
+                for pc in sorted(missing)
+            ])
+        stage = "unsupported_mem"
+        int_obs, bv_obs, counts = _build_memory_obligations(z3, machine, ctx)
     except UnsupportedError as exc:
-        unsupported_entry = {"id": "unsupported_ir", "location": exc.location, "reason": exc.reason}
-        return (
-            "UNSUPPORTED",
-            True,
-            pre_witness,
-            [],
-            [unsupported_entry],
-            [],
-            {
-                "ir_verified": True,
-                "host_only": False,
-                "total_obligations": 1,
-                "proved_obligations": 0,
-                "checked_obligations": 0,
-                "unsupported_obligations": 1,
-                "total_memory_ops": len(machine.mem_accesses),
-                "proved_memory_ops": 0,
-                "masked_or_suppressed_ops": 0,
-                "unmodeled_ops": 1,
-            },
-        )
+        return unsupported([{"id": stage, "location": exc.location, "reason": exc.reason}])
+    return _discharge(flow, int_obs, bv_obs, counts, witness, timeout_ms)
 
-    # 2. Verify EVERY physical memory instruction in `instrs` was actually visited!
-    static_mem_pcs = [
-        pc
-        for pc, ins in enumerate(instrs)
-        if str(ins.get("mnemonic", "")).lower().startswith(("buffer_load", "buffer_store", "ds_read", "ds_write", "ds_bpermute"))
-    ]
-    visited_mem_pcs = {acc.pc for acc in machine.mem_accesses}
-    unvisited = [pc for pc in static_mem_pcs if pc not in visited_mem_pcs]
-    if unvisited:
-        unsupported_entries = [
-            {"id": f"unvisited_mem_pc{pc}", "location": f"pc:{pc}", "reason": "memory op not reached by symbolic executor"}
-            for pc in unvisited
-        ]
-        return (
-            "UNSUPPORTED",
-            True,
-            pre_witness,
-            [],
-            unsupported_entries,
-            [],
-            {
-                "ir_verified": True,
-                "host_only": False,
-                "total_obligations": len(unvisited),
-                "proved_obligations": 0,
-                "checked_obligations": 0,
-                "unsupported_obligations": len(unvisited),
-                "total_memory_ops": len(static_mem_pcs),
-                "proved_memory_ops": len(visited_mem_pcs),
-                "masked_or_suppressed_ops": 0,
-                "unmodeled_ops": len(unvisited),
-            },
-        )
 
-    # 3. Build all memory obligations from captured physical IR accesses.
-    try:
-        mem_int_obs, mem_bv_obs, _, mem_counts = _build_memory_obligations(z3, machine, ctx)
-    except UnsupportedError as exc:
-        return (
-            "UNSUPPORTED",
-            True,
-            pre_witness,
-            [],
-            [{"id": "unsupported_mem", "location": exc.location, "reason": exc.reason}],
-            [],
-            {
-                "ir_verified": True,
-                "host_only": False,
-                "total_obligations": 1,
-                "proved_obligations": 0,
-                "checked_obligations": 0,
-                "unsupported_obligations": 1,
-                "total_memory_ops": len(static_mem_pcs),
-                "proved_memory_ops": 0,
-                "masked_or_suppressed_ops": 0,
-                "unmodeled_ops": 1,
-            },
-        )
-
-    # 4. Discharge ALL obligation groups in Z3!
+def _discharge(
+    flow: ControlFlow, mem_int_obs: list[ProofObligation], mem_bv_obs: list[ProofObligation],
+    mem_counts: dict[str, int], pre_witness: dict[str, int] | None, timeout_ms: int,
+) -> _Execution:
+    machine, ctx = flow.machine, flow.ctx
+    z3 = machine.z3
     all_proved: list[dict[str, Any]] = []
     all_cxs: list[dict[str, Any]] = []
     overall = "PROVED"
@@ -301,7 +212,7 @@ def _execute_and_verify_program(
         "masked_or_suppressed_ops": mem_counts["masked_or_suppressed_ops"],
         "unmodeled_ops": 0,
     }
-    return overall, True, pre_witness, all_proved, [], all_cxs, coverage
+    return _Execution(overall, True, pre_witness, all_proved, [], all_cxs, coverage)
 
 
 def verify_kernel_address_safety(
@@ -310,26 +221,26 @@ def verify_kernel_address_safety(
     target: str = "gfx942",
     timeout_ms: int = 15000,
     repo_root: str | Path | None = None,
-    wgsize: int | None = None,
-    k_unroll: int | None = None,
-    unroll: int | None = None,
     proof_artifact_location: str = "",
+    **options: Any,
 ) -> dict[str, Any]:
     """Verifies address safety of a compiled MICA kernel and returns a `mica.proof.v1` artifact."""
+    run = KernelProof(ProofSurface.read(repo_root), kernel_key, target.lower())
+    return _verify_address(run, timeout_ms=timeout_ms, proof_artifact_location=proof_artifact_location, **options)
+
+
+def _verify_address(
+    run: KernelProof, *, timeout_ms: int, proof_artifact_location: str = "", **options: Any,
+) -> dict[str, Any]:
     t0 = time.perf_counter()
-    norm_target = target.lower()
+    kernel_key, norm_target = run.key, run.target
     if norm_target not in SUPPORTED_TARGETS:
-        raise ValueError(f"unsupported target {target!r}; expected one of {SUPPORTED_TARGETS}")
+        raise ValueError(f"unsupported target {norm_target!r}; expected one of {SUPPORTED_TARGETS}")
     if kernel_key not in SUPPORTED_KERNELS:
         raise ValueError(f"unsupported kernel_key {kernel_key!r}; expected one of {SUPPORTED_KERNELS}")
 
-    root = Path(repo_root) if repo_root is not None else default_repo_root()
-    spec_sha = compute_spec_sha256(root)
-    verifier_sha = compute_verifier_sha256(root)
-
     z3 = _import_z3()
     if z3 is None:
-        # Fail closed when Z3 is unavailable — NEVER return PROVED or silently skip!
         return build_proof_artifact(
             kind="kernel_address_safety",
             target=norm_target,
@@ -343,42 +254,22 @@ def verify_kernel_address_safety(
             unsupported_properties=[],
             counterexamples=[{"kind": "solver_unavailable", "message": "z3-solver is not installed"}],
             proof_artifact_location=proof_artifact_location,
-            coverage={
-                "ir_verified": False,
-                "host_only": False,
-                "total_obligations": 0,
-                "proved_obligations": 0,
-                "checked_obligations": 0,
-                "unsupported_obligations": 0,
-                "total_memory_ops": 0,
-                "proved_memory_ops": 0,
-                "masked_or_suppressed_ops": 0,
-                "unmodeled_ops": 0,
-            },
+            coverage=_incomplete_coverage(),
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            spec_sha256=spec_sha,
-            verifier_sha256=verifier_sha,
-            repo_root=root,
+            spec_sha256=run.surface.spec,
+            verifier_sha256=run.surface.verifier,
+            repo_root=run.surface.root,
         )
 
-    ctx = _build_kernel_context(
-        z3,
-        kernel_key,
-        target=norm_target,
-        wgsize=wgsize,
-        k_unroll=k_unroll,
-        unroll=unroll,
-    )
+    ctx = _build_kernel_context(z3, kernel_key, target=norm_target, **options)
     status, pre_sat, pre_witness, proved_props, unsupported_props, counterexamples, coverage = (
         _execute_and_verify_program(z3, ctx, timeout_ms)
     )
-    co_bytes = ctx.compiled.emit_co()
+    run.compiled = ctx.compiled
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
-    return build_proof_artifact(
+    return run.artifact(
         kind="kernel_address_safety",
-        target=norm_target,
-        kernel_symbol=str(ctx.physical_program["name"]),
         proof_backend="z3-bitvec",
         status=status,
         preconditions=ctx.precondition_texts,
@@ -392,13 +283,8 @@ def verify_kernel_address_safety(
         coverage=coverage,
         elapsed_ms=elapsed_ms,
         ir=ctx.physical_program,
-        asm=ctx.compiled.asm,
-        co=co_bytes,
         args=ctx.physical_program["args"],
         compile_options=ctx.compile_options,
-        spec_sha256=spec_sha,
-        verifier_sha256=verifier_sha,
-        repo_root=root,
     )
 
 
@@ -414,6 +300,8 @@ def verify_all_kernels(
     results: list[dict[str, Any]] = []
     for target in targets:
         for kernel_key in kernels:
+            if target not in kernel_targets(kernel_key):
+                continue
             results.append(
                 verify_kernel_address_safety(
                     kernel_key,

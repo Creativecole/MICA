@@ -15,7 +15,7 @@ from kernels.gemm_v3_swizzle_db import _SWIZZLE as GEMM_V3_SWIZZLE
 from kernels.gemm_v3_swizzle_db import verify_gemm_lds_swizzle
 from mica.layout import Layout, Swizzle, SwizzledLayout, analyze_lds_banks
 from mica.verify_artifact import default_repo_root
-from mica.verify_cli import run_lean_layout_check, verify_layout_bridge, verify_lean_proofs
+from mica.verify_cli import run_lean_layout_batch, run_lean_layout_check, verify_layout_bridge, verify_lean_proofs
 
 ROOT = default_repo_root()
 CHECKER_BIN = ROOT / "formal" / "lean" / ".lake" / "build" / "bin" / "mica-layout-check"
@@ -134,7 +134,9 @@ def test_lean_axiom_audit_and_layout_bridge() -> None:
 
     lean_art = verify_lean_proofs(repo_root=ROOT, build=False)
     assert lean_art["status"] == "PROVED", lean_art
-    assert lean_art["coverage"]["proved_obligations"] == 48
+    required = json.loads((ROOT / "formal/specs/required_theorems.json").read_text())["required_theorems"]
+    assert sorted(row["id"] for row in lean_art["proved_properties"]) == sorted(required)
+    assert lean_art["coverage"]["proved_obligations"] == len(required)
     assert lean_art["coverage"]["unsupported_obligations"] == 0
 
     bridge_art = verify_layout_bridge(repo_root=ROOT)
@@ -162,11 +164,12 @@ def test_differential_python_vs_lean_layout_checker() -> None:
     fixtures = json.loads(
         (ROOT / "formal" / "fixtures" / "layout_certificate_fixtures.json").read_text(encoding="utf-8")
     )
-    for case in fixtures["valid_cases"]:
-        rc, out = run_lean_layout_check(case["spec"], repo_root=ROOT)
-        assert rc == 0, f"valid fixture {case['id']} failed: rc={rc}, out={out}"
-    for case in fixtures["invalid_cases"]:
-        rc, out = run_lean_layout_check(case["spec"], repo_root=ROOT)
+    cases = fixtures["valid_cases"] + fixtures["invalid_cases"]
+    batch = run_lean_layout_batch([case["spec"] for case in cases], repo_root=ROOT)
+    for index, (case, (rc, out)) in enumerate(zip(cases, batch, strict=True)):
+        if index < len(fixtures["valid_cases"]):
+            assert rc == 0, f"valid fixture {case['id']} failed: rc={rc}, out={out}"
+            continue
         if case["id"] == "negative_stride":
             # Negative integer fails Nat JSON parsing (rc=2) or domain validation (rc=1).
             assert rc in (1, 2), f"invalid fixture {case['id']} unexpected rc={rc}, out={out}"
@@ -177,6 +180,7 @@ def test_differential_python_vs_lean_layout_checker() -> None:
 
     # Randomized differential checks across diverse shapes, strides, overlapping & disjoint swizzles.
     rng = random.Random(2026)
+    layouts = []
     for _ in range(25):
         rank = rng.choice([1, 2, 3])
         shape = tuple(rng.randint(1, 4) for _ in range(rank))
@@ -188,9 +192,9 @@ def test_differential_python_vs_lean_layout_checker() -> None:
         shift = rng.randint(0, 6)
         if bits > 0 and base == shift:
             shift += 1
-        sl = SwizzledLayout(lay, Swizzle(bits, base, shift), elem_bytes=elem_bytes)
-        spec = sl.to_certificate_spec()
-        rc, out = run_lean_layout_check(spec, repo_root=ROOT)
+        layouts.append(SwizzledLayout(lay, Swizzle(bits, base, shift), elem_bytes=elem_bytes))
+    batch = run_lean_layout_batch([layout.to_certificate_spec() for layout in layouts], repo_root=ROOT)
+    for sl, (rc, out) in zip(layouts, batch, strict=True):
         assert rc == 0, f"differential mismatch for {sl}: rc={rc}, out={out}"
         assert out.get("is_involution") == sl.swizzle.is_involution()
         assert out.get("bytes_required") == sl.bytes_required()

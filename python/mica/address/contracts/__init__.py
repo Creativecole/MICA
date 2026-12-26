@@ -18,11 +18,14 @@ _CONTRACTS: dict[str, tuple[Callable[..., KernelVerifyContext], tuple[str, ...]]
     "swiglu": (operators.swiglu, ("wgsize",)),
     "moe_topk_router": (operators.moe_topk_router, ()),
     "gemm_v4": (gemm.gemm_v4, ()),
-    "flash_attention": (operators.flash_attention, ()),
+    "flash_attention": (operators.flash_attention, ("head_dim", "causal")),
     "rope": (operators.rope, ()),
     "rmsnorm": (operators.rmsnorm, ("wgsize",)),
-    "paged_attention": (operators.paged_attention, ()),
-    "gemm_v5": (gemm.gemm_v5, ()),
+    "paged_attention": (operators.paged_attention, ("gqa_ratio", "block_size")),
+    "gemm_v5": (gemm.gemm_v5, ("cfg",)),
+    "gemm_mxfp4": (gemm.gemm_mxfp4, ()),
+    "splitk_reduce": (gemm.splitk_reduce, ("wgsize",)),
+    "gemm_v5_splitk_reduce": (lambda z3, **kw: gemm.splitk_reduce(z3, v5=True, **kw), ("wgsize",)),
 }
 SUPPORTED_KERNELS = tuple(_CONTRACTS)
 SUPPORTED_TARGETS: tuple[str, ...] = ("gfx942", "gfx950")
@@ -33,15 +36,12 @@ def _build_kernel_context(
     kernel_key: str,
     *,
     target: str,
-    wgsize: int | None = None,
-    k_unroll: int | None = None,
-    unroll: int | None = None,
+    **overrides: Any,
 ) -> KernelVerifyContext:
     contract = _CONTRACTS.get(kernel_key)
     if contract is None:
         raise ValueError(f"unsupported kernel_key {kernel_key!r}, expected one of {SUPPORTED_KERNELS}")
     build, allowed = contract
-    overrides = {"wgsize": wgsize, "k_unroll": k_unroll, "unroll": unroll}
     supplied = {key: value for key, value in overrides.items() if value is not None}
     if unsupported := supplied.keys() - set(allowed):
         raise ValueError(f"{kernel_key} has no address contract for {', '.join(sorted(unsupported))}")

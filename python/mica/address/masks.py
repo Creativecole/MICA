@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-from typing import Any
+from typing import Any, Mapping
 
 from mica.address.model import ProofObligation, SymVal, UnsupportedError
 from mica.address.state import Instruction, SymbolicState
@@ -17,10 +17,9 @@ def move(state: SymbolicState, ins: Instruction) -> None:
 def read_first_lane(state: SymbolicState, ins: Instruction) -> None:
     z3 = state.z3
     src = state._read_operand(ins.srcs[0], ins.pc)
-    if src.opaque or state.exec_bv.sexpr() != "true":
+    if src.opaque or not z3.is_true(state.exec_bv):
         state._write_opaque_dsts(ins.dsts, ins.pc)
         return
-    # Formally verify wave-uniformity in Z3 BitVec!
     tid_peer = z3.BitVec("tid_peer", 32)
     src_peer = z3.substitute(src.bv, (state.tid_bv, tid_peer))
     same_wave = z3.And(
@@ -85,59 +84,72 @@ def compare(state: SymbolicState, ins: Instruction) -> None:
         state.scc_kind = "cmp"
     else:
         if ins.dsts and "Phys" in ins.dsts[0]:
-            p = ins.dsts[0]["Phys"]
-            state.named_masks[(str(p["file"]), int(p["start"]))] = pred
+            _save_mask(state, ins, pred)
         else:
             state.vcc_bv = pred
 
 
-def save_exec(state: SymbolicState, ins: Instruction) -> None:
-    z3 = state.z3
-    src_pred = state.vcc_bv
-    if ins.srcs and "Phys" in ins.srcs[0]:
-        p = ins.srcs[0]["Phys"]
-        src_pred = state.named_masks.get((str(p["file"]), int(p["start"])), state.vcc_bv)
-    if ins.dsts and "Phys" in ins.dsts[0]:
-        p = ins.dsts[0]["Phys"]
-        state.named_masks[(str(p["file"]), int(p["start"]))] = state.exec_bv
-        for k in range(int(p["count"])):
-            rkey = (str(p["file"]), int(p["start"]) + k)
-            state.regs[rkey] = SymVal(
-                bv=z3.BitVec(f"saveexec_{rkey[0]}{rkey[1]}_pc{ins.pc}", 32),
-                exact=None,
-                opaque=True,
-            )
-    state.exec_bv = z3.And(state.exec_bv, src_pred)
-    # SCC reflects wave-wide (new_exec != 0), not a single lane's exec bit.
-    state.scc_bv = z3.Bool(f"scc_saveexec_pc{ins.pc}")
+def _mask_pair(op: Mapping[str, Any], pc: int) -> tuple[str, int]:
+    p = op.get("Phys", {})
+    if p.get("file") != "S" or p.get("count") != 2:
+        raise UnsupportedError(f"pc:{pc}", "expected an SGPR pair for a saved mask")
+    return "S", int(p["start"])
+
+
+def _read_mask(state: SymbolicState, op: Mapping[str, Any], pc: int) -> Any:
+    name = str(op.get("Named", "")).lower()
+    if name == "exec":
+        return state.exec_bv
+    if name == "vcc":
+        return state.vcc_bv
+    if "Int" in op:
+        val = int(op["Int"])
+        if val in (0, -1, 0xffff_ffff_ffff_ffff):
+            return state.z3.BoolVal(val != 0)
+        raise UnsupportedError(f"pc:{pc}", f"unsupported EXEC constant {val}")
+    key = _mask_pair(op, pc)
+    if key not in state.named_masks:
+        raise UnsupportedError(f"pc:{pc}", f"read of unrecorded mask S{key[1]}")
+    return state.named_masks[key]
+
+
+def _save_mask(state: SymbolicState, ins: Instruction, mask: Any) -> None:
+    if len(ins.dsts) != 1:
+        raise UnsupportedError(f"pc:{ins.pc}", "missing saved mask destination")
+    key = _mask_pair(ins.dsts[0], ins.pc)
+    state._write_opaque_dsts(ins.dsts, ins.pc)
+    state.named_masks[key] = mask
+
+
+def _set_mask_scc(state: SymbolicState, pc: int) -> None:
+    # SCC is a wave-wide nonzero test. A single symbolic lane cannot determine it.
+    state.scc_bv = state.z3.Bool(f"scc_mask_pc{pc}")
     state.scc_int = None
     state.scc_kind = "unknown"
+    state.last_add_lo = None
+
+
+def save_exec(state: SymbolicState, ins: Instruction) -> None:
+    if len(ins.srcs) != 1:
+        raise UnsupportedError(f"pc:{ins.pc}", "expected one saveexec mask source")
+    src_pred = _read_mask(state, ins.srcs[0], ins.pc)
+    _save_mask(state, ins, state.exec_bv)
+    state.exec_bv = state.z3.And(state.exec_bv, src_pred)
+    _set_mask_scc(state, ins.pc)
 
 
 def restore_exec(state: SymbolicState, ins: Instruction) -> None:
-    z3 = state.z3
-    if ins.dsts and "Named" in ins.dsts[0] and str(ins.dsts[0]["Named"]).lower() == "exec":
-        src_op = ins.srcs[-1]
-        if "Int" in src_op:
-            iv = int(src_op["Int"])
-            if iv == -1 or iv == 0xFFFF_FFFF_FFFF_FFFF:
-                restored = z3.BoolVal(True)
-            elif iv == 0:
-                restored = z3.BoolVal(False)
-            else:
-                raise UnsupportedError(f"pc:{ins.pc}", f"unsupported exec constant {iv}")
-            state.exec_bv = restored if ins.mnemonic == "s_mov_b64" else z3.Or(state.exec_bv, restored)
-            return
-        if "Phys" in src_op:
-            p = src_op["Phys"]
-            key = (str(p["file"]), int(p["start"]))
-            if key not in state.named_masks:
-                raise UnsupportedError(f"pc:{ins.pc}", f"restoring exec from unrecorded mask {key[0]}{key[1]}")
-            restored = state.named_masks[key]
-            state.exec_bv = restored if ins.mnemonic == "s_mov_b64" else z3.Or(state.exec_bv, restored)
-            return
-        raise UnsupportedError(f"pc:{ins.pc}", f"unsupported exec write source {src_op!r}")
-    raise UnsupportedError(f"pc:{ins.pc}", f"unsupported destination for {ins.mnemonic}")
+    if len(ins.dsts) != 1 or str(ins.dsts[0].get("Named", "")).lower() != "exec":
+        raise UnsupportedError(f"pc:{ins.pc}", f"unsupported destination for {ins.mnemonic}")
+    expected = 1 if ins.mnemonic == "s_mov_b64" else 2
+    if len(ins.srcs) != expected:
+        raise UnsupportedError(f"pc:{ins.pc}", f"expected {expected} mask sources")
+    sources = [_read_mask(state, op, ins.pc) for op in ins.srcs]
+    if expected == 1:
+        state.exec_bv = sources[0]
+    else:
+        state.exec_bv = state.z3.simplify(state.z3.Or(*sources))
+        _set_mask_scc(state, ins.pc)
 
 
 def conditional_mask(state: SymbolicState, ins: Instruction) -> None:

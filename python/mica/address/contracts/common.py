@@ -20,16 +20,15 @@ def _make_ptr_pair(z3: Any, name: str) -> tuple[SymVal, SymVal, Any, Any]:
     hi_bv = z3.BitVec(f"{name}_hi", 32)
     ptr64_bv = z3.Concat(hi_bv, lo_bv)
     ptr_int = z3.Int(f"{name}_ptr")
-    lo_sym = SymVal(bv=lo_bv, exact=None)
+    lo_sym = SymVal(bv=lo_bv, pointer_arg=name)
     hi_sym = SymVal(
         bv=hi_bv,
+        pointer_arg=name,
         exact=None,
         ptr64_exact=ptr_int,
         ptr64_expected66=z3.ZeroExt(2, ptr64_bv),
         ptr64_paired_lo=lo_sym,
     )
-    setattr(lo_sym, "_ptr_arg_name", name)
-    setattr(hi_sym, "_ptr_arg_name", name)
     return lo_sym, hi_sym, ptr64_bv, ptr_int
 
 

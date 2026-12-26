@@ -3,7 +3,7 @@ import Mica.Soundness
 /-!
 # Specification Lock (`Mica.SpecLock`)
 
-Locks the exact `Prop` statements of all 47 theorems required by
+Locks the exact `Prop` statements of the theorems required by
 `formal/specs/required_theorems.json`. `Mica/AuditAxioms.lean` checks every
 proved theorem in the environment against these definitions using
 `Lean.Meta.isDefEq` so theorem statements cannot be weakened silently.
@@ -11,7 +11,7 @@ proved theorem in the environment against these definitions using
 
 namespace Mica.SpecLock
 
-/-! ## Mica.Layout (18 theorems) -/
+/-! ## Mica.Layout -/
 
 def spec_Layout_offset_lt_cosize : Prop :=
   ∀ {shape stride c : List Nat},
@@ -136,7 +136,7 @@ def spec_Layout_zeroStride_aliases : Prop :=
 def spec_Layout_negativeStride_not_nonneg : Prop :=
   ∃ c, Mica.Layout.validCoords [2] c ∧ Mica.Layout.offsetInt [-1] c < 0
 
-/-! ## Mica.Swizzle (15 theorems) -/
+/-! ## Mica.Swizzle -/
 
 def spec_Swizzle_swizzle_zero_bits : Prop :=
   ∀ (base shift x : Nat), Mica.Swizzle.swizzle 0 base shift x = x
@@ -220,7 +220,7 @@ def spec_Swizzle_gemm_v3_unswizzled_gfx942_conflicts : Prop :=
 def spec_Swizzle_gemm_v3_unswizzled_gfx950_conflicts : Prop :=
   Mica.Swizzle.gemmV3WorstConflict 64 false = 8
 
-/-! ## Mica.Address (6 theorems) -/
+/-! ## Mica.Address -/
 
 def spec_Address_mul64_split_exact : Prop :=
   ∀ (a b : BitVec 32),
@@ -256,7 +256,7 @@ def spec_Address_s_add_i32_carry_counterexample : Prop :=
   ∃ a b : BitVec 32,
     Mica.Address.sAddI32SignedOverflow a b ≠ Mica.Address.sAddU32Carry a b
 
-/-! ## Mica.RegAlloc (8 theorems) -/
+/-! ## Mica.RegAlloc -/
 
 def spec_RegAlloc_intervalsDisjoint_iff : Prop :=
   ∀ {a b : Mica.RegAlloc.RegRange},
@@ -416,5 +416,218 @@ def lock_RegAlloc_checkRewrite (values : List Mica.RegAlloc.ValueSpec) (assign :
   | .imm i1, .imm i2 => i1 == i2
   | .label l1, .label l2 => l1 == l2
   | _, _ => false
+
+section
+open Mica.Layout
+
+def lock_Layout_validShapeBool (shape : List Nat) : Bool :=
+  shape.all (fun d => decide (d > 0))
+
+def lock_Layout_offsetInt : List Int → List Nat → Int
+  | [], _ => 0
+  | _, [] => 0
+  | d :: ds, c :: cs => (c : Int) * d + lock_Layout_offsetInt ds cs
+
+def lock_Layout_size : List Nat → Nat
+  | [] => 1
+  | s :: ss => s * lock_Layout_size ss
+
+def lock_Layout_maxOffset : List Nat → List Nat → Nat
+  | [], _ => 0
+  | _, [] => 0
+  | s :: ss, d :: ds => (s - 1) * d + lock_Layout_maxOffset ss ds
+
+def lock_Layout_rowMajorStrides : List Nat → List Nat
+  | [] => []
+  | _ :: ss => size ss :: lock_Layout_rowMajorStrides ss
+
+def lock_Layout_colMajorStridesAux (acc : Nat) : List Nat → List Nat
+  | [] => []
+  | s :: ss => acc :: lock_Layout_colMajorStridesAux (acc * s) ss
+
+def lock_Layout_colMajorStrides (shape : List Nat) : List Nat :=
+  colMajorStridesAux 1 shape
+
+def lock_Layout_rowMajor (shape : List Nat) : Layout :=
+  ⟨shape, rowMajorStrides shape⟩
+
+def lock_Layout_colMajor (shape : List Nat) : Layout :=
+  ⟨shape, colMajorStrides shape⟩
+
+def lock_Layout_padded2D (rows cols pad : Nat) : Layout :=
+  ⟨[rows, cols], [cols + pad, 1]⟩
+
+def lock_Layout_tile2D (L : Layout) (tm tn : Nat) : Layout × Layout :=
+  match L.shape, L.stride with
+  | [m, n], [sm, sn] =>
+      (⟨[m / tm, n / tn], [sm * tm, sn * tn]⟩, ⟨[tm, tn], [sm, sn]⟩)
+  | _, _ => (L, L)
+
+def lock_Layout_radixSortedOk : List (Nat × Nat) → Nat → Prop
+  | [], _ => True
+  | (d, s) :: rest, span =>
+      s > 0 ∧ (s > 1 → d ≥ span) ∧ lock_Layout_radixSortedOk rest (span + (s - 1) * d)
+
+def lock_Layout_radixSortedOkBool : List (Nat × Nat) → Nat → Bool
+  | [], _ => true
+  | (d, s) :: rest, span =>
+      decide (s > 0) && (if s > 1 then decide (d ≥ span) else true) &&
+        lock_Layout_radixSortedOkBool rest (span + (s - 1) * d)
+
+def lock_Layout_allValidCoords : List Nat → List (List Nat)
+  | [] => [[]]
+  | s :: ss =>
+      (List.range s).flatMap fun c =>
+        (lock_Layout_allValidCoords ss).map fun cs => c :: cs
+
+end
+
+section
+open Mica.Swizzle
+
+def lock_Swizzle_swizzleIter (bits base shift : Nat) : Nat → Nat → Nat
+  | 0, x => x
+  | n + 1, x => lock_Swizzle_swizzleIter bits base shift n (swizzleTerm bits base shift x)
+
+def lock_Swizzle_swizzleInvAux (bits base shift : Nat) : Nat → Nat → Nat
+  | 0, _ => 0
+  | n + 1, cur => cur ^^^ lock_Swizzle_swizzleInvAux bits base shift n (swizzleTerm bits base shift cur)
+
+def lock_Swizzle_maxSwizzledByteOffset (shape stride : List Nat) (bits base shift elemBytes : Nat) : Nat :=
+  (Mica.Layout.allValidCoords shape).foldl
+    (fun acc c => max acc (swizzle bits base shift (Mica.Layout.offset stride c * elemBytes))) 0
+
+def lock_Swizzle_bytesRequired (shape stride : List Nat) (bits base shift elemBytes : Nat) : Nat :=
+  if bits = 0 then
+    Mica.Layout.cosize shape stride * elemBytes
+  else
+    maxSwizzledByteOffset shape stride bits base shift elemBytes + elemBytes
+
+def lock_Swizzle_insertBankDw (bank dw : Nat) : List (Nat × List Nat) → List (Nat × List Nat)
+  | [] => [(bank, [dw])]
+  | (b, dws) :: rest =>
+      if b == bank then
+        if dws.elem dw then (b, dws) :: rest
+        else (b, dw :: dws) :: rest
+      else
+        (b, dws) :: lock_Swizzle_insertBankDw bank dw rest
+
+def lock_Swizzle_recordLaneDwords (banks baseDw : Nat) : Nat → List (Nat × List Nat) → List (Nat × List Nat)
+  | 0, acc => acc
+  | k + 1, acc =>
+      let dw := baseDw + k
+      lock_Swizzle_recordLaneDwords banks baseDw k (insertBankDw (dw % banks) dw acc)
+
+def lock_Swizzle_phaseMaxWays (banks dwordsPerLane : Nat) (chunk : List Nat) : Nat :=
+  let buckets := chunk.foldl
+    (fun acc byteAddr => recordLaneDwords banks (byteAddr / 4) dwordsPerLane acc) []
+  buckets.foldl (fun m (_, dws) => max m dws.length) 1
+
+def lock_Swizzle_chunkListGo (chunkSize : Nat) : Nat → List Nat → List (List Nat)
+  | 0, _ => []
+  | _ + 1, [] => []
+  | fuel + 1, ys => ys.take chunkSize :: lock_Swizzle_chunkListGo chunkSize fuel (ys.drop chunkSize)
+
+def lock_Swizzle_chunkList (chunkSize : Nat) (xs : List Nat) : List (List Nat) :=
+  if chunkSize == 0 then
+    if xs.isEmpty then [] else [xs]
+  else
+    chunkListGo chunkSize xs.length xs
+
+def lock_Swizzle_analyzeLdsBanks (byteOffsets : List Nat) (banks accessBytes phaseLanes : Nat) :
+    BankConflictReport :=
+  let dwordsPerLane := accessBytes / 4
+  let effectivePhase := max 1 (if dwordsPerLane == 0 then phaseLanes else phaseLanes / dwordsPerLane)
+  let chunks := chunkList effectivePhase byteOffsets
+  let phaseDetails := chunks.map (phaseMaxWays banks dwordsPerLane)
+  let worst := phaseDetails.foldl max 1
+  { banks := banks
+    phaseLanes := effectivePhase
+    accessBytes := accessBytes
+    maxWayConflict := worst
+    conflictFree := decide (worst == 1)
+    phaseDetails := phaseDetails }
+
+def lock_Swizzle_gemmV3LaneOffset (sub tid : Nat) : Nat :=
+  (tid % 16) * 128 + sub * 32 + ((tid / 16) % 4) * 8
+
+def lock_Swizzle_gemmV3RawOffsets (sub wgsize : Nat) : List Nat :=
+  (List.range wgsize).map (gemmV3LaneOffset sub)
+
+def lock_Swizzle_gemmV3SwizzledOffsets (sub wgsize : Nat) : List Nat :=
+  (gemmV3RawOffsets sub wgsize).map (swizzle 4 3 7)
+
+end
+
+section
+open Mica.Address
+
+def lock_Address_sAddU32Carry (a b : BitVec 32) : Bool :=
+  decide (a.toNat + b.toNat ≥ 2 ^ 32)
+
+def lock_Address_sAddI32SignedOverflow (a b : BitVec 32) : Bool :=
+  decide (a.toInt + b.toInt < -(2 ^ 31 : Int) ∨ a.toInt + b.toInt ≥ (2 ^ 31 : Int))
+
+def lock_Address_mulI32I24 (a b : BitVec 32) : BitVec 32 :=
+  (a.truncate 24).signExtend 32 * (b.truncate 24).signExtend 32
+
+end
+
+section
+open Mica.RegAlloc
+
+def lock_RegAlloc_RegRange_contains (range : RegRange) (r : Nat) : Prop :=
+  range.start ≤ r ∧ r < range.start + range.dwords
+
+def lock_RegAlloc_intervalsDisjointBool (a b : RegRange) : Bool :=
+  decide (a.start + a.dwords ≤ b.start ∨ b.start + b.dwords ≤ a.start)
+
+def lock_RegAlloc_checkPhysBlock (values : List ValueSpec) (assign : Nat → Option Nat)
+    (blk : Nat × RegFile × RegRange) : Bool :=
+  let (vId, physFile, physRange) := blk
+  values.all fun v =>
+    if v.id != vId || v.file != physFile then true
+    else
+      match assign vId with
+      | some s => intervalsDisjointBool ⟨s, v.dwords⟩ physRange
+      | none => false
+
+def lock_RegAlloc_checkAsyncPair (values : List ValueSpec) (assign : Nat → Option Nat)
+    (pair : Nat × Nat) : Bool :=
+  let (u, v) := pair
+  values.all fun vu =>
+    if vu.id != u then true
+    else
+      values.all fun vv =>
+        if vv.id != v || vu.file != vv.file then true
+        else
+          match assign u, assign v with
+          | some su, some sv =>
+              intervalsDisjointBool ⟨su, vu.dwords⟩ ⟨sv, vv.dwords⟩
+          | _, _ => false
+
+def lock_RegAlloc_findValue (values : List ValueSpec) (id : Nat) : Option ValueSpec :=
+  values.find? (fun v => v.id == id)
+
+def lock_RegAlloc_operandImage (values : List ValueSpec) (assign : Nat → Option Nat) :
+    VirtOperand → Option PhysOperand
+  | .virt id =>
+      match findValue values id, assign id with
+      | some v, some s => some (.phys v.file ⟨s, v.dwords⟩)
+      | _, _ => none
+  | .virtSlice id off cnt =>
+      match findValue values id, assign id with
+      | some v, some s =>
+          if cnt > 0 ∧ off + cnt ≤ v.dwords then
+            some (.phys v.file ⟨s + off, cnt⟩)
+          else
+            none
+      | _, _ => none
+  | .phys file range => some (.phys file range)
+  | .named name => some (.named name)
+  | .imm val => some (.imm val)
+  | .label name => some (.label name)
+
+end
 
 end Mica.SpecLock

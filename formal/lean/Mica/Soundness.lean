@@ -19,6 +19,7 @@ export Mica.Layout (
   padded2D_injective
   padded2D_range
   tile2D_equiv
+  radixSortedOkBool_eq_true_iff
   radix_sorted_injective
   byteOffset_aligned
   byteOffset_end_le_cosize

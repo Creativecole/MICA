@@ -11,18 +11,35 @@ from mica.primitives import wave_reduce_sum
 _LOG2E = math.log2(math.e)
 
 
+def _check_layout(head_dim: int, block_size: int, gqa_ratio: int) -> None:
+    if head_dim != 64:
+        raise ValueError("paged_attention requires head_dim == 64")
+    for name, value in (("block_size", block_size), ("gqa_ratio", gqa_ratio)):
+        if not 0 < value < 1 << 32 or value & (value - 1):
+            raise ValueError(f"{name} must be a positive 32-bit power of 2")
+
+
 def paged_attention_grid(
     num_seqs: int,
     num_heads: int,
     head_dim: int,
+    *,
+    num_kv_heads: int,
+    max_blocks: int,
+    num_blocks: int,
+    block_size: int = 16,
+    gqa_ratio: int = 1,
 ) -> tuple[int, int, int]:
-    """One Wave64 per `(head, seq)`. Currently requires `head_dim == 64`."""
-    if min(num_seqs, num_heads) <= 0:
-        raise ValueError("paged_attention requires positive num_seqs and num_heads")
-    if head_dim != 64:
-        raise ValueError("paged_attention requires head_dim == 64")
-    if num_heads > 65535 or num_seqs > 65535:
-        raise ValueError("grid dimensions exceed 16-bit limit")
+    """Validate table and cache capacities. Callers must check the table entries and context lengths."""
+    _check_layout(head_dim, block_size, gqa_ratio)
+    if not 1 <= num_heads <= 65535 or not 1 <= num_seqs <= 65535:
+        raise ValueError("paged_attention grid dimensions must be in [1, 65535]")
+    if num_heads != num_kv_heads * gqa_ratio:
+        raise ValueError("num_heads must equal num_kv_heads * gqa_ratio")
+    if not 1 <= max_blocks <= 65535 or num_seqs * max_blocks * 4 >= 1 << 32:
+        raise ValueError("invalid max_blocks or block table byte count exceeds 32 bits")
+    if max_blocks * block_size >= 1 << 32 or not 0 < num_blocks * num_kv_heads * block_size < 1 << 32:
+        raise ValueError("invalid cache capacity or KV row count exceeds 32 bits")
     return num_heads, num_seqs, 1
 
 
@@ -34,12 +51,7 @@ def build_paged_attention(
     gqa_ratio: int = 1,
 ) -> KernelDef:
     """Build native `paged_attn_f32` for KV cache `[num_blocks, H_kv, B, D]`."""
-    if head_dim != 64:
-        raise ValueError("paged_attention requires head_dim == 64")
-    if block_size <= 0 or (block_size & (block_size - 1)) != 0:
-        raise ValueError("block_size must be a positive power of 2")
-    if gqa_ratio <= 0 or (gqa_ratio & (gqa_ratio - 1)) != 0:
-        raise ValueError("gqa_ratio must be a positive power of 2")
+    _check_layout(head_dim, block_size, gqa_ratio)
     block_shift = block_size.bit_length() - 1
     gqa_shift = gqa_ratio.bit_length() - 1
     row_bytes = head_dim * 4

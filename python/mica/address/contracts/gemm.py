@@ -445,14 +445,20 @@ def gemm_v4(z3: Any, *, target: str) -> KernelVerifyContext:
     )
 
 
-def gemm_v5(z3: Any, *, target: str) -> KernelVerifyContext:
+def gemm_v5(z3: Any, *, target: str, cfg: Any = None) -> KernelVerifyContext:
     from kernels.gemm_v5_tiled import GemmV5Config, build_gemm_v5_tiled
 
-    cfg = GemmV5Config(target=target)
+    from dataclasses import asdict
+
+    cfg = GemmV5Config(target=target) if cfg is None else cfg
+    if not isinstance(cfg, GemmV5Config) or cfg.target != target:
+        raise ValueError("expected a GEMM v5 configuration matching the verification target")
+    if cfg.split_k != 1 or cfg.epilogue != "none" or cfg.out_dtype != "fp32" or cfg.xcd_swizzle is not None:
+        raise ValueError("GEMM v5 address contract requires unsplit FP32 output without epilogue or XCD remapping")
     wg = cfg.wgsize
     kdef = build_gemm_v5_tiled(cfg)
     compiled, pp = _compile_physical(kdef)
-    opts = {"target": target, "wgsize": wg, "tile": [cfg.tile_m, cfg.tile_n, cfg.tile_k], "double_buffer": cfg.double_buffer}
+    opts = {**asdict(cfg), "wgsize": wg}
 
     a_lo, a_hi, a64, a_int = _make_ptr_pair(z3, "a")
     b_lo, b_hi, b64, b_int = _make_ptr_pair(z3, "b")
@@ -488,7 +494,7 @@ def gemm_v5(z3: Any, *, target: str) -> KernelVerifyContext:
                 2 * (iters_int - 1) < k_tiles - 1,
                 k_tiles - 1 <= 2 * iters_int,
             ),
-        ),
+        ) if cfg.double_buffer else iters_int == k_tiles,
         cap_a < _U32_LIMIT,
         cap_b < _U32_LIMIT,
         cap_c < _U32_LIMIT,
@@ -516,10 +522,11 @@ def gemm_v5(z3: Any, *, target: str) -> KernelVerifyContext:
         z3.ULT(tid_bv, wg),
     ]
     pre_texts = [
-        f"wgsize == {wg}, tile == ({cfg.tile_m}, {cfg.tile_n}, {cfg.tile_k}), double_buffer == True",
-        "m == 128*m_tiles, n == 128*n_tiles, stride_bytes == 128*k_tiles, 1 <= m_tiles, n_tiles <= 65535",
+        f"wgsize == {wg}, tile == ({cfg.tile_m}, {cfg.tile_n}, {cfg.tile_k}), double_buffer == {cfg.double_buffer}",
+        f"m == {cfg.tile_m}*m_tiles, n == {cfg.tile_n}*n_tiles, stride_bytes == {2*cfg.tile_k}*k_tiles",
+        "1 <= m_tiles, n_tiles <= 65535",
         "k_tiles >= 1, stride_bytes < 2^23, 4*n < 2^23, m*stride < 2^32, n*stride < 2^32, m*n*4 < 2^32",
-        "0 <= wgid_x < n_tiles, 0 <= wgid_y < m_tiles, 0 <= tid_x < 256",
+        f"0 <= wgid_x < n_tiles, 0 <= wgid_y < m_tiles, 0 <= tid_x < {wg}",
         "a + m*stride <= 2^64, b + n*stride <= 2^64, c + m*n*4 <= 2^64",
     ]
     buffers = {
@@ -559,5 +566,103 @@ def gemm_v5(z3: Any, *, target: str) -> KernelVerifyContext:
         tid_bv=tid_bv,
         buffers=buffers,
         total_iters_int=iters_int,
-        allow_zero_trip_loop=True,
+        allow_zero_trip_loop=cfg.double_buffer,
+    )
+
+
+
+def gemm_mxfp4(z3: Any, *, target: str) -> KernelVerifyContext:
+    from kernels.gemm_v4_fp8_splitk import build_gemm_mxfp4_cdna4
+
+    kernel = build_gemm_mxfp4_cdna4(target=target)
+    compiled, pp = _compile_physical(kernel)
+    mt, nt, steps, x, y = z3.Ints("m_tiles n_tiles k_steps wgid_x wgid_y")
+    m, n = 16 * mt, 16 * nt
+    tid, tid_bv, tid_int = _make_tid_sym(z3, 64)
+    pre = [
+        mt >= 1, nt >= 1, mt <= 65535, nt <= 65535, steps >= 1,
+        x >= 0, x < nt, y >= 0, y < mt, tid_int >= 0, tid_int < 64,
+    ]
+    sizes = {
+        "a": m * steps * 64, "b": n * steps * 64,
+        "scale_a": m * steps * 4, "scale_b": n * steps * 4, "c": m * n * 4,
+    }
+    args, buffers = {}, {}
+    for name, size in sizes.items():
+        lo, hi, base, address = _make_ptr_pair(z3, name)
+        args[name] = (lo, hi)
+        buffers[name] = BufferSpec(name, address, base, size)
+        pre.extend([size < _U32_LIMIT, address >= 0, address + size <= _U64_LIMIT])
+    for name, val in (("m", m), ("n", n), ("k_steps", steps)):
+        args[name] = (_make_scalar_sym(z3, name, val), None)
+    return KernelVerifyContext(
+        kernel_key="gemm_mxfp4", target=target, compiled=compiled, physical_program=pp,
+        compile_options={"target": target, "wgsize": 64},
+        precondition_texts=[
+            "m = 16*m_tiles, n = 16*n_tiles, 1 <= m_tiles,n_tiles <= 65535, k = 128*k_steps > 0",
+            "0 <= wgid_x < n_tiles, 0 <= wgid_y < m_tiles, 0 <= tid_x < 64",
+            "A and B use k/2 bytes and E8M0 scales use k/32 bytes per row, C uses 4*n bytes per row",
+            "each byte count fits u32 and each base plus byte count is at most 2^64",
+        ],
+        pre_int=pre, pre_bv=[z3.ULT(tid_bv, 64)],
+        witness_vars_int={"m_tiles": mt, "n_tiles": nt, "k_steps": steps, "wgid_x": x, "wgid_y": y, "tid_x": tid_int},
+        kernarg_vals=args, wgid_vals={"wgid_x": _make_scalar_sym(z3, "wgid_x", x),
+                                     "wgid_y": _make_scalar_sym(z3, "wgid_y", y)},
+        tid_val=tid, tid_bv=tid_bv, buffers=buffers, total_iters_int=steps,
+    )
+
+
+def splitk_reduce(z3: Any, *, target: str, v5: bool = False, wgsize: int = 256) -> KernelVerifyContext:
+    from kernels.gemm_v4_fp8_splitk import build_splitk_reduce
+    from kernels.gemm_v5_tiled import build_gemm_v5_splitk_reduce
+
+    if not 64 <= wgsize <= 1024 or wgsize % 64:
+        raise ValueError("wgsize must be a multiple of 64 in [64, 1024]")
+    build = build_gemm_v5_splitk_reduce if v5 else build_splitk_reduce
+    compiled, pp = _compile_physical(build(target=target, wgsize=wgsize))
+    tid, tid_bv, tid_int = _make_tid_sym(z3, wgsize)
+    groups, x, split = z3.Ints("groups wgid_x split_k")
+    wg_x = _make_scalar_sym(z3, "wgid_x", x)
+    split_sym = _make_scalar_sym(z3, "split_k", split)
+    args = {"split_k": (split_sym, None)}
+    witness = {"wgid_x": x, "groups": groups, "split_k": split, "tid_x": tid_int}
+    pre = []
+    if v5:
+        m, n = z3.Ints("m n")
+        m_sym, n_sym = _make_scalar_sym(z3, "m", m), _make_scalar_sym(z3, "n", n)
+        args.update(m=(m_sym, None), n=(n_sym, None))
+        pre.extend([m >= 1, n >= 1, n % 2 == 0])
+        witness.update(m=m, n=n)
+        elems, elems_bv = m * n, m_sym.bv * n_sym.bv
+    else:
+        elems = z3.Int("total_elems")
+        total = _make_scalar_sym(z3, "total_elems", elems)
+        args["total_elems"] = (total, None)
+        witness["total_elems"] = elems
+        elems_bv = total.bv
+    pre.extend([
+        elems >= 1, split >= 1, 4 * elems * split < _U32_LIMIT,
+        (groups - 1) * wgsize < elems, elems <= groups * wgsize, groups * wgsize < _U32_LIMIT,
+        0 <= x, x < groups, 0 <= tid_int, tid_int < wgsize,
+    ])
+    buffers = {}
+    for name, size in (("partials" if v5 else "partial", elems * split * 4), ("out", elems * 4)):
+        lo, hi, base, addr = _make_ptr_pair(z3, name)
+        args[name] = (lo, hi)
+        buffers[name] = BufferSpec(name, addr, base, size)
+        pre.extend([addr >= 0, addr + size <= _U64_LIMIT])
+
+    return KernelVerifyContext(
+        kernel_key="gemm_v5_splitk_reduce" if v5 else "splitk_reduce",
+        target=target, compiled=compiled, physical_program=pp,
+        compile_options={"target": target, "wgsize": wgsize},
+        precondition_texts=[
+            "total_elems = m*n, m and n positive, n even" if v5 else "total_elems > 0",
+            "split_k >= 1, 4*split_k*total_elems < 2^32, partials and output fit at their 64-bit base addresses",
+            f"wgsize = {wgsize}, 0 <= wgid_x < ceil(total_elems/wgsize), 0 <= tid_x < wgsize",
+        ],
+        pre_int=pre, pre_bv=[z3.ULT(tid_bv, wgsize)],
+        witness_vars_int=witness, kernarg_vals=args, wgid_vals={"wgid_x": wg_x},
+        tid_val=tid, tid_bv=tid_bv, buffers=buffers, total_iters_int=split,
+        lane_guard=(x * wgsize + tid_int < elems, z3.ULT(wg_x.bv * wgsize + tid_bv, elems_bv)),
     )
