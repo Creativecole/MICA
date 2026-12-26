@@ -75,22 +75,13 @@ fn compute_war_reachability(
             continue;
         }
         let mnem = ins.mnemonic.as_str();
-        let is_mem_fence = matches!(mnem, "buffer_inv" | "buffer_wbl2" | "s_icache_inv")
-            || mnem.starts_with("s_dcache_")
-            || mnem.starts_with("s_atc_probe")
-            || mnem.starts_with("ds_gws_");
         let class = lookup_op(mnem, ins.has_lds_mod()).map(|s| s.class);
-        if is_mem_fence || class == Some(OpClass::Barrier) {
+        if mica_isa::facts::is_mem_fence(mnem) || class == Some(OpClass::Barrier) {
             lds_gen[i] = true;
             vm_gen[i] = true;
             continue;
         }
-        if mnem.starts_with("s_store_")
-            || mnem.starts_with("s_buffer_store_")
-            || mnem.starts_with("s_scratch_store_")
-            || mnem.starts_with("s_atomic_")
-            || mnem.starts_with("s_buffer_atomic_")
-        {
+        if mica_isa::facts::is_smem_store_or_atomic(mnem) {
             vm_gen[i] = true;
             continue;
         }

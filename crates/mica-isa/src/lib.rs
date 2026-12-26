@@ -3,6 +3,7 @@
 
 pub mod asm;
 pub mod encoding;
+pub mod facts;
 pub mod op;
 pub(crate) mod table;
 pub mod table_decoder;
@@ -17,7 +18,8 @@ pub use encoding::{
 };
 pub use op::{lookup_op, OpClass, OpSpec, WaitQueue};
 pub use table::{
-    is_gfx950_only_mnemonic, is_known_isa_mnemonic, lookup_isa_operand_dirs, IsaOperandDir,
+    is_gfx950_only_mnemonic, is_known_isa_mnemonic, known_isa_mnemonics, lookup_isa_operand_dirs,
+    IsaOperandDir,
 };
 pub use table_decoder::decode_stream_for_target;
 pub use target::{Residency, Target, TargetSpec};

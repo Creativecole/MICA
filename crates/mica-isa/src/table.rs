@@ -230,3 +230,14 @@ pub fn is_gfx950_only_mnemonic(norm_mnemonic: &str) -> bool {
     table_for(Target::Gfx950).mnemonics.contains(norm_mnemonic)
         && !table_for(Target::Gfx942).mnemonics.contains(norm_mnemonic)
 }
+
+/// Returns every canonical mnemonic present in the embedded AMD XML ISA table for `target`.
+pub fn known_isa_mnemonics(target: Target) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = table_for(target)
+        .mnemonics
+        .iter()
+        .map(String::as_str)
+        .collect();
+    out.sort_unstable();
+    out
+}

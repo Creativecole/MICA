@@ -111,14 +111,9 @@ pub fn analyze_asm_metrics(asm_text: &str, target: Target) -> Result<StaticMetri
             }
             Some(OpClass::Smem) => {
                 let mnem = ins.mnemonic.as_str();
-                if mnem.starts_with("s_store_")
-                    || mnem.starts_with("s_buffer_store_")
-                    || mnem.starts_with("s_scratch_store_")
-                    || mnem.starts_with("s_atomic_")
-                    || mnem.starts_with("s_buffer_atomic_")
-                {
+                if mica_isa::facts::is_smem_store_or_atomic(mnem) {
                     m.stores += 1;
-                } else if !mnem.starts_with("s_dcache_") && !mnem.starts_with("s_atc_probe") {
+                } else if !mica_isa::facts::is_cache_maint(mnem) {
                     m.smem_loads += 1;
                 }
                 lgkm_q.push_back((cycle + lat, 0));

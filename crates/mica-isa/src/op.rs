@@ -612,6 +612,9 @@ fn classify_xml_mnemonic(norm: &str, has_lds_mod: bool) -> &'static OpSpec {
         };
     }
     if norm.starts_with("scratch_load") {
+        if has_lds_mod || norm.contains("_lds") {
+            return &FALLBACK_VMEM_LDS_DMA;
+        }
         return &FALLBACK_SCRATCH_LOAD;
     }
     if norm.starts_with("scratch_store") || norm.starts_with("scratch_") {
@@ -695,6 +698,11 @@ mod tests {
         assert_eq!(dma.class, OpClass::VmemLdsDma);
         assert!(dma.reads_m0);
         assert_eq!(dma.queue, WaitQueue::Vmcnt);
+
+        let scratch_dma = lookup_op("scratch_load_lds_dword", false).unwrap();
+        assert_eq!(scratch_dma.class, OpClass::VmemLdsDma);
+        assert!(scratch_dma.reads_m0);
+        assert_eq!(scratch_dma.queue, WaitQueue::Vmcnt);
     }
 
     #[test]

@@ -40,8 +40,7 @@ pub(super) fn has_gpr_idx(items: &[Item]) -> bool {
     items.iter().any(|it| {
         matches!(
             it,
-            Item::Instr(ins)
-                if matches!(ins.mnemonic.as_str(), "s_set_gpr_idx_on" | "s_set_gpr_idx_mode")
+            Item::Instr(ins) if mica_isa::facts::is_gpr_idx_enable(ins.mnemonic.as_str())
         )
     })
 }

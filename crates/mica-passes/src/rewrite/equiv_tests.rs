@@ -585,3 +585,125 @@ fn sink_requires_a_reviewed_operation_and_a_numbered_destination() {
         assert!(verify_asm_equivalence(&orig, &bad, Target::Gfx942).is_err());
     }
 }
+
+#[test]
+fn dep_and_independent_verifier_agree_across_cdna_isa_tables() {
+    use mica_isa::{
+        asm::{ParsedInstruction, ParsedOperand, RegFile},
+        known_isa_mnemonics, lookup_isa_operand_dirs, parse_asm, AsmItem,
+    };
+
+    // 1. Concrete parsed forms covering implicit/explicit SCC, VCC, EXEC, M0, carry, swap, and fences.
+    let samples = [
+        "s_abs_i32 s4, s5",
+        "s_bfe_u32 s4, s5, s6",
+        "s_bcnt1_i32_b32 s4, s5",
+        "s_not_b32 s4, s5",
+        "s_orn2_saveexec_b64 s[8:9], s[10:11]",
+        "s_nand_saveexec_b64 s[8:9], s[10:11]",
+        "s_nor_saveexec_b64 s[8:9], s[10:11]",
+        "s_xnor_saveexec_b64 s[8:9], s[10:11]",
+        "s_andn1_wrexec_b64 s[8:9], s[10:11]",
+        "s_andn2_wrexec_b64 s[8:9], s[10:11]",
+        "v_add_co_u32 v2, v0, v1",
+        "v_sub_co_u32 v2, v0, v1",
+        "v_subrev_co_u32 v2, v0, v1",
+        "v_addc_co_u32 v2, v0, v1",
+        "v_subb_co_u32 v2, v0, v1",
+        "v_subbrev_co_u32 v2, v0, v1",
+        "v_add_co_u32_e64 v2, s[4:5], v0, v1",
+        "v_subrev_co_u32_e64 v2, s[4:5], v0, v1",
+        "v_addc_co_u32_e64 v2, s[4:5], v0, v1, s[6:7]",
+        "v_subbrev_co_u32_e64 v2, s[4:5], v0, v1, s[6:7]",
+        "v_add_co_u32_e32 v2, vcc, v0, v1",
+        "v_subrev_co_u32_e32 v2, vcc, v0, v1",
+        "v_addc_co_u32_e32 v2, vcc, v0, v1, vcc",
+        "v_subbrev_co_u32_e32 v2, vcc, v0, v1, vcc",
+        "v_cndmask_b32 v2, v0, v1",
+        "v_cndmask_b32_e32 v2, v0, v1, vcc",
+        "v_swap_b32 v2, v3",
+        "buffer_inv",
+        "buffer_wbl2",
+        "s_dcache_wb",
+        "s_atc_probe 0, s[4:5], 0",
+        "ds_gws_barrier v0 offset:0",
+    ];
+    for target in [Target::Gfx942, Target::Gfx950] {
+        for line in samples {
+            let items = parse_asm(line).unwrap();
+            let AsmItem::Instruction(ins) = &items[0] else {
+                unreachable!();
+            };
+            let opt_rw = crate::rewrite::dep::full_rw(ins);
+            let ind_rw = crate::rewrite::equiv_indep::indep_rw(ins, target);
+            assert_eq!(
+                (opt_rw.spec_reads, opt_rw.spec_writes, opt_rw.is_fence),
+                (ind_rw.spec_reads, ind_rw.spec_writes, ind_rw.is_fence),
+                "{target:?} {line}: opt={opt_rw:?} vs ind={ind_rw:?}"
+            );
+            for r in &opt_rw.reads {
+                assert!(
+                    ind_rw.reads.has(r.file, r.idx),
+                    "{target:?} {line}: opt read {r:?} missing from indep"
+                );
+            }
+            for w in &opt_rw.writes {
+                assert!(
+                    ind_rw.writes.has(w.file, w.idx),
+                    "{target:?} {line}: opt write {w:?} missing from indep"
+                );
+            }
+        }
+
+        // 2. Sweep every canonical mnemonic in the embedded AMD XML table for implicit special-reg
+        // and fence parity between optimizer (`dep`) and independent verifier (`equiv_indep`).
+        let mut checked = 0usize;
+        for mnem in known_isa_mnemonics(target) {
+            let Some(op_count) =
+                (0..=6).find(|&c| lookup_isa_operand_dirs(target, mnem, c).is_some())
+            else {
+                continue;
+            };
+            let operands = (0..op_count)
+                .map(|i| ParsedOperand::Reg {
+                    file: if mnem.starts_with("s_") {
+                        RegFile::S
+                    } else {
+                        RegFile::V
+                    },
+                    start: (i as u16) * 4,
+                    count: 1,
+                })
+                .collect();
+            let ins = ParsedInstruction {
+                mnemonic: mnem.to_owned(),
+                operands,
+                mods: Vec::new(),
+                op_neg: 0,
+                op_abs: 0,
+                op_sext: 0,
+                byte_offset: None,
+                text: mnem.to_owned(),
+                line: 1,
+            };
+            let opt_rw = crate::rewrite::dep::full_rw(&ins);
+            let ind_rw = crate::rewrite::equiv_indep::indep_rw(&ins, target);
+            assert_eq!(
+                (opt_rw.spec_reads, opt_rw.spec_writes, opt_rw.is_fence),
+                (ind_rw.spec_reads, ind_rw.spec_writes, ind_rw.is_fence),
+                "{target:?} XML mnemonic `{mnem}` ({op_count} ops): opt=({},{},{}) vs ind=({},{},{})",
+                opt_rw.spec_reads,
+                opt_rw.spec_writes,
+                opt_rw.is_fence,
+                ind_rw.spec_reads,
+                ind_rw.spec_writes,
+                ind_rw.is_fence
+            );
+            checked += 1;
+        }
+        assert!(
+            checked > 1000,
+            "expected >1000 XML mnemonics, got {checked}"
+        );
+    }
+}

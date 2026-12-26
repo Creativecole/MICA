@@ -100,9 +100,7 @@ pub(crate) fn classify_space(
     if matches!(
         mnem,
         "ds_bpermute_b32" | "ds_permute_b32" | "ds_swizzle_b32" | "ds_nop"
-    ) || mnem.starts_with("ds_gws_")
-        || mnem.starts_with("s_dcache_")
-        || mnem.starts_with("s_atc_probe")
+    ) || mica_isa::facts::is_mem_fence(mnem)
     {
         return None;
     }
@@ -245,11 +243,7 @@ impl BlockValueEnv {
         let (writes, _) = physical_rw_sets(ins, class);
 
         // Update EXEC-narrowing state conservatively for intra-block vector tracking.
-        let is_saveexec = mnem.starts_with("s_and_saveexec_")
-            || mnem.starts_with("s_andn2_saveexec_")
-            || mnem.starts_with("s_or_saveexec_")
-            || mnem.starts_with("s_xor_saveexec_");
-        if is_saveexec {
+        if mica_isa::facts::is_saveexec(mnem) {
             if !self.exec_narrowed {
                 if let Some(ParsedOperand::Reg {
                     file: AsmRegFile::S,
@@ -266,7 +260,7 @@ impl BlockValueEnv {
                 }
             }
             self.exec_narrowed = true;
-        } else if mnem.starts_with("v_cmpx_") {
+        } else if mnem.starts_with("v_cmpx_") || mica_isa::facts::is_wrexec(mnem) {
             self.exec_narrowed = true;
             self.saved_full_exec = None;
         } else if matches!(

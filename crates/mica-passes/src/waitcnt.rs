@@ -729,38 +729,23 @@ pub(crate) fn physical_rw_sets(
     let mnem = ins.mnemonic.as_str();
 
     // Scalar comparisons, register-side-effect ops, and non-writing SOPP/SOPK ops read all operands.
-    if mnem.starts_with("s_cmp_")
-        || mnem.starts_with("s_cmpk_")
-        || mnem.starts_with("s_bitcmp")
-        || mnem.starts_with("s_setreg_")
-        || mnem.starts_with("s_sendmsg")
-        || matches!(
-            mnem,
-            "s_setprio" | "s_clause" | "s_sleep" | "s_trap" | "s_sethalt" | "s_setkill"
-        )
-    {
+    if mica_isa::facts::is_read_only_salu(mnem) {
         for op in &ins.operands {
             expand_phys(op, &mut reads);
         }
         return (writes, reads);
     }
 
+    let has_glc = ins
+        .mods
+        .iter()
+        .any(|m| matches!(m, mica_isa::asm::ParsedMod::Flag(f) if f == "glc"));
+
     match class {
         Some(
             OpClass::VmemStore | OpClass::DsWrite | OpClass::ScratchStore | OpClass::VmemLdsDma,
         ) => {
-            let returning_atomic = mnem.contains("_rtn")
-                || matches!(mnem, "ds_append" | "ds_consume")
-                || ((mnem.contains("_atomic_")
-                    || mnem.starts_with("ds_add")
-                    || mnem.starts_with("ds_sub")
-                    || mnem.starts_with("ds_min")
-                    || mnem.starts_with("ds_max"))
-                    && ins
-                        .mods
-                        .iter()
-                        .any(|m| matches!(m, mica_isa::asm::ParsedMod::Flag(f) if f == "glc")));
-            if returning_atomic {
+            if mica_isa::facts::is_returning_mem_atomic(mnem, has_glc) {
                 if let Some(op0) = ins.operands.first() {
                     expand_phys(op0, &mut writes);
                 }
@@ -769,20 +754,8 @@ pub(crate) fn physical_rw_sets(
                 expand_phys(op, &mut reads);
             }
         }
-        Some(OpClass::Smem)
-            if mnem.starts_with("s_store_")
-                || mnem.starts_with("s_buffer_store_")
-                || mnem.starts_with("s_scratch_store_")
-                || mnem.starts_with("s_atomic_")
-                || mnem.starts_with("s_buffer_atomic_")
-                || mnem.starts_with("s_dcache_")
-                || mnem.starts_with("s_atc_probe") =>
-        {
-            let glc = ins
-                .mods
-                .iter()
-                .any(|m| matches!(m, mica_isa::asm::ParsedMod::Flag(f) if f == "glc"));
-            if glc && (mnem.starts_with("s_atomic_") || mnem.starts_with("s_buffer_atomic_")) {
+        Some(OpClass::Smem) if mica_isa::facts::is_smem_non_load(mnem) => {
+            if has_glc && (mnem.starts_with("s_atomic_") || mnem.starts_with("s_buffer_atomic_")) {
                 if let Some(op0) = ins.operands.first() {
                     expand_phys(op0, &mut writes);
                 }
@@ -804,29 +777,9 @@ pub(crate) fn physical_rw_sets(
             }
         }
         _ => {
-            let base = mnem
-                .strip_suffix("_e64")
-                .or_else(|| mnem.strip_suffix("_e32"))
-                .unwrap_or(mnem);
-            let is_swap = matches!(
-                base,
-                "v_swap_b32" | "v_permlane16_swap_b32" | "v_permlane32_swap_b32"
-            );
-            let is_rmw = mnem.starts_with("s_addk_")
-                || mnem.starts_with("s_mulk_")
-                || mnem.starts_with("s_cmov_")
-                || mnem.starts_with("v_fmac_")
-                || mnem.starts_with("v_mac_")
-                || mnem.starts_with("v_pk_fmac_")
-                || mnem.starts_with("v_dot")
-                || mnem.starts_with("v_cvt_pk_fp8_")
-                || mnem.starts_with("v_cvt_pk_bf8_")
-                || base == "v_writelane_b32"
-                || mnem.contains("_d16");
-            let has_sdst = (mnem == "v_add_co_u32_e64" && ins.operands.len() == 4)
-                || (mnem == "v_addc_co_u32_e64" && ins.operands.len() == 5)
-                || (mnem == "v_sub_co_u32_e64" && ins.operands.len() == 4)
-                || (mnem == "v_subb_co_u32_e64" && ins.operands.len() == 5);
+            let is_swap = mica_isa::facts::is_lane_swap(mnem);
+            let is_rmw = mica_isa::facts::is_rmw_dst(mnem);
+            let has_sdst = mica_isa::facts::has_vop_carry_sdst(mnem, ins.operands.len());
             if is_swap {
                 for op in ins.operands.iter().take(2) {
                     expand_phys(op, &mut writes);

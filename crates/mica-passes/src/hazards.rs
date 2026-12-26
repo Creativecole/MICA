@@ -633,31 +633,13 @@ pub(super) fn record_producer(
     }
 }
 
-fn is_rmw_hz_mnemonic(mnem: &str) -> bool {
-    let base = mnem
-        .strip_suffix("_e64")
-        .or_else(|| mnem.strip_suffix("_e32"))
-        .unwrap_or(mnem);
-    mnem.starts_with("s_addk_")
-        || mnem.starts_with("s_mulk_")
-        || mnem.starts_with("s_cmov_")
-        || mnem.starts_with("v_fmac_")
-        || mnem.starts_with("v_mac_")
-        || mnem.starts_with("v_pk_fmac_")
-        || mnem.starts_with("v_dot")
-        || mnem.starts_with("v_cvt_pk_fp8_")
-        || mnem.starts_with("v_cvt_pk_bf8_")
-        || base == "v_writelane_b32"
-        || mnem.contains("_d16")
-}
-
 fn ir_reg_sets(ins: &Instr, spec: Option<&OpSpec>) -> (RegMask, RegMask, RegMask, RegMask) {
     let mut reads = RegMask::default();
     let mut writes = RegMask::default();
     let mut mfma_ab = RegMask::default();
     let mut mfma_c = RegMask::default();
     let mnem = ins.mnemonic.as_str();
-    let is_rmw = is_rmw_hz_mnemonic(mnem);
+    let is_rmw = mica_isa::facts::is_rmw_dst(mnem);
 
     for op in &ins.dsts {
         add_ir_op(op, &mut writes);
@@ -669,10 +651,8 @@ fn ir_reg_sets(ins: &Instr, spec: Option<&OpSpec>) -> (RegMask, RegMask, RegMask
         writes.insert_special(RegMask::EXEC);
     }
     if (mnem.starts_with("v_cmp_") && ins.dsts.is_empty())
-        || matches!(
-            mica_isa::op::normalize_mnemonic(mnem),
-            "v_add_co_u32" | "v_sub_co_u32" | "v_addc_co_u32" | "v_subb_co_u32"
-        ) && ins.dsts.len() == 1
+        || ((mica_isa::facts::is_vop_carry_out(mnem) || mica_isa::facts::is_vop_carry_in_out(mnem))
+            && ins.dsts.len() == 1)
     {
         writes.insert_special(RegMask::VCC);
     }
@@ -719,21 +699,8 @@ pub(crate) fn asm_reg_sets(
     let mut mfma_ab = RegMask::default();
     let mut mfma_c = RegMask::default();
     let mnem = ins.mnemonic.as_str();
-    let base = mnem
-        .strip_suffix("_e64")
-        .or_else(|| mnem.strip_suffix("_e32"))
-        .unwrap_or(mnem);
 
-    if mnem.starts_with("s_cmp_")
-        || mnem.starts_with("s_cmpk_")
-        || mnem.starts_with("s_bitcmp")
-        || mnem.starts_with("s_setreg_")
-        || mnem.starts_with("s_sendmsg")
-        || matches!(
-            mnem,
-            "s_setprio" | "s_clause" | "s_sleep" | "s_trap" | "s_sethalt" | "s_setkill"
-        )
-    {
+    if mica_isa::facts::is_read_only_salu(mnem) {
         for op in &ins.operands {
             add_asm_op(op, &mut reads);
         }
@@ -749,15 +716,7 @@ pub(crate) fn asm_reg_sets(
         Some(
             OpClass::VmemStore | OpClass::DsWrite | OpClass::ScratchStore | OpClass::VmemLdsDma,
         ) => {
-            let returning = mnem.contains("_rtn")
-                || matches!(mnem, "ds_append" | "ds_consume")
-                || ((mnem.contains("_atomic_")
-                    || mnem.starts_with("ds_add")
-                    || mnem.starts_with("ds_sub")
-                    || mnem.starts_with("ds_min")
-                    || mnem.starts_with("ds_max"))
-                    && has_glc);
-            if returning {
+            if mica_isa::facts::is_returning_mem_atomic(mnem, has_glc) {
                 if let Some(op0) = ins.operands.first() {
                     add_asm_op(op0, &mut writes);
                 }
@@ -766,15 +725,7 @@ pub(crate) fn asm_reg_sets(
                 add_asm_op(op, &mut reads);
             }
         }
-        Some(OpClass::Smem)
-            if mnem.starts_with("s_store_")
-                || mnem.starts_with("s_buffer_store_")
-                || mnem.starts_with("s_scratch_store_")
-                || mnem.starts_with("s_atomic_")
-                || mnem.starts_with("s_buffer_atomic_")
-                || mnem.starts_with("s_dcache_")
-                || mnem.starts_with("s_atc_probe") =>
-        {
+        Some(OpClass::Smem) if mica_isa::facts::is_smem_non_load(mnem) => {
             if has_glc && (mnem.starts_with("s_atomic_") || mnem.starts_with("s_buffer_atomic_")) {
                 if let Some(op0) = ins.operands.first() {
                     add_asm_op(op0, &mut writes);
@@ -801,15 +752,9 @@ pub(crate) fn asm_reg_sets(
             OpClass::Branch | OpClass::Wait | OpClass::Barrier | OpClass::Nop | OpClass::Endpgm,
         ) => {}
         _ => {
-            let is_swap = matches!(
-                base,
-                "v_swap_b32" | "v_permlane16_swap_b32" | "v_permlane32_swap_b32"
-            );
-            let is_rmw = is_rmw_hz_mnemonic(mnem);
-            let has_sdst = (mnem == "v_add_co_u32_e64" && ins.operands.len() == 4)
-                || (mnem == "v_addc_co_u32_e64" && ins.operands.len() == 5)
-                || (mnem == "v_sub_co_u32_e64" && ins.operands.len() == 4)
-                || (mnem == "v_subb_co_u32_e64" && ins.operands.len() == 5);
+            let is_swap = mica_isa::facts::is_lane_swap(mnem);
+            let is_rmw = mica_isa::facts::is_rmw_dst(mnem);
+            let has_sdst = mica_isa::facts::has_vop_carry_sdst(mnem, ins.operands.len());
             if is_swap {
                 for op in ins.operands.iter().take(2) {
                     add_asm_op(op, &mut writes);
@@ -841,12 +786,7 @@ pub(crate) fn asm_reg_sets(
             if mnem.starts_with("v_cmpx_") {
                 writes.insert_special(RegMask::EXEC);
             }
-            if (mnem.starts_with("v_cmp_") && ins.operands.len() == 2)
-                || (matches!(
-                    base,
-                    "v_add_co_u32" | "v_sub_co_u32" | "v_addc_co_u32" | "v_subb_co_u32"
-                ) && ins.operands.len() == 3)
-            {
+            if mica_isa::facts::writes_implicit_vcc(mnem, ins.operands.len()) {
                 writes.insert_special(RegMask::VCC);
             }
         }

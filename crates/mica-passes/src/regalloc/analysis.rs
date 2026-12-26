@@ -88,17 +88,13 @@ pub(super) fn compute_exec_narrowed(
 fn step_exec_state(state: ExecState, ins: &Instr) -> ExecState {
     let lower = ins.mnemonic.trim().to_ascii_lowercase();
     let norm = normalize_mnemonic(&lower);
-    let is_saveexec = norm.starts_with("s_and_saveexec_")
-        || norm.starts_with("s_andn2_saveexec_")
-        || norm.starts_with("s_or_saveexec_")
-        || norm.starts_with("s_xor_saveexec_");
-    if is_saveexec {
+    if mica_isa::facts::is_saveexec(norm) {
         if state == ExecState::Full {
             return ExecState::NarrowedFrom(ins.dsts.first().and_then(operand_save_key));
         }
         return ExecState::NarrowedUnknown;
     }
-    if norm.starts_with("v_cmpx_") {
+    if norm.starts_with("v_cmpx_") || mica_isa::facts::is_wrexec(norm) {
         return ExecState::NarrowedUnknown;
     }
     let writes_exec = ins.dsts.iter().any(|op| {

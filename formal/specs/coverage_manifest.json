@@ -91,6 +91,7 @@
     "crates/mica-isa/data/gfx950/isa_table.json": "verifier",
     "crates/mica-isa/src/asm.rs": "verifier",
     "crates/mica-isa/src/encoding.rs": "verifier",
+    "crates/mica-isa/src/facts.rs": "verifier",
     "crates/mica-isa/src/lib.rs": "verifier",
     "crates/mica-isa/src/op.rs": "verifier",
     "crates/mica-isa/src/table.rs": "verifier",
