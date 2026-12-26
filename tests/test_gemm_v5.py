@@ -72,8 +72,12 @@ def test_gemm_v5_presets_roundtrip_audit_lds_opt_and_emu(preset_name: str):
     assert lds["unanalyzed_ds_ops"] == 0
     assert lds["conflicted_ops"] == 0
     assert lds["max_way_conflict"] == 1
-    # Single-ds_write_b128 XOR-swizzle removes all mid-stage barriers on both gfx942 and gfx950.
-    assert m0["barriers"] == 5, f"{preset_name}: expected 5 barriers, got {m0['barriers']}"
+    # Non-pingpong double-buffered loop uses 1 post-write barrier per stage (3 static total);
+    # 8-wave ping-pong adds prologue/drain stagger barriers plus 3 phase barriers per stage (10).
+    expected_barriers = 10 if cfg.pingpong else 3
+    assert m0["barriers"] == expected_barriers, (
+        f"{preset_name}: expected {expected_barriers} barriers, got {m0['barriers']}"
+    )
     if cfg.pingpong:
         assert m0["pressure"]["estimated_waves_per_simd"] == 2
 
@@ -416,3 +420,36 @@ def test_gemm_v5_config_and_reduce_edge_cases():
     entry = dtab["shapes"]["128x128x128"]
     if entry["split_k"] > 1:
         assert entry["reduce_kernel"] == "gemm_v5_splitk_reduce_bias_relu_bf16"
+
+
+@pytest.mark.parametrize("preset_name", ["pingpong_128x256", "cdna4_128x256_k64"])
+@pytest.mark.parametrize("k_tiles", [1, 2, 3, 4])
+def test_gemm_v5_pingpong_randomized_async_all_k_parities(preset_name: str, k_tiles: int):
+    cfg = GEMM_V5_PRESETS[preset_name]
+    kdef = build_gemm_v5_tiled(cfg)
+    co = compile(kdef, verify_waits=True).emit_co()
+    rng = np.random.default_rng(100 + k_tiles)
+    m, n, k = cfg.tile_m, cfg.tile_n, cfg.tile_k * k_tiles
+    a_i = rng.integers(-2, 3, size=(m, k), dtype=np.int32).astype(np.float32)
+    b_i = rng.integers(-2, 3, size=(n, k), dtype=np.int32).astype(np.float32)
+    out = np.zeros(m * n, dtype=np.float32)
+    emulate_co(
+        co,
+        symbol=kdef.name,
+        grid=gemm_v5_grid(m, n, k, cfg),
+        args=(bf16_bits(a_i.ravel()), bf16_bits(b_i.ravel()), out, m, n, k_tiles, k * 2),
+        check_async=True,
+        async_schedules=4,
+        async_seed=31 + k_tiles,
+    )
+    np.testing.assert_array_equal(out, (a_i @ b_i.T).ravel())
+
+
+def test_gemm_v5_bf16_epilogue_batches_bpermute_and_hoists_activation_consts():
+    cfg = replace(GEMM_V5_PRESETS["balanced_128x128"], epilogue="bias_gelu", out_dtype="bf16")
+    ck = compile(build_gemm_v5_tiled(cfg), verify_waits=True)
+    # 64 epilogue elements (m_sub=4, t=4, n_sub=4): batched per row => 16 s_and_saveexec_b64 (not 64)
+    # and GELU constant 0.044715 (0x3d372713) hoisted once before the epilogue loop.
+    saveexec_count = ck.asm.count("s_and_saveexec_b64")
+    assert saveexec_count == cfg.m_sub * 4, f"expected {cfg.m_sub * 4} row EXEC masks, got {saveexec_count}"
+    assert ck.asm.count("0x3d372713") + ck.asm.count("1027024659") <= 1

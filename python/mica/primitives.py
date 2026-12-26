@@ -217,10 +217,120 @@ def wave_reduce_max(b: Builder, val: Val) -> Val:
     return _wave_reduce_f32(b, val, "v_max_f32")
 
 
+def _wave_reduce_f32_dpp(b: Builder, val: Val, combine_op: str) -> Val:
+    """Wave64 reduction using 4 DPP16 intra-row steps + 2 `ds_bpermute_b32` cross-row steps.
+
+    Assumes all 64 lanes are active (or inactive lanes hold the reduction identity).
+    Leaves the reduced result in every lane while cutting LDS traffic 3x vs pure bpermute.
+    """
+    dpp_op = f"{combine_op}_dpp"
+    acc = b.V.f32()
+    b.emit("v_mov_b32", dsts=[acc], srcs=[val])
+    for dpp_mod in (
+        {"KeyVal": {"key": "quad_perm", "value": "[1,0,3,2]"}},
+        {"KeyVal": {"key": "quad_perm", "value": "[2,3,0,1]"}},
+        {"Flag": "row_half_mirror"},
+        {"Flag": "row_mirror"},
+    ):
+        b.emit(
+            dpp_op,
+            dsts=[acc],
+            srcs=[acc, acc],
+            mods=[
+                dpp_mod,
+                {"KeyVal": {"key": "row_mask", "value": "0xf"}},
+                {"KeyVal": {"key": "bank_mask", "value": "0xf"}},
+            ],
+        )
+    lane = b.V.u32()
+    b.emit("v_and_b32", dsts=[lane], srcs=[63, b.tid_x])
+    slot = b.V.u32()
+    b.emit("v_lshlrev_b32", dsts=[slot], srcs=[2, lane])
+    for distance in (16, 32):
+        peer = b.V.u32()
+        peer_val = b.V.f32()
+        b.emit("v_xor_b32", dsts=[peer], srcs=[distance * 4, slot])
+        b.emit("ds_bpermute_b32", dsts=[peer_val], srcs=[peer, acc])
+        b.wait(peer_val)
+        b.emit(combine_op, dsts=[acc], srcs=[acc, peer_val])
+    return acc
+
+
+def wave_reduce_sum_dpp(b: Builder, val: Val) -> Val:
+    """Sum `val` across all 64 lanes via 4 DPP16 steps + 2 `ds_bpermute_b32` steps."""
+    return _wave_reduce_f32_dpp(b, val, "v_add_f32")
+
+
+def wave_reduce_max_dpp(b: Builder, val: Val) -> Val:
+    """Take the max of `val` across all 64 lanes via 4 DPP16 steps + 2 `ds_bpermute_b32` steps."""
+    return _wave_reduce_f32_dpp(b, val, "v_max_f32")
+
+
+def _wg_reduce_f32(
+    b: Builder,
+    val: Val,
+    combine_op: str,
+    *,
+    use_dpp: bool = False,
+    name: str | None = None,
+) -> Val:
+    """Workgroup-wide FP32 reduction across all waves in `b.wgsize`, broadcast to all lanes."""
+    wave_fn = _wave_reduce_f32_dpp if use_dpp else _wave_reduce_f32
+    w_val = wave_fn(b, val, combine_op)
+    num_waves = b.wgsize // 64
+    if num_waves <= 1:
+        return w_val
+    lds_name = name if name is not None else f"wg_red_{b._lds_cursor}"
+    scratch = b.alloc_lds(lds_name, num_waves * 4, align=4)
+    lane = b.V.u32()
+    b.emit("v_and_b32", dsts=[lane], srcs=[63, b.tid_x])
+    wave_id = b.V.u32()
+    b.emit("v_lshrrev_b32", dsts=[wave_id], srcs=[6, b.tid_x])
+    wave_off = b.V.u32()
+    b.emit("v_lshlrev_b32", dsts=[wave_off], srcs=[2, wave_id])
+    with b.lanes(lane.eq(0), skip_if_empty=False):
+        b.ds_write(wave_off, w_val, scratch, bytes_width=4)
+    b.wait_queue("lgkmcnt", 0)
+    b.barrier()
+    zero = b.V.u32(0)
+    partials = [b.V.f32() for _ in range(num_waves)]
+    for wi, p in enumerate(partials):
+        b.ds_read(p, zero, scratch, bytes_width=4, offset=wi * 4)
+    b.wait(*partials)
+    # Trailing barrier keeps `scratch` safe if the caller invokes `wg_reduce_*` inside a loop.
+    b.barrier()
+    cur = partials
+    while len(cur) > 1:
+        nxt: list[Val] = []
+        for idx in range(0, len(cur), 2):
+            if idx + 1 < len(cur):
+                merged = b.V.f32()
+                b.emit(combine_op, dsts=[merged], srcs=[cur[idx], cur[idx + 1]])
+                nxt.append(merged)
+            else:
+                nxt.append(cur[idx])
+        cur = nxt
+    return cur[0]
+
+
+def wg_reduce_sum(b: Builder, val: Val, *, use_dpp: bool = False, name: str | None = None) -> Val:
+    """Sum `val` across all lanes of all waves in the workgroup, returning the sum in every lane."""
+    return _wg_reduce_f32(b, val, "v_add_f32", use_dpp=use_dpp, name=name)
+
+
+def wg_reduce_max(b: Builder, val: Val, *, use_dpp: bool = False, name: str | None = None) -> Val:
+    """Take the max of `val` across all lanes of all waves in the workgroup."""
+    return _wg_reduce_f32(b, val, "v_max_f32", use_dpp=use_dpp, name=name)
+
+
 __all__ = [
     "DoubleBufferPipeline",
     "wave_reduce_max",
+    "wave_reduce_max_dpp",
     "wave_reduce_sum",
+    "wave_reduce_sum_dpp",
+    "wg_reduce_max",
+    "wg_reduce_sum",
     "xcd_swizzle_2d",
     "xcd_swizzle_coords",
 ]

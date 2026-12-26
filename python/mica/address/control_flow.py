@@ -526,13 +526,24 @@ class ControlFlow:
         for t_i, t_start in enumerate(sorted_targets):
             st = _check_join(exit_by_target[t_start], t_start)
             arm_limit = sorted_targets[t_i + 1] if t_i + 1 < len(sorted_targets) else reconv_pc
+            drain_execz: dict[int, list[CDNASymbolicMachine]] = {}
             for pc in range(t_start, arm_limit):
+                for saved in drain_execz.pop(pc, []):
+                    self._join_execz_skip(st, saved, pc)
                 mn = str(instrs[pc].get("mnemonic", "")).lower()
                 if mn == "s_branch":
                     break
                 tgt_lbl = st.step(pc, instrs[pc], phase=f"drain_{t_i}", path_cond_int=[], path_cond_bv=[])
                 if tgt_lbl is not None:
+                    tgt_idx = self.labels.get(tgt_lbl)
+                    if mn == "s_cbranch_execz" and tgt_idx is not None and pc < tgt_idx <= arm_limit:
+                        drain_execz.setdefault(tgt_idx, []).append(st.clone())
+                        continue
                     raise UnsupportedError(f"pc:{pc}", f"unexpected branch '{tgt_lbl}' in drain arm")
+            for saved in drain_execz.pop(arm_limit, []):
+                self._join_execz_skip(st, saved, arm_limit)
+            if drain_execz:
+                raise UnsupportedError("execz", "drain guard does not reconverge before drain exit")
             arriving.append((st, [], []))
         # At reconvergence after multi-exit drain arms, any register written differently across arms is opaque.
         base_st = arriving[0][0]

@@ -146,6 +146,11 @@ mod tests {
             dest.for_each_one(|i| slots.push(i));
             assert_eq!(slots, masked);
             dest.or_assign(&set);
+            let mut copy = BitSet::new(words);
+            copy.copy_from(&dest);
+            assert!(copy == set);
+            copy.clear_all();
+            assert!(copy == BitSet::new(words));
             for slot in expected {
                 assert!(dest.contains(slot));
                 dest.clear(slot);

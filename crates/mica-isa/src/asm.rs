@@ -159,30 +159,89 @@ impl ParsedInstruction {
         (vm, lgkm, exp)
     }
 
-    /// Parse all DPP16 modifiers emitted by the table decoder.
+    /// Parse all DPP16 modifiers from decoder output or standard AMDGCN syntax.
     pub fn dpp_control(&self) -> Option<DppControl> {
-        let mut ctrl = None;
-        let mut row_mask = None;
-        let mut bank_mask = None;
+        let mut ctrl: Option<i64> = None;
+        let mut row_mask: Option<i64> = None;
+        let mut bank_mask: Option<i64> = None;
         let mut bound_ctrl = false;
         let mut fi = false;
         for m in &self.mods {
-            let ParsedMod::KeyValue { key, value } = m else {
-                return None;
+            let next_ctrl = match m {
+                ParsedMod::Flag(f) => match f.as_str() {
+                    "row_mirror" => Some(0x140),
+                    "row_half_mirror" => Some(0x141),
+                    _ => return None,
+                },
+                ParsedMod::KeyValue { key, value } => match key.as_str() {
+                    "quad_perm" => Some(parse_quad_perm(value)?),
+                    "dpp_ctrl" => Some(parse_int(value)?),
+                    "row_shl" => {
+                        let v = parse_int(value)?;
+                        (1..=15).contains(&v).then_some(0x100 + v)?.into()
+                    }
+                    "row_shr" => {
+                        let v = parse_int(value)?;
+                        (1..=15).contains(&v).then_some(0x110 + v)?.into()
+                    }
+                    "row_ror" => {
+                        let v = parse_int(value)?;
+                        (1..=15).contains(&v).then_some(0x120 + v)?.into()
+                    }
+                    "wave_shl" if parse_int(value) == Some(1) => Some(0x130),
+                    "wave_rol" if parse_int(value) == Some(1) => Some(0x134),
+                    "wave_shr" if parse_int(value) == Some(1) => Some(0x138),
+                    "wave_ror" if parse_int(value) == Some(1) => Some(0x13c),
+                    "row_bcast" => match parse_int(value)? {
+                        15 => Some(0x142),
+                        31 => Some(0x143),
+                        _ => return None,
+                    },
+                    "row_newbcast" => {
+                        let v = parse_int(value)?;
+                        (0..=15).contains(&v).then_some(0x150 + v)?.into()
+                    }
+                    "row_mask" => {
+                        if row_mask.replace(parse_int(value)?).is_some() {
+                            return None;
+                        }
+                        None
+                    }
+                    "bank_mask" => {
+                        if bank_mask.replace(parse_int(value)?).is_some() {
+                            return None;
+                        }
+                        None
+                    }
+                    "bound_ctrl" => {
+                        let v = parse_int(value)?;
+                        if v != 0 && v != 1 {
+                            return None;
+                        }
+                        bound_ctrl = v == 1;
+                        None
+                    }
+                    "fi" => {
+                        let v = parse_int(value)?;
+                        if v != 0 && v != 1 {
+                            return None;
+                        }
+                        fi = v == 1;
+                        None
+                    }
+                    _ => return None,
+                },
+                ParsedMod::WaitCount { .. } => return None,
             };
-            let v = parse_int(value)?;
-            match key.as_str() {
-                "dpp_ctrl" => ctrl = Some(v),
-                "row_mask" => row_mask = Some(v),
-                "bank_mask" => bank_mask = Some(v),
-                "bound_ctrl" if v == 0 || v == 1 => bound_ctrl = v == 1,
-                "fi" if v == 0 || v == 1 => fi = v == 1,
-                _ => return None,
+            if let Some(c) = next_ctrl {
+                if ctrl.replace(c).is_some() {
+                    return None;
+                }
             }
         }
         let c = ctrl?;
-        let r = row_mask?;
-        let b = bank_mask?;
+        let r = row_mask.unwrap_or(0xf);
+        let b = bank_mask.unwrap_or(0xf);
         let valid_ctrl = matches!(
             c,
             0x00..=0xff
@@ -577,7 +636,19 @@ fn try_parse_mod(tok: &str) -> Option<ParsedMod> {
     let lower = tok.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
-        "offen" | "idxen" | "lds" | "glc" | "slc" | "dlc" | "nt" | "sc0" | "sc1" | "clamp" | "gds"
+        "offen"
+            | "idxen"
+            | "lds"
+            | "glc"
+            | "slc"
+            | "dlc"
+            | "nt"
+            | "sc0"
+            | "sc1"
+            | "clamp"
+            | "gds"
+            | "row_mirror"
+            | "row_half_mirror"
     ) {
         return Some(ParsedMod::Flag(lower));
     }
@@ -709,6 +780,20 @@ fn try_parse_reg(tok: &str) -> Option<ParsedOperand> {
     })
 }
 
+fn parse_quad_perm(value: &str) -> Option<i64> {
+    let inner = value.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let mut parts = inner.split(',');
+    let mut code = 0i64;
+    for shift in [0, 2, 4, 6] {
+        let lane = parse_int(parts.next()?)?;
+        if !(0..=3).contains(&lane) {
+            return None;
+        }
+        code |= lane << shift;
+    }
+    parts.next().is_none().then_some(code)
+}
+
 fn parse_int(s: &str) -> Option<i64> {
     let s = s.trim();
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
@@ -752,6 +837,150 @@ mod tests {
                 assert_eq!(ins.wait_counts(), (Some(4), Some(0), None));
             }
             _ => panic!("expected s_waitcnt"),
+        }
+    }
+
+    #[test]
+    fn parses_standard_amdgcn_dpp_modifiers() {
+        let cases = [
+            (
+                "v_add_f32_dpp v0, v0, v0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf",
+                0xb1,
+                0xf,
+                0xf,
+                false,
+                false,
+            ),
+            (
+                "v_add_f32_dpp v0, v0, v0 quad_perm:[2, 3, 0, 1]",
+                0x4e,
+                0xf,
+                0xf,
+                false,
+                false,
+            ),
+            (
+                "v_mov_b32_dpp v0, v1 row_mirror",
+                0x140,
+                0xf,
+                0xf,
+                false,
+                false,
+            ),
+            (
+                "v_mov_b32_dpp v0, v1 row_half_mirror row_mask:0xa bank_mask:0x5 bound_ctrl:1 fi:1",
+                0x141,
+                0xa,
+                0x5,
+                true,
+                true,
+            ),
+            (
+                "v_add_f32_dpp v0, v1, v2 row_shl:1 row_mask:0xf bank_mask:0xf",
+                0x101,
+                0xf,
+                0xf,
+                false,
+                false,
+            ),
+            (
+                "v_add_f32_dpp v0, v1, v2 row_shr:2 row_mask:0xf bank_mask:0xf",
+                0x112,
+                0xf,
+                0xf,
+                false,
+                false,
+            ),
+            (
+                "v_add_f32_dpp v0, v1, v2 row_ror:4 row_mask:0xf bank_mask:0xf",
+                0x124,
+                0xf,
+                0xf,
+                false,
+                false,
+            ),
+            (
+                "v_mov_b32_dpp v0, v1 wave_shl:1",
+                0x130,
+                0xf,
+                0xf,
+                false,
+                false,
+            ),
+            (
+                "v_mov_b32_dpp v0, v1 wave_rol:1",
+                0x134,
+                0xf,
+                0xf,
+                false,
+                false,
+            ),
+            (
+                "v_mov_b32_dpp v0, v1 wave_shr:1",
+                0x138,
+                0xf,
+                0xf,
+                false,
+                false,
+            ),
+            (
+                "v_mov_b32_dpp v0, v1 wave_ror:1",
+                0x13c,
+                0xf,
+                0xf,
+                false,
+                false,
+            ),
+            (
+                "v_mov_b32_dpp v0, v1 row_bcast:15",
+                0x142,
+                0xf,
+                0xf,
+                false,
+                false,
+            ),
+            (
+                "v_mov_b32_dpp v0, v1 row_bcast:31",
+                0x143,
+                0xf,
+                0xf,
+                false,
+                false,
+            ),
+            (
+                "v_mov_b32_dpp v0, v1 row_newbcast:7",
+                0x157,
+                0xf,
+                0xf,
+                false,
+                false,
+            ),
+        ];
+        for (src, ctrl, row_mask, bank_mask, bound_ctrl, fi) in cases {
+            let AsmItem::Instruction(ins) = &parse_asm(src).unwrap()[0] else {
+                panic!("expected instruction for {src}");
+            };
+            let want = DppControl {
+                ctrl,
+                row_mask,
+                bank_mask,
+                bound_ctrl,
+                fi,
+            };
+            assert_eq!(ins.dpp_control(), Some(want), "mismatch for {src}");
+        }
+        for bad in [
+            "v_mov_b32_dpp v0, v1 quad_perm:[4,0,0,0]",
+            "v_mov_b32_dpp v0, v1 row_shl:0",
+            "v_mov_b32_dpp v0, v1 row_bcast:7",
+            "v_mov_b32_dpp v0, v1 wave_shr:2",
+            "v_mov_b32_dpp v0, v1 row_mirror row_half_mirror",
+            "v_mov_b32_dpp v0, v1 row_newbcast:16",
+        ] {
+            let AsmItem::Instruction(ins) = &parse_asm(bad).unwrap()[0] else {
+                panic!("expected instruction");
+            };
+            assert_eq!(ins.dpp_control(), None, "should reject {bad}");
         }
     }
 }

@@ -570,6 +570,85 @@ class Builder:
         self.emit("s_cbranch_scc1", srcs=[head_lbl])
         self.label(end_lbl)
 
+    @contextmanager
+    def countdown_loop(
+        self,
+        count: Val | int,
+        *,
+        step: int = 1,
+        skip_zero: bool = True,
+        label: str | None = None,
+    ) -> Iterator[Val]:
+        """Borrow-driven scalar countdown loop (`count // step` trips, zero latch `s_cmp`)."""
+        if isinstance(step, bool) or not isinstance(step, int) or step <= 0:
+            raise ValueError(f"countdown_loop step must be a positive int, got {step!r}")
+        if isinstance(count, bool):
+            raise TypeError("countdown_loop count cannot be bool")
+        ctr = self._tmp("S", dtype="u32")
+        seq = self._label_seq
+        self._label_seq += 1
+        head_lbl = label if label is not None else f".Lcd_loop_{seq}"
+        end_lbl = f".Lcd_end_{seq}"
+        self.emit("s_sub_u32", dsts=[ctr], srcs=[count, step])
+        if skip_zero:
+            self.emit("s_cbranch_scc1", srcs=[end_lbl])
+        self.label(head_lbl)
+        yield ctr
+        self.emit("s_sub_u32", dsts=[ctr], srcs=[ctr, step])
+        self.emit("s_cbranch_scc0", srcs=[head_lbl])
+        if skip_zero:
+            self.label(end_lbl)
+
+    def ptr_offset(
+        self,
+        base_ptr: Val,
+        elem_idx: Val | int,
+        pitch_bytes: Val | int = 1,
+        *,
+        tag: str | None = None,
+    ) -> Val:
+        """Compute 64-bit pointer `base_ptr + u64(elem_idx) * u64(pitch_bytes)` safely."""
+        if not isinstance(base_ptr, Val) or base_ptr.file != "S" or base_ptr.dwords != 2:
+            raise TypeError("ptr_offset requires a 2-dword scalar base pointer")
+        for name, val in (("elem_idx", elem_idx), ("pitch_bytes", pitch_bytes)):
+            if isinstance(val, bool):
+                raise TypeError(f"{name} cannot be bool")
+            if isinstance(val, int) and val < 0:
+                raise ValueError(f"{name} must be non-negative, got {val}")
+            if isinstance(val, Val) and (val.file != "S" or val.dwords != 1):
+                raise TypeError(f"{name} must be a 1-dword scalar Val or int")
+        off_lo: Val | int
+        off_hi: Val | int
+        if isinstance(elem_idx, int) and isinstance(pitch_bytes, int):
+            total = elem_idx * pitch_bytes
+            off_lo = total & 0xFFFF_FFFF
+            off_hi = (total >> 32) & 0xFFFF_FFFF
+        elif pitch_bytes == 1:
+            off_lo = elem_idx
+            off_hi = 0
+        elif elem_idx == 1:
+            off_lo = pitch_bytes
+            off_hi = 0
+        elif isinstance(pitch_bytes, int) and pitch_bytes > 0 and (pitch_bytes & (pitch_bytes - 1)) == 0 and pitch_bytes < (1 << 32):
+            shift = pitch_bytes.bit_length() - 1
+            off_lo = self._tmp("S", dtype="u32")
+            off_hi = self._tmp("S", dtype="u32")
+            self.emit("s_lshl_b32", dsts=[off_lo], srcs=[elem_idx, shift])
+            self.emit("s_lshr_b32", dsts=[off_hi], srcs=[elem_idx, 32 - shift])
+        else:
+            off_lo = self._tmp("S", dtype="u32")
+            off_hi = self._tmp("S", dtype="u32")
+            self.emit("s_mul_i32", dsts=[off_lo], srcs=[elem_idx, pitch_bytes])
+            self.emit("s_mul_hi_u32", dsts=[off_hi], srcs=[elem_idx, pitch_bytes])
+        dst = (
+            self.s(tag, dwords=2, align=2, dtype="b64")
+            if tag is not None
+            else self._tmp("S", dtype="b64", dwords=2)
+        )
+        self.emit("s_add_u32", dsts=[dst.slice(0, 1)], srcs=[base_ptr.slice(0, 1), off_lo])
+        self.emit("s_addc_u32", dsts=[dst.slice(1, 1)], srcs=[base_ptr.slice(1, 1), off_hi])
+        return dst
+
     def select(self, cond: LaneCond, true_val: Any, false_val: Any, *, dst: Val | None = None) -> Val:
         """Per-lane ternary select using `v_cmp_*_e64` and `v_cndmask_b32_e64`."""
         if not isinstance(cond, LaneCond):

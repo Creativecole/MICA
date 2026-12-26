@@ -209,7 +209,26 @@ def gemm_v5_reduce_grid(m: int, n: int, *, split_k: int = 1, wgsize: int = 256) 
     return cdiv(m * n, wgsize), 1, 1
 
 
-def _emit_activation(b: Builder, val: Val, epilogue: str) -> Val:
+def _activation_consts(b: Builder, epilogue: str) -> dict[str, Val]:
+    """Hoist FP32 activation constants once before the epilogue tile loop."""
+    if epilogue == "bias_silu":
+        return {"neg_log2e": b.V.f32(_NEG_LOG2E)}
+    if epilogue == "bias_gelu":
+        return {
+            "k0": b.V.f32(_GELU_K0),
+            "k1": b.V.f32(_GELU_K1),
+            "two_l2e": b.V.f32(_GELU_TWO_LOG2E),
+        }
+    return {}
+
+
+def _emit_activation(
+    b: Builder,
+    val: Val,
+    epilogue: str,
+    *,
+    consts: dict[str, Val] | None = None,
+) -> Val:
     """Apply fused activation (`bias_relu`, `bias_silu`, `bias_gelu`) in FP32."""
     if epilogue in ("none", "bias"):
         return val
@@ -218,7 +237,7 @@ def _emit_activation(b: Builder, val: Val, epilogue: str) -> Val:
         b.emit(O.v_max_f32(out, val, 0.0))
         return out
     if epilogue == "bias_silu":
-        neg_log2e = b.V.f32(_NEG_LOG2E)
+        neg_log2e = consts["neg_log2e"] if consts and "neg_log2e" in consts else b.V.f32(_NEG_LOG2E)
         t = b.V.f32()
         b.emit(O.v_mul_f32(t, val, neg_log2e))
         e = b.V.f32()
@@ -234,16 +253,16 @@ def _emit_activation(b: Builder, val: Val, epilogue: str) -> Val:
         # tanh(z) = 1 - 2 * rcp(exp2(2 * log2(e) * z) + 1)
         x2 = b.V.f32()
         b.emit(O.v_mul_f32(x2, val, val))
-        k1 = b.V.f32(_GELU_K1)
+        k1 = consts["k1"] if consts and "k1" in consts else b.V.f32(_GELU_K1)
         t1 = b.V.f32()
         b.emit(O.v_mul_f32(t1, k1, x2))
         t2 = t1 + 1.0
         t3 = b.V.f32()
         b.emit(O.v_mul_f32(t3, val, t2))
-        k0 = b.V.f32(_GELU_K0)
+        k0 = consts["k0"] if consts and "k0" in consts else b.V.f32(_GELU_K0)
         z = b.V.f32()
         b.emit(O.v_mul_f32(z, k0, t3))
-        two_l2e = b.V.f32(_GELU_TWO_LOG2E)
+        two_l2e = consts["two_l2e"] if consts and "two_l2e" in consts else b.V.f32(_GELU_TWO_LOG2E)
         scaled = b.V.f32()
         b.emit(O.v_mul_f32(scaled, two_l2e, z))
         ez = b.V.f32()
@@ -610,45 +629,77 @@ def build_gemm_v5_tiled(cfg: GemmV5Config) -> KernelDef:
             b.barrier()
             b.emit("s_add_u32", dsts=[k_off], srcs=[k_off, row_bytes])
 
+            if cfg.pingpong:
+                # Stagger upper 4 waves (waves 4..7) one barrier phase behind waves 0..3 so
+                # the two wave halves alternate MFMA (prio 1) against VMEM issue and disjoint
+                # LDS writes across the 3-slot loop without adding internal loop branches.
+                with b.lanes(wave_v >= 4, skip_if_empty=True):
+                    b.barrier()
+
             # Check whether k_tiles == 1 (jump straight to drain).
             b.emit("s_cmp_eq_u32", srcs=[k_left, 0])
             b.emit("s_cbranch_scc1", srcs=[".L_v5_drain0"])
 
-            cur_stage = 0
-            # Ping-pong loop: prefetch next K tile into VGPRs while computing current LDS stage.
             loop_lbl = b.label(".L_v5_loop")
             if cfg.pingpong:
-                # Stagger upper/lower half of 8 waves via barrier phase hint.
-                pass
-            ab_n, bb_n = issue_global_loads(k_off, "nx")
-            compute_stage(cur_stage, "c0")
-            b.wait(*ab_n, *bb_n)
-            b.barrier()
-            write_lds_stage(1, ab_n, bb_n)
-            b.wait_queue("lgkmcnt", 0)
-            b.barrier()
+                # Slot A: global prefetch (prio 0) -> barrier -> Slot B: MFMA stage 0 (prio 1)
+                # -> barrier -> Slot C: wait VMEM + write stage 1 + lgkmcnt(0) -> barrier.
+                ab_n, bb_n = issue_global_loads(k_off, "nx")
+                b.barrier()
+                compute_stage(0, "c0")
+                b.barrier()
+                b.wait(*ab_n, *bb_n)
+                write_lds_stage(1, ab_n, bb_n)
+                b.wait_queue("lgkmcnt", 0)
+                b.barrier()
+            else:
+                # Stage 0 and 1 are disjoint; the prior post-write barrier already retired all
+                # readers of stage 1 before entering this step.
+                ab_n, bb_n = issue_global_loads(k_off, "nx")
+                compute_stage(0, "c0")
+                b.wait(*ab_n, *bb_n)
+                write_lds_stage(1, ab_n, bb_n)
+                b.wait_queue("lgkmcnt", 0)
+                b.barrier()
             b.emit("s_add_u32", dsts=[k_off], srcs=[k_off, row_bytes])
             b.emit("s_sub_u32", dsts=[k_left], srcs=[k_left, 1])
             b.emit("s_cmp_eq_u32", srcs=[k_left, 0])
             b.emit("s_cbranch_scc1", srcs=[".L_v5_drain1"])
 
-            ab_p, bb_p = issue_global_loads(k_off, "pv")
-            compute_stage(1, "c1")
-            b.wait(*ab_p, *bb_p)
-            b.barrier()
-            write_lds_stage(0, ab_p, bb_p)
-            b.wait_queue("lgkmcnt", 0)
-            b.barrier()
+            if cfg.pingpong:
+                ab_p, bb_p = issue_global_loads(k_off, "pv")
+                b.barrier()
+                compute_stage(1, "c1")
+                b.barrier()
+                b.wait(*ab_p, *bb_p)
+                write_lds_stage(0, ab_p, bb_p)
+                b.wait_queue("lgkmcnt", 0)
+                b.barrier()
+            else:
+                ab_p, bb_p = issue_global_loads(k_off, "pv")
+                compute_stage(1, "c1")
+                b.wait(*ab_p, *bb_p)
+                write_lds_stage(0, ab_p, bb_p)
+                b.wait_queue("lgkmcnt", 0)
+                b.barrier()
             b.emit("s_add_u32", dsts=[k_off], srcs=[k_off, row_bytes])
             b.emit("s_sub_u32", dsts=[k_left], srcs=[k_left, 1])
             b.emit("s_cmp_eq_u32", srcs=[k_left, 0])
             b.emit("s_cbranch_scc0", srcs=[loop_lbl])
 
             b.label(".L_v5_drain0")
+            if cfg.pingpong:
+                # Un-stagger waves 0..3 so waves 4..7 finish writing stage 0 before drain compute.
+                with b.lanes(wave_v < 4, skip_if_empty=True):
+                    b.barrier()
             compute_stage(0, "d0")
             b.emit("s_branch", srcs=[".L_v5_epi"])
 
             b.label(".L_v5_drain1")
+            if cfg.pingpong:
+                # Un-stagger waves 0..3 so waves 4..7 finish writing stage 1 before drain compute.
+                with b.lanes(wave_v < 4, skip_if_empty=True):
+                    b.barrier()
             compute_stage(1, "d1")
             b.label(".L_v5_epi")
         else:
@@ -699,6 +750,7 @@ def build_gemm_v5_tiled(cfg: GemmV5Config) -> KernelDef:
         stripe_pitch = scalar("stripe_pitch", "s_lshl_b32", pitch, 4)
 
         is_bf16 = cfg.split_k == 1 and cfg.out_dtype == "bf16"
+        act_consts = _activation_consts(b, cfg.epilogue) if cfg.split_k == 1 else {}
         if is_bf16:
             # Partner lane `tid ^ 1` byte address for ds_bpermute_b32 packing.
             partner = vector("partner", "v_xor_b32", 1, b.tid_x)
@@ -713,27 +765,43 @@ def build_gemm_v5_tiled(cfg: GemmV5Config) -> KernelDef:
             for t in range(4):
                 if t:
                     out = vector(f"out_{r}_{t}", "v_add_u32", pitch, out)
-                for i, tile in enumerate(stripe):
-                    val = vector(f"cval_{r}_{t}_{i}", "v_accvgpr_read_b32", tile.slice(t, 1))
-                    if has_bias and biases[i] is not None:
-                        tmp = b.V.f32()
-                        b.emit(O.v_add_f32(tmp, val, biases[i]))
-                        val = tmp
-                    if cfg.split_k == 1 and cfg.epilogue != "none":
-                        val = _emit_activation(b, val, cfg.epilogue)
-                    if is_bf16:
+                if is_bf16:
+                    row_lo: list[Val] = []
+                    row_hi: list[Val] = []
+                    for i, tile in enumerate(stripe):
+                        val = vector(f"cval_{r}_{t}_{i}", "v_accvgpr_read_b32", tile.slice(t, 1))
+                        if has_bias and biases[i] is not None:
+                            tmp = b.V.f32()
+                            b.emit(O.v_add_f32(tmp, val, biases[i]))
+                            val = tmp
+                        if cfg.split_k == 1 and cfg.epilogue != "none":
+                            val = _emit_activation(b, val, cfg.epilogue, consts=act_consts)
                         lo_bf = _f32_to_bf16_rne(b, val, mask_abs=bf16_mask_abs, exp_inf=bf16_exp_inf)
                         hi_src = b.V.u32()
                         b.emit(O.ds_bpermute_b32(hi_src, partner_addr, lo_bf))
-                        b.wait_queue("lgkmcnt", 0)
+                        row_lo.append(lo_bf)
+                        row_hi.append(hi_src)
+                    b.wait_queue("lgkmcnt", 0)
+                    packed_row: list[Val] = []
+                    for lo_bf, hi_src in zip(row_lo, row_hi):
                         hi_shift = b.V.u32()
                         b.emit(O.v_lshlrev_b32(hi_shift, 16, hi_src))
                         packed = b.V.u32()
                         b.emit(O.v_or_b32(packed, lo_bf, hi_shift))
-                        # Mask EXEC so odd lanes never issue stores (safe even when C >= 2 GiB).
-                        with b.lanes(even_lane.eq(0), skip_if_empty=False):
+                        packed_row.append(packed)
+                    # Mask EXEC once per row so odd lanes never issue stores (safe even when C >= 2 GiB).
+                    with b.lanes(even_lane.eq(0), skip_if_empty=False):
+                        for i, packed in enumerate(packed_row):
                             b.emit(O.buffer_store(packed, out, rc, offset=i * 32))
-                    else:
+                else:
+                    for i, tile in enumerate(stripe):
+                        val = vector(f"cval_{r}_{t}_{i}", "v_accvgpr_read_b32", tile.slice(t, 1))
+                        if has_bias and biases[i] is not None:
+                            tmp = b.V.f32()
+                            b.emit(O.v_add_f32(tmp, val, biases[i]))
+                            val = tmp
+                        if cfg.split_k == 1 and cfg.epilogue != "none":
+                            val = _emit_activation(b, val, cfg.epilogue, consts=act_consts)
                         b.emit(O.buffer_store(val, out, rc, offset=i * 64))
 
         b.wait_queue("vmcnt", 0)

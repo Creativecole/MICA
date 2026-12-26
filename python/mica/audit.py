@@ -405,9 +405,13 @@ def main(argv: list[str] | None = None) -> int:
         from mica.verify_cli import main as run_verify
 
         return run_verify(argv)
+    if argv and argv[0] == "autotune":
+        from mica.autotune import main as run_autotune
+
+        return run_autotune(argv[1:])
 
     parser = argparse.ArgumentParser(
-        epilog="Other commands: mica optimize FILE -o NEW.co, mica verify --equivalence FILE NEW.co, mica benchmark FILE NEW.co [--case NAME], mica verify [--all|--lean|--layout|--address|--regalloc|--kernel K|--check-cert F], mica disasm FILE [-o FILE.s], mica reencode FILE.s -o FILE.bin, mica roundtrip FILE [--json] [-o FILE.co]",
+        epilog="Other commands: mica optimize FILE -o NEW.co, mica verify --equivalence FILE NEW.co, mica benchmark FILE NEW.co [--case NAME], mica autotune [--target gfx942|gfx950] [--optimize-binary] [--validate] [--json], mica verify [--all|--lean|--layout|--address|--regalloc|--kernel K|--check-cert F], mica disasm FILE [-o FILE.s], mica reencode FILE.s -o FILE.bin, mica roundtrip FILE [--json] [-o FILE.co]",
         description="Static auditor for CDNA3/CDNA4 .co binaries, .s assemblies, directories, and FlyDSL inline-asm"
     )
     parser.add_argument(

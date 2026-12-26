@@ -14,7 +14,11 @@ from mica.ops import O, OpCall
 from mica.primitives import (
     DoubleBufferPipeline,
     wave_reduce_max,
+    wave_reduce_max_dpp,
     wave_reduce_sum,
+    wave_reduce_sum_dpp,
+    wg_reduce_max,
+    wg_reduce_sum,
     xcd_swizzle_2d,
     xcd_swizzle_coords,
 )
@@ -91,7 +95,11 @@ __all__ = [
     "autotune_kernel",
     "gemm_config_space",
     "wave_reduce_max",
+    "wave_reduce_max_dpp",
     "wave_reduce_sum",
+    "wave_reduce_sum_dpp",
+    "wg_reduce_max",
+    "wg_reduce_sum",
     "xcd_swizzle_2d",
     "xcd_swizzle_coords",
     "instruction_coverage",
