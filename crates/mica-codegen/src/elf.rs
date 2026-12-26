@@ -425,7 +425,7 @@ fn build_amdgpu_metadata_note(artifact: &CompileArtifact) -> Vec<u8> {
     let unified = if m.agprs == 0 {
         m.vgprs
     } else {
-        m.vgprs.next_multiple_of(4) + m.agprs
+        m.vgprs.max(1).next_multiple_of(4) + m.agprs
     };
     kmap.insert(".vgpr_count".to_owned(), MpValue::UInt(u64::from(unified)));
     kmap.insert(".agpr_count".to_owned(), MpValue::UInt(u64::from(m.agprs)));

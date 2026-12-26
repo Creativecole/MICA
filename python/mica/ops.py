@@ -367,7 +367,7 @@ class _Ops:
 
     @staticmethod
     def v_readfirstlane_b32(dst: Any, src: Any, *, comment: str | None = None) -> OpCall:
-        _check_reg(dst, "S", dwords=1, name="v_readfirstlane_b32 dst")
+        _check_reg(dst, "S", dwords=1, name="v_readfirstlane_b32 dst", allow_dst=True)
         _check_reg(src, "V", dwords=1, name="v_readfirstlane_b32 src")
         return OpCall("v_readfirstlane_b32", (dst,), (src,), comment=comment)
 

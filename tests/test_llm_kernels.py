@@ -412,3 +412,37 @@ def test_descriptor_limits_cover_partial_planes_and_mxfp4():
     for dims in ((16, 16, 1 << 29), (32768, 32768, 128)):
         with pytest.raises(ValueError, match="32-bit"):
             gemm_mxfp4_grid(*dims)
+
+
+def test_moe_router_extreme_negative_nan_and_topk_bounds():
+    with pytest.raises(ValueError, match="top_k"):
+        moe_router_grid(1, 2, top_k=4)
+    kdef = build_moe_topk_router(target="gfx942", top_k=2, renormalize=True)
+    co = compile(kdef, verify_waits=True).emit_co()
+    for logits in (
+        np.array([[-2.0e30, -2.0e30, -2.0e30, -2.0e30]], dtype=np.float32),
+        np.array([[np.nan, np.nan, np.nan, np.nan]], dtype=np.float32),
+    ):
+        got_w = np.zeros((1, 2), dtype=np.float32)
+        got_id = np.zeros((1, 2), dtype=np.uint32)
+        emulate_co(co, symbol=kdef.name, grid=(1, 1, 1), args=(logits.copy(), got_w, got_id, 1, 4))
+        assert np.all(got_id < 4), f"out-of-range expert ids: {got_id}"
+        assert np.all(np.isfinite(got_w)) and np.all(got_w >= 0.0), got_w
+
+
+def test_attention_zero_context_returns_zero_without_nan():
+    fa = compile(build_flash_attention(target="gfx942", head_dim=64), verify_waits=True)
+    q = np.ones((1, 64), dtype=np.float32)
+    kv = np.ones((1, 64), dtype=np.float32)
+    out = np.full((1, 64), 9.0, dtype=np.float32)
+    fa.emulate(grid=(1, 1, 1), args=(q, kv, kv, out, 1, 0, np.float32(0.125)))
+    np.testing.assert_array_equal(out, np.zeros_like(out))
+
+    pa = compile(build_paged_attention(target="gfx942", head_dim=64, block_size=16), verify_waits=True)
+    bt = np.zeros((1, 1), dtype=np.int32)
+    ctx = np.zeros((1,), dtype=np.int32)
+    k_cache = np.ones((1, 1, 16, 64), dtype=np.float32)
+    v_cache = np.ones((1, 1, 16, 64), dtype=np.float32)
+    pa_out = np.full((1, 1, 64), 9.0, dtype=np.float32)
+    pa.emulate(grid=(1, 1, 1), args=(q, k_cache, v_cache, bt, ctx, pa_out, 1, 1, 1, np.float32(0.125)))
+    np.testing.assert_array_equal(pa_out, np.zeros_like(pa_out))

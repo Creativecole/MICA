@@ -545,7 +545,7 @@ pub(crate) fn lower_fast_op(
             _ => (false, 4, 4),
         };
         let lds = ins.has_lds_mod();
-        if lds && (op != "buffer_load_dword" || offset != 0) {
+        if lds && (!matches!(op, "buffer_load_dword" | "buffer_load_dwordx4") || offset != 0) {
             return FastOp::Slow;
         }
         return match (load, lds, ins.operands.as_slice()) {

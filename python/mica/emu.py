@@ -73,14 +73,20 @@ def _prepare_launch(
     packed: list[tuple[bool, int]] = []
     for arg in args:
         if isinstance(arg, bool):
-            raise ValueError("expected numeric buffer or u32/i32/f32 scalar, got bool")
+            raise ValueError("expected numeric buffer or integer/f32 scalar, got bool")
         if isinstance(arg, float):
             packed.append((False, struct.unpack("<I", struct.pack("<f", arg))[0]))
             continue
         try:
             value = operator.index(arg)
         except TypeError:
-            view = memoryview(arg)
+            try:
+                view = memoryview(arg)
+            except TypeError as exc:
+                raise ValueError("expected nonempty writable C-contiguous numeric buffer") from exc
+            if view.readonly and view.ndim == 0 and view.format in {"e", "f", "d"}:
+                packed.append((False, struct.unpack("<I", struct.pack("<f", float(arg)))[0]))
+                continue
             if (
                 view.readonly or not view.c_contiguous or not view.nbytes
                 or view.format not in {"b", "B", "h", "H", "i", "I", "l", "L", "q", "Q", "e", "f", "d"}
@@ -96,9 +102,9 @@ def _prepare_launch(
                 buffers.append(view)
             packed.append((True, spans.index(span)))
         else:
-            if not -(2**31) <= value < 2**32:
-                raise ValueError("expected raw u32/i32 scalar")
-            packed.append((False, value & 0xFFFF_FFFF))
+            if not -(2**63) <= value < 2**64:
+                raise ValueError("expected raw 64-bit integer scalar")
+            packed.append((False, value & 0xFFFF_FFFF_FFFF_FFFF))
 
     launch = _Launch((groups, y, z), tuple(packed), tuple(bytes(b) for b in buffers))
     return launch, buffers

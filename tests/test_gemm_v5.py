@@ -366,3 +366,53 @@ def test_gemm_v5_streamk_deterministic_and_fused_fixup(num_ctas: int, epilogue: 
             r0, r1 = ty * cfg.tile_m, (ty + 1) * cfg.tile_m
             c0, c1 = tx * cfg.tile_n, (tx + 1) * cfg.tile_n
             assert np.allclose(got_bf[r0:r1, c0:c1], full_ref[r0:r1, c0:c1], atol=3e-2, rtol=3e-2)
+
+
+def test_gemm_v5_config_and_reduce_edge_cases():
+    # split_k > 1 must reject epilogue/bf16 on stage 1 rather than silently dropping them.
+    with pytest.raises(ValueError, match="split_k"):
+        GemmV5Config(split_k=2, epilogue="bias_relu")
+    with pytest.raises(ValueError, match="split_k"):
+        GemmV5Config(split_k=2, out_dtype="bf16")
+    with pytest.raises(ValueError, match="wgsize"):
+        build_gemm_v5_splitk_reduce(wgsize=33)
+    with pytest.raises(ValueError, match="power of 2"):
+        build_gemm_v5_streamk_fixup(32, 96)
+
+    # Non-power-of-two N bias modulo must be exact across multiple workgroups + NaN-safe BF16 RNE.
+    red_def = build_gemm_v5_splitk_reduce(epilogue="bias", out_dtype="bf16", wgsize=64)
+    red_co = compile(red_def, verify_waits=True).emit_co()
+    m, n, split_k = 45, 6, 2  # 270 elems -> 5 workgroups, non-pow2 n < wgsize
+    partials = np.zeros((split_k, m, n), dtype=np.float32)
+    partials[0] = 1.0
+    partials[1] = 2.0
+    partials[0, 0, 0] = np.float32("nan")
+    bias = np.arange(1, n + 1, dtype=np.float32)
+    out_bf = np.zeros(m * n, dtype=np.uint16)
+    emulate_co(
+        red_co,
+        symbol=red_def.name,
+        grid=gemm_v5_reduce_grid(m, n, split_k=split_k, wgsize=64),
+        args=(partials, bias, out_bf, m, n, split_k),
+        check_async=True,
+    )
+    decoded = _decode_bf16(out_bf.reshape(m, n))
+    assert np.isnan(decoded[0, 0]), f"BF16 RNE dropped NaN: 0x{out_bf[0]:04x}"
+    expected = np.broadcast_to(3.0 + bias, (m, n))
+    np.testing.assert_allclose(decoded.ravel()[1:], expected.ravel()[1:], atol=1e-2, rtol=1e-2)
+
+    # Stream-K fixup with dummy zero-slot descriptor must exit cleanly without hanging.
+    fx_def = build_gemm_v5_streamk_fixup(32, 128, wgsize=64)
+    fx_co = compile(fx_def, verify_waits=True).emit_co()
+    partials_d = np.zeros(32 * 128, dtype=np.float32)
+    out_d = np.full(32 * 128, 5.0, dtype=np.float32)
+    dummy_fd = np.zeros(4, dtype=np.uint32)
+    emulate_co(fx_co, symbol=fx_def.name, grid=(1, 1, 1), args=(partials_d, out_d, dummy_fd, 32, 128, 1, 1))
+    np.testing.assert_array_equal(out_d, np.full(32 * 128, 5.0, dtype=np.float32))
+
+    # Dispatch table normalizes target case and records reduce_kernel when split_k > 1.
+    dtab = build_gemm_dispatch_table([(128, 128, 128)], target="GFX942", optimize=False, epilogue="bias_relu", out_dtype="bf16")
+    assert dtab["target"] == "gfx942"
+    entry = dtab["shapes"]["128x128x128"]
+    if entry["split_k"] > 1:
+        assert entry["reduce_kernel"] == "gemm_v5_splitk_reduce_bias_relu_bf16"

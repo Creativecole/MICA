@@ -298,3 +298,63 @@ def test_emu_global_x2_x4_and_bit_or_ops() -> None:
     m1 = ((lo & np.uint32(0xF)) | hi).astype(np.uint32)
     np.testing.assert_array_equal(dst2, np.stack([m0, m1], axis=1))
     np.testing.assert_array_equal(dst4, np.stack([lo, hi, m0, m1], axis=1))
+
+
+def test_neg_zero_bool_operand_readfirstlane_and_emu_scalars_and_gfx950_dma() -> None:
+    def body(b):
+        out, big64, fval = b.load_args()
+        with pytest.raises(TypeError, match="bool"):
+            b.emit("s_mov_b32", dsts=[b.s("bad")], srcs=[True])
+        with pytest.raises(ValueError, match="scc|destination|register"):
+            b.emit(O.v_readfirstlane_b32("scc", b.tid_x))
+        r_out = b.make_buffer_rsrc("r_out", out, 64 * 4)
+        x = b.V.f32(fval)
+        y = b.select(x < -0.0, -0.0, 1.0)
+        lo = b.V.u32(big64.slice(0, 1))
+        hi = b.V.u32(big64.slice(1, 1))
+        mixed = b.V.u32()
+        b.emit(O.v_xor_b32(mixed, lo, hi))
+        val = b.select(b.tid_x < 32, y.bitcast("u32"), mixed)
+        b.emit(O.buffer_store(val, b.tid_x << 2, r_out))
+        b.wait_queue("vmcnt", 0)
+        b.endpgm()
+
+    kdef = KernelDef(
+        "dsl_edge_probe",
+        Args(out="ptr", big64="u64", fval="f32"),
+        body,
+        wgsize=64,
+        target="gfx942",
+    )
+    ck = compile(kdef, verify_waits=True)
+    out = np.zeros(64, dtype=np.uint32)
+    big = 0x1234_5678_9ABC_DEF0
+    ck.emulate(grid=(1, 1, 1), args=(out, big, np.float32(-2.0)))
+    assert np.all(out[:32] == 0x8000_0000)
+    assert np.all(out[32:] == (0x9ABC_DEF0 ^ 0x1234_5678))
+
+    # CDNA4 (gfx950) 16-byte buffer_load_dwordx4 ... lds DMA emulation.
+    def dma_body(b):
+        src, dst = b.load_args()
+        lds = b.alloc_lds("tile", 64 * 16)
+        r_src = b.make_buffer_rsrc("r_src", src, 64 * 16)
+        r_dst = b.make_buffer_rsrc("r_dst", dst, 64 * 16)
+        b.emit(O.s_mov_b32("m0", lds.offset))
+        b.emit(O.buffer_load_lds(b.tid_x << 4, r_src, lds, bytes_width=16))
+        b.wait_queue("vmcnt", 0)
+        b.barrier()
+        v4 = b.v("v4", dwords=4)
+        b.emit(O.ds_read(v4, b.tid_x << 4, lds, bytes_width=16))
+        b.wait(v4)
+        b.emit(O.buffer_store(v4, b.tid_x << 4, r_dst, dwords=4))
+        b.wait_queue("vmcnt", 0)
+        b.endpgm()
+
+    dma_k = compile(
+        KernelDef("gfx950_dma_x4", Args(src="ptr", dst="ptr"), dma_body, wgsize=64, target="gfx950"),
+        verify_waits=True,
+    )
+    src_data = np.arange(64 * 4, dtype=np.uint32)
+    dst_data = np.zeros_like(src_data)
+    dma_k.emulate(grid=(1, 1, 1), args=(src_data, dst_data), check_async=True)
+    np.testing.assert_array_equal(dst_data, src_data)

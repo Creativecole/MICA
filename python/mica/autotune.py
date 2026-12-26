@@ -60,8 +60,13 @@ def _dominates(a: TuneCandidate, b: TuneCandidate) -> bool:
     """True if `a` is at least as good as `b` on every metric and strictly better on one."""
     if a.gpu_ms is not None and b.gpu_ms is not None:
         return a.gpu_ms < b.gpu_ms
-    # Prefer conflict-free LDS (<= 1-way) over conflicted layouts at equal or higher occupancy.
-    if a.waves_per_simd >= b.waves_per_simd and a.lds_max_way_conflict <= 1 and b.lds_max_way_conflict > 1:
+    # Prefer conflict-free LDS (<= 1-way) when occupancy and stall proxy are also no worse.
+    if (
+        a.waves_per_simd >= b.waves_per_simd
+        and a.estimated_stall_cycles <= b.estimated_stall_cycles
+        and a.lds_max_way_conflict <= 1
+        and b.lds_max_way_conflict > 1
+    ):
         return True
     a_key = (
         -a.lds_max_way_conflict,
@@ -314,9 +319,6 @@ def main(argv: list[str] | None = None) -> int:
     return 0 if any(c.status == "ok" for c in report.candidates) else 1
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
-
 def build_gemm_dispatch_table(
     shapes: list[tuple[int, int, int]],
     *,
@@ -328,8 +330,17 @@ def build_gemm_dispatch_table(
     """Generate a static shape-keyed GEMM v5 dispatch table (tagged `hardware: NOT_RUN`)."""
     from dataclasses import replace
 
+    target = target.strip().lower()
+    if target not in ("gfx942", "gfx950"):
+        raise ValueError(f"unsupported target {target!r}, expected 'gfx942' or 'gfx950'")
+
     try:
-        from kernels.gemm_v5_tiled import GEMM_V5_PRESETS, build_gemm_v5_tiled, gemm_v5_grid
+        from kernels.gemm_v5_tiled import (
+            GEMM_V5_PRESETS,
+            build_gemm_v5_splitk_reduce,
+            build_gemm_v5_tiled,
+            gemm_v5_grid,
+        )
     except ModuleNotFoundError as exc:
         raise RuntimeError(
             "build_gemm_dispatch_table requires a MICA repository checkout containing `kernels/`"
@@ -338,6 +349,7 @@ def build_gemm_dispatch_table(
     cus = 256 if target == "gfx950" else 304
     table: dict[str, Any] = {}
     cache: dict[tuple[str, int], dict[str, Any]] = {}
+    reduce_name = build_gemm_v5_splitk_reduce(epilogue=epilogue, out_dtype=out_dtype, target=target).name
 
     for m, n, k in shapes:
         key = f"{m}x{n}x{k}"
@@ -355,7 +367,9 @@ def build_gemm_dispatch_table(
             for sk in split_choices:
                 if k % (base_cfg.tile_k * sk):
                     continue
-                cfg = replace(base_cfg, split_k=sk, epilogue=epilogue, out_dtype=out_dtype)
+                stage1_epilogue = epilogue if sk == 1 else "none"
+                stage1_dtype = out_dtype if sk == 1 else "fp32"
+                cfg = replace(base_cfg, split_k=sk, epilogue=stage1_epilogue, out_dtype=stage1_dtype)
                 try:
                     grid = gemm_v5_grid(m, n, k, cfg)
                 except ValueError:
@@ -375,7 +389,7 @@ def build_gemm_dispatch_table(
                     metrics = analyze_binary(img)["metrics"]
                     pressure = metrics["pressure"]
                     lds_cf = metrics.get("lds_conflicts") or {}
-                    cache[ckey] = {
+                    entry_info: dict[str, Any] = {
                         "kernel": kdef.name,
                         "preset": preset_name,
                         "split_k": sk,
@@ -389,6 +403,9 @@ def build_gemm_dispatch_table(
                         "lds_max_way_conflict": int(lds_cf.get("max_way_conflict", 0)),
                         "equivalence_verified": eq_ok,
                     }
+                    if sk > 1:
+                        entry_info["reduce_kernel"] = reduce_name
+                    cache[ckey] = entry_info
                 info = cache[ckey]
                 # Analytical score: CU utilization * tile AI * occupancy / stall / split-K overhead.
                 total_wgs = grid[0] * grid[1] * grid[2]
@@ -420,3 +437,7 @@ __all__ = [
     "build_gemm_dispatch_table",
     "gemm_config_space",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

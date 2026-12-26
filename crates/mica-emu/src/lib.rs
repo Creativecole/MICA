@@ -88,7 +88,7 @@ pub fn emulate(
     image: &[u8],
     symbol: &str,
     groups: (u32, u32, u32),
-    args: &[(bool, u32)],
+    args: &[(bool, u64)],
     buffers: &mut [Vec<u8>],
 ) -> Result<Report, String> {
     emulate_with_trace(image, symbol, groups, args, buffers, None)
@@ -99,7 +99,7 @@ pub fn emulate_with_trace(
     image: &[u8],
     symbol: &str,
     groups: (u32, u32, u32),
-    args: &[(bool, u32)],
+    args: &[(bool, u64)],
     buffers: &mut [Vec<u8>],
     config: Option<TraceConfig>,
 ) -> Result<Report, String> {
@@ -124,7 +124,7 @@ pub fn emulate_checked(
     image: &[u8],
     symbol: &str,
     groups: (u32, u32, u32),
-    args: &[(bool, u32)],
+    args: &[(bool, u64)],
     buffers: &mut [Vec<u8>],
     config: Option<TraceConfig>,
     check_async: bool,
@@ -149,7 +149,7 @@ pub fn emulate_checked_seeded(
     image: &[u8],
     symbol: &str,
     groups: (u32, u32, u32),
-    args: &[(bool, u32)],
+    args: &[(bool, u64)],
     buffers: &mut [Vec<u8>],
     config: Option<TraceConfig>,
     check_async: bool,

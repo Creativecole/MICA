@@ -46,8 +46,11 @@ impl Wave {
         let keep_hi16 = keep_d16;
         let _ = write_hi16;
         let dma = i.has_lds_mod();
-        if dma && op != "buffer_load_dword" {
+        if dma && !matches!(op, "buffer_load_dword" | "buffer_load_dwordx4") {
             return Err("unsupported VM-to-LDS instruction".into());
+        }
+        if dma && op == "buffer_load_dwordx4" && self.target != mica_isa::Target::Gfx950 {
+            return Err("buffer_load_dwordx4 lds requires gfx950".into());
         }
         let (data, voff, rsrc, soff) = match (dma, i.operands.as_slice()) {
             (false, [d, v, r, s]) => (Some(self.vector_range(d, width)?), v, r, s),
@@ -282,16 +285,21 @@ impl Wave {
         }
         let mut writes = Vec::new();
         let mut start = 0;
+        let dma_dw = usize::from(width);
         if dma {
+            if dma_dw == 4 && self.target != mica_isa::Target::Gfx950 {
+                return Err("buffer_load_dwordx4 lds requires gfx950".into());
+            }
             if imm != 0 {
                 return Err("unsupported immediate on VM-to-LDS".into());
             }
             let byte = self.m0.read()? as usize;
             start = byte / 4;
-            if byte % 4 != 0 || start + self.lanes > lds_words {
+            let align = dma_dw * 4;
+            if byte % align != 0 || start + self.lanes * dma_dw > lds_words {
                 return Err(format!("invalid M0 LDS destination {byte}"));
             }
-            writes.reserve(self.lanes);
+            writes.reserve(self.lanes * dma_dw);
         }
         for lane in self.active() {
             let off = self.v[voff][lane]
@@ -312,10 +320,7 @@ impl Wave {
                 let (file, d) = data.expect("sub-dword MUBUF has data VGPR");
                 let old_word = self.vectors(file)[d][lane];
                 let old_keep = if load && keep_hi16 {
-                    match old_word {
-                        Word::Ready(old) => old,
-                        _ => 0,
-                    }
+                    old_word.read()?
                 } else {
                     0
                 };
@@ -370,7 +375,7 @@ impl Wave {
                 if cur >= size {
                     report.suppressed += 1;
                     if dma {
-                        writes.push((start + lane, LdsWord::Value(0)))
+                        writes.push((start + lane * dma_dw + j, LdsWord::Value(0)))
                     } else if let Some((file, d)) = data.filter(|_| load) {
                         self.vectors(file)[d + j][lane].write(Word::Pending(0))?;
                     }
@@ -387,7 +392,7 @@ impl Wave {
                     if let Some((file, d)) = data {
                         self.vectors(file)[d + j][lane].write(Word::Pending(bits))?
                     } else {
-                        writes.push((start + lane, LdsWord::Value(bits)))
+                        writes.push((start + lane * dma_dw + j, LdsWord::Value(bits)))
                     }
                     report.loads += 1;
                 } else if let Some((file, d)) = data {
@@ -409,13 +414,13 @@ impl Wave {
             if let Some(mem) = &mut self.pending {
                 mem.record_dma_writes(&writes);
             }
-            let offsets: [u32; 64] = std::array::from_fn(|l| ((start + l) * 4) as u32);
-            report.record_lds(
-                "buffer_load_dword_lds",
-                &offsets[..self.lanes],
-                1,
-                self.exec,
-            );
+            let offsets: [u32; 64] = std::array::from_fn(|l| ((start + l * dma_dw) * 4) as u32);
+            let op_name = if dma_dw == 4 {
+                "buffer_load_dwordx4_lds"
+            } else {
+                "buffer_load_dword_lds"
+            };
+            report.record_lds(op_name, &offsets[..self.lanes], dma_dw, self.exec);
         }
         self.vm.push_back(match data {
             None => VmOp::ToLds(writes),

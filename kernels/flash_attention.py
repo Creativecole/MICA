@@ -148,6 +148,7 @@ def build_flash_attention(
         b.label(done_lbl)
         inv_l = b.V.f32()
         b.emit(O.v_rcp_f32(inv_l, l_i))
+        inv_l = b.select(l_i > 0.0, inv_l, 0.0)
         for e in range(elems_per_lane):
             out_v = b.V.f32()
             b.emit(O.v_mul_f32(out_v, acc_regs[e], inv_l))

@@ -153,9 +153,11 @@ def restore_exec(state: SymbolicState, ins: Instruction) -> None:
 
 
 def conditional_mask(state: SymbolicState, ins: Instruction) -> None:
+    if len(ins.srcs) >= 3:
+        _read_mask(state, ins.srcs[2], ins.pc)
     a = state._read_operand(ins.srcs[0], ins.pc)
     b = state._read_operand(ins.srcs[1], ins.pc)
-    if a.opaque and b.opaque:
+    if a.opaque or b.opaque:
         state._write_opaque_dsts(ins.dsts, ins.pc)
         return
     raise UnsupportedError(f"pc:{ins.pc}", f"'{ins.mnemonic}' on non-opaque address operand")

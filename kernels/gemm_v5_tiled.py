@@ -74,6 +74,11 @@ class GemmV5Config:
             raise ValueError(f"epilogue must be in {_VALID_EPILOGUES}, got {self.epilogue!r}")
         if self.out_dtype not in _VALID_OUT_DTYPES:
             raise ValueError(f"out_dtype must be in {_VALID_OUT_DTYPES}, got {self.out_dtype!r}")
+        if self.split_k > 1 and (self.epilogue != "none" or self.out_dtype != "fp32"):
+            raise ValueError(
+                "split_k > 1 emits FP32 partial planes; apply epilogue and BF16 conversion "
+                "in build_gemm_v5_splitk_reduce"
+            )
         lds_bytes = self.lds_bytes
         lds_limit = 160 * 1024 if self.target == "gfx950" else 64 * 1024
         if lds_bytes > lds_limit:
@@ -255,8 +260,14 @@ def _emit_activation(b: Builder, val: Val, epilogue: str) -> Val:
     raise ValueError(f"unsupported epilogue {epilogue!r}")
 
 
-def _f32_to_bf16_rne(b: Builder, val: Val) -> Val:
-    """Round-to-nearest-even FP32 -> low 16 bits of BF16 (as u32)."""
+def _f32_to_bf16_rne(
+    b: Builder,
+    val: Val,
+    *,
+    mask_abs: Val | None = None,
+    exp_inf: Val | None = None,
+) -> Val:
+    """Round-to-nearest-even FP32 -> low 16 bits of BF16 (as u32), preserving quiet NaNs."""
     lsb = b.V.u32()
     b.emit(O.v_lshrrev_b32(lsb, 16, val))
     lsb_bit = b.V.u32()
@@ -267,7 +278,11 @@ def _f32_to_bf16_rne(b: Builder, val: Val) -> Val:
     b.emit(O.v_add_u32(rounded, val, bias))
     bf = b.V.u32()
     b.emit(O.v_lshrrev_b32(bf, 16, rounded))
-    return bf
+    abs_bits = b.V.u32()
+    b.emit(O.v_and_b32(abs_bits, mask_abs if mask_abs is not None else 0x7FFF_FFFF, val))
+    qnan = b.V.u32()
+    b.emit(O.v_or_b32(qnan, 0x0040, lsb))
+    return b.select(abs_bits > (exp_inf if exp_inf is not None else 0x7F80_0000), qnan, bf)
 
 
 def _emit_ds_read_with_base(b: Builder, dst: Val, vaddr: Val, region, *, bytes_width: int, sub_off: int) -> None:
@@ -689,8 +704,8 @@ def build_gemm_v5_tiled(cfg: GemmV5Config) -> KernelDef:
             partner = vector("partner", "v_xor_b32", 1, b.tid_x)
             partner_addr = vector("partner_addr", "v_lshlrev_b32", 2, partner)
             even_lane = vector("even_lane", "v_and_b32", 1, b.tid_x)
-            b.emit("v_cmp_eq_u32", dsts=["vcc"], srcs=[0, even_lane])
-            oob_v = b.V.u32(0x7FFF_FFFF)
+            bf16_mask_abs = b.V.u32(0x7FFF_FFFF)
+            bf16_exp_inf = b.V.u32(0x7F80_0000)
 
         for r, stripe in enumerate(acc):
             out = c_first if r == 0 else vector(f"c_row_{r}", "v_add_u32", stripe_pitch, out_r_base)  # noqa: F821
@@ -707,7 +722,7 @@ def build_gemm_v5_tiled(cfg: GemmV5Config) -> KernelDef:
                     if cfg.split_k == 1 and cfg.epilogue != "none":
                         val = _emit_activation(b, val, cfg.epilogue)
                     if is_bf16:
-                        lo_bf = _f32_to_bf16_rne(b, val)
+                        lo_bf = _f32_to_bf16_rne(b, val, mask_abs=bf16_mask_abs, exp_inf=bf16_exp_inf)
                         hi_src = b.V.u32()
                         b.emit(O.ds_bpermute_b32(hi_src, partner_addr, lo_bf))
                         b.wait_queue("lgkmcnt", 0)
@@ -715,10 +730,9 @@ def build_gemm_v5_tiled(cfg: GemmV5Config) -> KernelDef:
                         b.emit(O.v_lshlrev_b32(hi_shift, 16, hi_src))
                         packed = b.V.u32()
                         b.emit(O.v_or_b32(packed, lo_bf, hi_shift))
-                        # Only even lanes store the packed 32-bit pair (odd lanes get OOB offset).
-                        store_off = b.V.u32()
-                        b.emit(O.v_cndmask_b32(store_off, oob_v, out, "vcc"))
-                        b.emit(O.buffer_store(packed, store_off, rc, offset=i * 32))
+                        # Mask EXEC so odd lanes never issue stores (safe even when C >= 2 GiB).
+                        with b.lanes(even_lane.eq(0), skip_if_empty=False):
+                            b.emit(O.buffer_store(packed, out, rc, offset=i * 32))
                     else:
                         b.emit(O.buffer_store(val, out, rc, offset=i * 64))
 
@@ -758,6 +772,8 @@ def build_gemm_v5_splitk_reduce(
         raise ValueError(f"epilogue must be in {_VALID_EPILOGUES}, got {epilogue!r}")
     if out_dtype not in _VALID_OUT_DTYPES:
         raise ValueError(f"out_dtype must be in {_VALID_OUT_DTYPES}, got {out_dtype!r}")
+    if not 64 <= wgsize <= 1024 or wgsize % 64:
+        raise ValueError("wgsize must be a multiple of 64 in [64, 1024]")
     has_bias = epilogue != "none"
     if has_bias:
         args = Args(partials="ptr", bias="ptr", out="ptr", m="u32", n="u32", split_k="u32")
@@ -801,34 +817,66 @@ def build_gemm_v5_splitk_reduce(
             b.emit("s_cbranch_scc0", srcs=[lbl])
 
             if has_bias and rbias is not None:
-                # col = idx % n (since n is power-of-two/general, compute integer modulo via u32 mul-free loop or f32 rcp)
+                # Exact col = idx % n for all u32 idx < 2^30 and n >= 1:
+                # fast bitmask for power-of-two n, else exact scalar (wgid_x * wgsize) % n
+                # combined with exact tid_x % n (tid_x < wgsize <= 1024).
                 col_mask = n - 1
                 is_pow2_s = b.s("is_pow2")
                 b.emit(O.s_and_b32(is_pow2_s, n, col_mask))
                 col = b.V.u32()
                 b.emit(O.v_and_b32(col, col_mask, idx))
-                # Note: general non-pow2 fallback via float rcp estimate + correction.
                 b.emit("s_cmp_eq_u32", srcs=[is_pow2_s, 0])
                 b.emit("s_cbranch_scc1", srcs=[".L_bias_load"])
+
+                base_idx = b.s("base_idx")
+                b.emit(O.s_mul_i32(base_idx, b.wgid_x, wgsize))
+                base_rem = b.s("base_rem")
+                b.emit(O.s_mov_b32(base_rem, 0))
+                bit_i = b.s("div_bit")
+                b.emit(O.s_mov_b32(bit_i, 31))
+                div_lbl = b.label(".L_base_mod")
+                bit_val = b.s("div_bv")
+                b.emit(O.s_lshr_b32(bit_val, base_idx, bit_i))
+                b.emit(O.s_and_b32(bit_val, bit_val, 1))
+                b.emit(O.s_lshl_b32(base_rem, base_rem, 1))
+                b.emit(O.s_or_b32(base_rem, base_rem, bit_val))
+                sub_rem = b.s("sub_rem")
+                b.emit(O.s_sub_u32(sub_rem, base_rem, n))
+                # s_sub_u32 sets SCC=1 on borrow (base_rem < n), SCC=0 otherwise.
+                b.emit("s_cselect_b32", dsts=[base_rem], srcs=[base_rem, sub_rem])
+                b.emit(O.s_sub_u32(bit_i, bit_i, 1))
+                b.emit("s_cbranch_scc0", srcs=[div_lbl])
+
+                tid_rem = b.V.u32()
+                b.emit(O.v_mov_b32(tid_rem, b.tid_x))
+                b.emit("s_cmp_ge_u32", srcs=[n, wgsize])
+                b.emit("s_cbranch_scc1", srcs=[".L_tid_mod_done"])
+                # Both tid_x < wgsize <= 1024 and n < 1024 are exact in FP32; +/-1 fixup is exact.
                 n_f = b.V.f32()
-                idx_f = b.V.f32()
+                tid_f = b.V.f32()
                 b.emit(O.v_cvt_f32_u32(n_f, n))
-                b.emit(O.v_cvt_f32_u32(idx_f, idx))
+                b.emit(O.v_cvt_f32_u32(tid_f, b.tid_x))
                 inv_n = b.V.f32()
                 b.emit(O.v_rcp_f32(inv_n, n_f))
                 qf = b.V.f32()
-                b.emit(O.v_mul_f32(qf, idx_f, inv_n))
+                b.emit(O.v_mul_f32(qf, tid_f, inv_n))
                 q = b.V.u32()
                 b.emit("v_cvt_u32_f32", dsts=[q], srcs=[qf])
                 prod = b.V.u32()
                 b.emit(O.v_mul_lo_u32(prod, q, n))
-                # Adjust q by -1 if prod > idx, +1 if idx - prod >= n.
-                b.emit("v_cmp_gt_u32", dsts=["vcc"], srcs=[prod, idx])
+                b.emit("v_cmp_gt_u32", dsts=["vcc"], srcs=[prod, b.tid_x])
                 q_dec = b.V.u32()
                 b.emit(O.v_sub_u32(q_dec, q, 1))
                 b.emit(O.v_cndmask_b32(q, q, q_dec, "vcc"))
                 b.emit(O.v_mul_lo_u32(prod, q, n))
-                b.emit(O.v_sub_u32(col, idx, prod))
+                b.emit(O.v_sub_u32(tid_rem, b.tid_x, prod))
+                b.emit("v_cmp_ge_u32", dsts=["vcc"], srcs=[tid_rem, n])
+                tr_sub = b.V.u32()
+                b.emit(O.v_sub_u32(tr_sub, tid_rem, n))
+                b.emit(O.v_cndmask_b32(tid_rem, tid_rem, tr_sub, "vcc"))
+
+                b.label(".L_tid_mod_done")
+                b.emit(O.v_add_u32(col, base_rem, tid_rem))
                 b.emit("v_cmp_ge_u32", dsts=["vcc"], srcs=[col, n])
                 col_sub = b.V.u32()
                 b.emit(O.v_sub_u32(col_sub, col, n))
@@ -856,11 +904,8 @@ def build_gemm_v5_splitk_reduce(
                 b.emit(O.v_or_b32(packed, lo_bf, hi_sh))
                 even = b.V.u32()
                 b.emit(O.v_and_b32(even, 1, b.tid_x))
-                b.emit("v_cmp_eq_u32", dsts=["vcc"], srcs=[0, even])
-                oob_v = b.V.u32(0x7FFF_FFFF)
-                out_off = b.V.u32()
-                b.emit(O.v_cndmask_b32(out_off, oob_v, idx << 1, "vcc"))
-                b.emit(O.buffer_store(packed, out_off, ro))
+                with b.lanes(even.eq(0), skip_if_empty=False):
+                    b.emit(O.buffer_store(packed, idx << 1, ro))
             else:
                 b.emit(O.buffer_store(acc, base_off, ro))
             b.wait_queue("vmcnt", 0)
@@ -893,6 +938,10 @@ def gemm_v5_streamk_plan(
         raise ValueError("m, n, k, and num_ctas must be positive")
     if m % cfg.tile_m or n % cfg.tile_n or k % cfg.tile_k:
         raise ValueError("m, n, k must be multiples of (tile_m, tile_n, tile_k)")
+    if max(m * k * 2, n * k * 2, m * n * 4) >= (1 << 32):
+        raise ValueError("tensor size exceeds 32-bit buffer descriptor limit")
+    if max(k * 2, n * 4) >= (1 << 23):
+        raise ValueError("stride exceeds signed 24-bit multiply range")
     tiles_m = m // cfg.tile_m
     tiles_n = n // cfg.tile_n
     k_tiles = k // cfg.tile_k
@@ -949,6 +998,8 @@ def gemm_v5_streamk_plan(
 
     num_partials = next_slot
     num_split_tiles = len(fixup_desc) // 4
+    if num_partials * cfg.tile_m * cfg.tile_n * 4 >= (1 << 32):
+        raise ValueError("Stream-K partial buffer exceeds 32-bit descriptor limit")
     return {
         "cta_offsets": np.asarray(cta_offsets, dtype=np.uint32),
         "work_desc": np.asarray(work_desc if work_desc else [0, 0, 0, 0], dtype=np.uint32),
@@ -1259,6 +1310,10 @@ def build_gemm_v5_streamk_fixup(
         raise ValueError(f"epilogue must be in {_VALID_EPILOGUES}, got {epilogue!r}")
     if out_dtype not in _VALID_OUT_DTYPES:
         raise ValueError(f"out_dtype must be in {_VALID_OUT_DTYPES}, got {out_dtype!r}")
+    if tile_m <= 0 or tile_n <= 0 or (tile_n & (tile_n - 1)) != 0:
+        raise ValueError("tile_m must be positive and tile_n must be a positive power of 2")
+    if not 64 <= wgsize <= 1024 or wgsize % 64:
+        raise ValueError("wgsize must be a multiple of 64 in [64, 1024]")
     has_bias = epilogue != "none"
     if has_bias:
         args = Args(
@@ -1299,6 +1354,8 @@ def build_gemm_v5_streamk_fixup(
         b.emit("s_buffer_load_dword", dsts=[first_slot], srcs=[rfd, foff + 4])
         b.emit("s_buffer_load_dword", dsts=[slot_count], srcs=[rfd, foff + 8])
         b.emit("s_waitcnt", mods=[{"WaitCnt": {"counter": "lgkmcnt", "value": 0}}])
+        b.emit("s_cmp_eq_u32", srcs=[slot_count, 0])
+        b.emit("s_cbranch_scc1", srcs=[".L_fx_done"])
 
         ty = b.s("ty")
         tx = b.s("tx")
@@ -1364,17 +1421,15 @@ def build_gemm_v5_streamk_fixup(
                 b.emit(O.v_or_b32(packed_bf, lo_bf, hi_sh))
                 even = b.V.u32()
                 b.emit(O.v_and_b32(even, 1, b.tid_x))
-                b.emit("v_cmp_eq_u32", dsts=["vcc"], srcs=[0, even])
-                oob_v = b.V.u32(0x7FFF_FFFF)
-                out_off = b.V.u32()
-                b.emit(O.v_cndmask_b32(out_off, oob_v, lin << 1, "vcc"))
-                b.emit(O.buffer_store(packed_bf, out_off, ro))
+                with b.lanes(even.eq(0), skip_if_empty=False):
+                    b.emit(O.buffer_store(packed_bf, lin << 1, ro))
             else:
                 b.emit(O.buffer_store(acc, lin << 2, ro))
             b.wait_queue("vmcnt", 0)
         b.emit(O.s_add_u32(base_elem, base_elem, wgsize))
         b.emit("s_cmp_lt_u32", srcs=[base_elem, tile_elems])
         b.emit("s_cbranch_scc1", srcs=[elem_loop])
+        b.label(".L_fx_done")
         b.endpgm()
 
     parts = ["gemm_v5_streamk_fixup"]

@@ -12,7 +12,7 @@ fn emulate_co<'py>(
     image: &[u8],
     symbol: &str,
     groups: (u32, u32, u32),
-    args: Vec<(bool, u32)>,
+    args: Vec<(bool, u64)>,
     mut buffers: Vec<Vec<u8>>,
     trace: Option<&str>,
     check_async: bool,

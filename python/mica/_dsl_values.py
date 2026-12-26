@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import struct
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -137,7 +138,9 @@ def _is_inline_const(x: Any, *, is_fp: bool = False) -> bool:
     if isinstance(x, int):
         return -16 <= x <= 64
     if isinstance(x, float):
-        return x in {0.0, 0.5, -0.5, 1.0, -1.0, 2.0, -2.0, 4.0, -4.0}
+        if x == 0.0:
+            return math.copysign(1.0, x) > 0.0
+        return x in {0.5, -0.5, 1.0, -1.0, 2.0, -2.0, 4.0, -4.0}
     return False
 
 
@@ -427,6 +430,8 @@ class LdsRegion:
 
 
 def _to_operand(x: Any) -> dict[str, Any]:
+    if isinstance(x, bool):
+        raise TypeError(f"unsupported operand type: bool ({x!r})")
     if isinstance(x, (Val, ValSlice)):
         return x.to_operand()
     if isinstance(x, int):

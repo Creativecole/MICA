@@ -28,7 +28,7 @@ fn launch(
     k: &KernelEntry,
     abi: u8,
     groups: (u32, u32, u32),
-    args: &[(bool, u32)],
+    args: &[(bool, u64)],
     buffers: &[Vec<u8>],
 ) -> Result<(usize, Vec<u8>), String> {
     let meta = k.metadata.as_ref().ok_or("missing kernel metadata")?;
@@ -168,13 +168,13 @@ fn launch(
                 if buffers[value as usize].len() > u32::MAX as usize {
                     return Err("buffer exceeds 4 GiB".into());
                 }
-                (u64::from(value) + 2) << 32
+                (value + 2) << 32
             }
-            (Some("by_value"), 1 | 2 | 4 | 8, false) => u64::from(value),
+            (Some("by_value"), 1 | 2 | 4 | 8, false) => value,
             _ => {
                 return Err(format!(
-                "argument {arg_index}: expected global buffer or 32-bit scalar matching metadata"
-            ))
+                    "argument {arg_index}: expected global buffer or scalar matching metadata"
+                ))
             }
         };
         if offset < end || offset % width != 0 || offset > size || width > size - offset {
@@ -671,7 +671,7 @@ pub(crate) fn execute(
     image: &[u8],
     symbol: &str,
     groups: (u32, u32, u32),
-    args: &[(bool, u32)],
+    args: &[(bool, u64)],
     buffers: &mut [Vec<u8>],
     config: Option<TraceConfig>,
     schedule: ScheduleMode,
