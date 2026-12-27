@@ -494,18 +494,26 @@ fn rewrite(asm_text: &str, target: Target, schedule: bool) -> Result<WaitRewrite
             max_steps_per_wave: 6_000,
             ..perf::PerfConfig::default()
         };
-        let before_cycles =
-            perf::simulate_flow_perf_fast(&baseline_flow, target, &base_pressure, &gate_cfg)
-                .total_cycles;
+        let before_cycles = perf::simulate_flow_perf_with_pressure(
+            &baseline_flow,
+            target,
+            &base_pressure,
+            &gate_cfg,
+        )
+        .total_cycles;
         let after_cycles =
-            perf::simulate_flow_perf_fast(&post_flow, target, &base_pressure, &gate_cfg)
+            perf::simulate_flow_perf_with_pressure(&post_flow, target, &base_pressure, &gate_cfg)
                 .total_cycles;
         if after_cycles > before_cycles {
             if let Ok(waits_only) = rewrite(asm_text, target, false) {
                 if let Ok(wo_flow) = flow::flow(&waits_only.assembly) {
-                    let wo_cycles =
-                        perf::simulate_flow_perf_fast(&wo_flow, target, &base_pressure, &gate_cfg)
-                            .total_cycles;
+                    let wo_cycles = perf::simulate_flow_perf_with_pressure(
+                        &wo_flow,
+                        target,
+                        &base_pressure,
+                        &gate_cfg,
+                    )
+                    .total_cycles;
                     if wo_cycles < after_cycles {
                         return Ok(waits_only);
                     }

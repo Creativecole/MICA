@@ -565,7 +565,7 @@ pub(crate) fn analyze_flow_lds_conflicts(f: &Flow, target: Target) -> StaticLdsC
     analyze_flow_lds_conflicts_with_ops(f, target).0
 }
 
-/// Statically analyzes Wave64 LDS bank conflicts, returning per-instruction conflicted phases.
+/// Statically analyzes Wave64 LDS bank conflicts, returning per-instruction excess arbitration cycles.
 pub(crate) fn analyze_flow_lds_conflicts_with_ops(
     f: &Flow,
     target: Target,
@@ -577,45 +577,64 @@ pub(crate) fn analyze_flow_lds_conflicts_with_ops(
     };
     let n = f.instrs.len();
     let mut per_op = vec![0usize; n];
-    if n == 0 {
+    if !f
+        .instrs
+        .iter()
+        .any(|ins| classify_ds_access(&ins.mnemonic).is_some())
+    {
         return (report, per_op);
     }
 
-    // Propagate abstract register states over the CFG (bounded iterations for fast termination).
-    let mut in_states: Vec<Option<RegState>> = vec![None; n];
-    in_states[0] = Some(RegState::entry());
-    let mut out_states: Vec<Option<RegState>> = vec![None; n];
-
-    for _iter in 0..MAX_CFG_ITERS {
-        let mut changed = false;
-        for i in 0..n {
-            if !f.reachable[i] {
+    // A Wave64 register state is about 92 KiB. Keep it only at joins and
+    // block entries, and snapshot DS addresses before overwriting their operands.
+    let cfg = f.block_cfg();
+    let mut entries = vec![None; cfg.blocks.len()];
+    let mut dirty = vec![false; cfg.blocks.len()];
+    let mut addresses = vec![None; n];
+    entries[0] = Some(RegState::entry());
+    dirty[0] = true;
+    for _ in 0..MAX_CFG_ITERS {
+        for &bid in &cfg.rpo {
+            if !std::mem::take(&mut dirty[bid]) {
                 continue;
             }
-            let Some(mut st) = in_states[i].clone() else {
-                continue;
-            };
-            step_state(&mut st, &f.instrs[i]);
-            if out_states[i].as_ref() != Some(&st) {
-                out_states[i] = Some(st.clone());
-                changed = true;
+            let block = &cfg.blocks[bid];
+            let mut state = entries[bid].as_ref().unwrap().clone();
+            for (slot, ins) in addresses[block.start..block.end]
+                .iter_mut()
+                .zip(&f.instrs[block.start..block.end])
+            {
+                if let Some(spec) = classify_ds_access(&ins.mnemonic) {
+                    *slot = ins
+                        .operands
+                        .get(spec.addr_operand)
+                        .and_then(|op| state.read_op(op).offsets().copied())
+                        .map(Box::new);
+                }
+                step_state(&mut state, ins);
             }
-            for &succ in &f.succs[i] {
-                match &mut in_states[succ] {
-                    None => {
-                        in_states[succ] = Some(st.clone());
-                        changed = true;
-                    }
-                    Some(existing) => {
-                        if existing.join_from(&st) {
-                            changed = true;
-                        }
-                    }
+            for &succ in &block.succs {
+                if let Some(existing) = &mut entries[succ] {
+                    dirty[succ] |= existing.join_from(&state);
+                } else {
+                    entries[succ] = Some(state.clone());
+                    dirty[succ] = true;
                 }
             }
         }
-        if !changed {
+        if !dirty.contains(&true) {
             break;
+        }
+    }
+    // Never report a provisional address from an unconverged loop or its exits.
+    let mut pending: Vec<_> = cfg.rpo.iter().copied().filter(|&b| dirty[b]).collect();
+    while let Some(bid) = pending.pop() {
+        let block = &cfg.blocks[bid];
+        addresses[block.start..block.end].fill(None);
+        for &succ in &block.succs {
+            if !std::mem::replace(&mut dirty[succ], true) {
+                pending.push(succ);
+            }
         }
     }
 
@@ -627,16 +646,7 @@ pub(crate) fn analyze_flow_lds_conflicts_with_ops(
             continue;
         };
         report.total_ds_ops += 1;
-        let Some(st) = &in_states[i] else {
-            report.unanalyzed_ds_ops += 1;
-            continue;
-        };
-        let Some(addr_op) = ins.operands.get(spec.addr_operand) else {
-            report.unanalyzed_ds_ops += 1;
-            continue;
-        };
-        let addr_val = st.read_op(addr_op);
-        let Some(base_offsets) = addr_val.offsets() else {
+        let Some(base_offsets) = addresses[i].as_deref() else {
             report.unanalyzed_ds_ops += 1;
             continue;
         };
@@ -658,7 +668,7 @@ pub(crate) fn analyze_flow_lds_conflicts_with_ops(
             for way in geometry.phases(&addrs, u64::MAX) {
                 op_max_way = op_max_way.max(way);
                 op_conflicted += usize::from(way > 1);
-                report.excess_cycles += way.saturating_sub(1);
+                per_op[i] += way.saturating_sub(1);
             }
         }
 
@@ -666,7 +676,7 @@ pub(crate) fn analyze_flow_lds_conflicts_with_ops(
             report.max_way_conflict = op_max_way;
         }
         report.total_conflicted_phases += op_conflicted;
-        per_op[i] = op_conflicted;
+        report.excess_cycles += per_op[i];
         if op_max_way > 1 {
             report.conflicted_ops += 1;
         } else {
@@ -771,6 +781,24 @@ mod tests {
         assert_eq!(rep.analyzed_ds_ops, 1);
         assert_eq!(rep.max_way_conflict, 1);
         assert_eq!(rep.conflict_free_ops, 1);
+    }
+
+    #[test]
+    fn loop_backedge_invalidates_provisional_lane_offsets() {
+        let asm = r#"
+            v_lshlrev_b32 v1, 3, v0
+            ds_read_b32 v4, v1
+            .Lloop:
+            ds_read_b32 v3, v1
+            v_lshlrev_b32 v1, 2, v0
+            s_cbranch_scc1 .Lloop
+            s_endpgm
+        "#;
+        let (report, per_op) =
+            analyze_flow_lds_conflicts_with_ops(&flow(asm).unwrap(), Target::Gfx942);
+        assert_eq!(report.unanalyzed_ds_ops, 1);
+        assert_eq!(report.excess_cycles, 2);
+        assert_eq!(&per_op[1..=2], &[2, 0]);
     }
 
     #[test]

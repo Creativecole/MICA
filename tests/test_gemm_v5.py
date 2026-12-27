@@ -453,3 +453,22 @@ def test_gemm_v5_bf16_epilogue_batches_bpermute_and_hoists_activation_consts():
     saveexec_count = ck.asm.count("s_and_saveexec_b64")
     assert saveexec_count == cfg.m_sub * 4, f"expected {cfg.m_sub * 4} row EXEC masks, got {saveexec_count}"
     assert ck.asm.count("0x3d372713") + ck.asm.count("1027024659") <= 1
+
+
+def test_dispatch_score_does_not_charge_lds_conflicts_twice(monkeypatch):
+    import mica.autotune as tuner
+
+    shape = [(32, 4096, 256)]
+    baseline = build_gemm_dispatch_table(shape, optimize=False)
+    assert baseline["shapes"]
+
+    def high_conflict(image):
+        report = analyze_binary(image)
+        report["metrics"]["lds_conflicts"]["max_way_conflict"] = 32
+        return report
+
+    monkeypatch.setattr(tuner, "analyze_binary", high_conflict)
+    changed = build_gemm_dispatch_table(shape, optimize=False)
+    key = "32x4096x256"
+    assert changed["shapes"][key]["lds_max_way_conflict"] == 32
+    assert changed["shapes"][key]["score"] == baseline["shapes"][key]["score"]

@@ -554,18 +554,6 @@ pub(crate) fn simulate_flow_perf_with_pressure(
     )
 }
 
-/// Fast cycle-model simulation reusing caller-supplied per-op LDS conflict extras (skipping
-/// redundant LDS conflict re-analysis inside rewrite gating loops).
-pub(crate) fn simulate_flow_perf_fast(
-    f: &flow::Flow,
-    target: Target,
-    pressure: &RegisterPressureReport,
-    cfg: &PerfConfig,
-) -> CycleStallReport {
-    let zeros = vec![0usize; f.instrs.len()];
-    simulate_flow_perf_core(f, target, pressure, cfg, &zeros, 0, None)
-}
-
 fn simulate_flow_perf_core(
     f: &flow::Flow,
     target: Target,
@@ -711,7 +699,7 @@ fn simulate_flow_perf_core(
         issued_this_tick |= 1 << wi;
         rr_next = (wi + 1) % n_waves;
 
-        let lds_extra = (lds_per_op[pc] as u64) * 4;
+        let lds_extra = lds_per_op[pc] as u64;
         if pi.pipe == ExecPipe::Lds {
             lds_pipe_extra = lds_extra;
         }

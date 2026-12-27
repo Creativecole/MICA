@@ -329,3 +329,27 @@ def test_perf_timeline_and_benchmark_timeline_json(tmp_path: Path, target: str) 
         assert summary["target"] == target
         assert summary == saved["perf_sim"][side] == simulate_perf(image)
         assert summary["total_cycles"] == saved["perf_sim"][f"{side}_cycles"]
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_lds_severity_reaches_scoreboard(target):
+    from mica import Args, KernelDef, analyze_binary
+    from mica.roundtrip import simulate_perf_timeline
+
+    cycles = []
+    for shift, expected in [(2, 0), (3, 2), (7, 62)]:
+        def body(b):
+            region = b.alloc_lds("tile", 8192)
+            b.ds_write(b.tid_x << shift, b.tid_x, region, bytes_width=4)
+            b.wait_queue("lgkmcnt", 0)
+            b.endpgm()
+
+        kernel = mica_compile(KernelDef("lds_cost", Args(), body, wgsize=64, target=target))
+        image = kernel.emit_co()
+        trace = simulate_perf_timeline(image, waves=1)
+        assert trace["summary"] == simulate_perf(image, waves=1)
+        assert analyze_binary(image)["metrics"]["lds_conflicts"]["excess_cycles"] == expected
+        assert kernel.emulate(grid=(1, 1, 1), args=())["lds"]["excess_cycles"] == expected
+        assert sum(row["lds_conflict_cycles"] for row in trace["issues"]) == expected
+        cycles.append(trace["summary"]["total_cycles"])
+    assert cycles[0] < cycles[1] < cycles[2]

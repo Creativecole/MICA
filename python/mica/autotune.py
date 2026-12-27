@@ -438,14 +438,14 @@ def build_gemm_dispatch_table(
                         entry_info["reduce_kernel"] = reduce_name
                     cache[ckey] = entry_info
                 info = cache[ckey]
-                # Cycle-model score: CU utilization * simulated tile throughput / conflict & split-K overhead.
+                # Cycle-model score: CU utilization * simulated tile throughput / split-K overhead.
                 total_wgs = grid[0] * grid[1] * grid[2]
                 cu_util = min(total_wgs, cus * info["waves_per_simd"]) / cus
                 tile_flops = 2.0 * cfg.tile_m * cfg.tile_n * cfg.tile_k
                 sim_cyc = max(1, int(info["sim_total_cycles"]))
-                conflict_penalty = 1.0 / max(1, info["lds_max_way_conflict"])
+                # Simulated issue and wait times already include LDS arbitration.
                 split_penalty = 1.0 if sk == 1 else (0.90 if sk == 2 else 0.80)
-                score = cu_util * (tile_flops / sim_cyc) * conflict_penalty * split_penalty
+                score = cu_util * (tile_flops / sim_cyc) * split_penalty
                 if score > best_score:
                     best_score = score
                     best_entry = {**info, "grid": list(grid), "score": round(score, 4)}
