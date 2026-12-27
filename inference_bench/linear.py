@@ -26,6 +26,7 @@ _V5_CONFIGS = {
 
 BUILDERS = {
     "decode": build_decode_gemv,
+    "decode_bf16": lambda **kw: build_decode_gemv(dtype="bf16", **kw),
     "v1": build_gemm_v1_naive,
     "v2": build_gemm_v2_lds_mfma,
     "v3": build_gemm_v3_swizzle_db,
@@ -57,6 +58,8 @@ def _check_contract(x: Tensor, w: Tensor, kind: str) -> None:
             raise ValueError("v5_fp8 requires E4M3 inputs")
     elif kind not in ("auto", *BUILDERS) or x.dtype not in (torch.float32, torch.bfloat16):
         raise ValueError("expected a known kernel and FP32 or BF16 tensors")
+    elif kind == "decode_bf16" and x.dtype != torch.bfloat16:
+        raise ValueError("decode_bf16 requires BF16 inputs")
     elif kind not in ("auto", "decode", "v1") and x.dtype != torch.bfloat16:
         raise ValueError("MFMA kernels require BF16 inputs")
     torch._check(x.shape[1] == w.shape[1], lambda: "expected nonempty [M,K] and [N,K]")
@@ -70,17 +73,23 @@ def select(x, w, kind):
         raise ValueError("expected nonempty [M,K] and [N,K]")
     _check_contract(x, w, kind)
     if kind == "auto":
-        if x.dtype == torch.float32:
-            kind = "decode" if x.shape[0] <= 16 else "v1"
+        if x.shape[0] <= 16:
+            kind = "decode"
+        elif x.dtype == torch.float32:
+            kind = "v1"
         else:
-            kind = "decode" if x.shape[0] <= 16 else "v2" if x.shape[0] <= 64 else "v3"
-    return kind
+            kind = "v2" if x.shape[0] <= 64 else "v3"
+    return "decode_bf16" if kind == "decode" and x.dtype == torch.bfloat16 else kind
 
 
 def prepare(x, w, kind):
     m, k = x.shape
     n = w.shape[0]
-    if kind in ("decode", "v1"):
+    if kind == "decode_bf16":
+        grid = decode_grid(m, n, k, dtype="bf16")
+        scalars = (n, k * 2)
+        a, b = x.resolve_neg(), w.resolve_neg()
+    elif kind in ("decode", "v1"):
         grid = (decode_grid if kind == "decode" else gemm_grid)(m, n, k)
         scalars = (n, k * 4) if kind == "decode" else (m, n, k, k * 4, n * 4)
         a, b = x.float(), (w if kind == "decode" else w.T).float()
@@ -113,7 +122,7 @@ def prepare(x, w, kind):
 
 @torch.library.custom_op("mica::linear", mutates_args=(), device_types=("cpu", "cuda"))
 def linear(x: Tensor, w: Tensor, kind: str = "auto") -> Tensor:
-    """Return FP32 x @ w.T. BF16 inputs are promoted for the FP32 decode kernel."""
+    """Return FP32 x @ w.T. Decode reads BF16 inputs directly and accumulates in FP32."""
     kind = select(x, w, kind)
     grid, tensors, scalars = prepare(x, w, kind)
     out = tensors[-1]
@@ -129,8 +138,16 @@ def linear(x: Tensor, w: Tensor, kind: str = "auto") -> Tensor:
             stream = torch.cuda.current_stream()
             module(kind, arch, x.device).launch(grid, pack_kernargs(specs, values), stream=stream.cuda_stream)
     else:
+        import numpy as np
+
         image, name, _, _ = binary(kind, _FP8_TARGETS.get(x.dtype, "gfx942"))
         arrays = [t.view(torch.int16).numpy() if t.dtype == torch.bfloat16 else t.numpy() for t in tensors]
+        # The emulator cannot map partially overlapping views. Copy the
+        # smaller read-only input when a batch is a slice of its own weights.
+        a, b = arrays[:2]
+        if np.shares_memory(a, b) and (a.ctypes.data, a.nbytes) != (b.ctypes.data, b.nbytes):
+            i = 0 if a.nbytes <= b.nbytes else 1
+            arrays[i] = arrays[i].copy()
         emulate_co(image, symbol=name, grid=grid, args=(*arrays, *scalars))
     return out[: x.shape[0], : w.shape[0]].contiguous()
 

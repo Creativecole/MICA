@@ -288,3 +288,33 @@ def test_mxfp4_projection():
         mxfp4_linear(x, w, sx[:, :-1], sw)
     with pytest.raises(ValueError, match="128"):
         mxfp4_linear(x[:, :-1], w[:, :-1], sx, sw)
+
+
+@pytest.mark.parametrize("m", [1, 16])
+def test_bf16_decode_keeps_weight_storage_and_handles_strided_inputs(m):
+    from inference_bench.linear import linear, prepare, select
+
+    x = torch.randn(m, 259, dtype=torch.bfloat16)
+    w = torch.randn(5, 259, dtype=torch.bfloat16)
+    for kind in ("auto", "decode"):
+        selected = select(x, w, kind)
+        assert selected == "decode_bf16"
+        grid, (a, b, out), args = prepare(x, w, selected)
+        assert grid == (5, m, 1) and args == (5, 518)
+        assert a.data_ptr() == x.data_ptr() and b.data_ptr() == w.data_ptr()
+        assert out.dtype == torch.float32
+        for step in (1, 2):
+            xx, ww = x[:, ::step], w[:, ::step]
+            torch.testing.assert_close(linear(xx, ww, kind), linear(xx.float(), ww.float(), "decode"),
+                                       rtol=0, atol=0)
+
+
+def test_decode_bf16_overlapping_rows_and_logical_negation():
+    from inference_bench.linear import linear
+
+    w = torch.randn(5, 17, dtype=torch.bfloat16)
+    for x in (w[1:3], w, torch._neg_view(w[:1])):
+        expected = linear(x.float(), w.float(), "decode")
+        torch.testing.assert_close(linear(x, w), expected, rtol=0, atol=0)
+    with pytest.raises(ValueError, match="decode_bf16 requires BF16"):
+        linear(w.float(), w.float(), "decode_bf16")

@@ -1,4 +1,4 @@
-"""Contiguous FP32 decode projection Y[M,N] = X[M,K] @ W[N,K].T."""
+"""Contiguous FP32 or BF16 decode projection Y[M,N] = X[M,K] @ W[N,K].T."""
 
 from __future__ import annotations
 
@@ -12,20 +12,33 @@ def _check_schedule(wgsize: int, unroll: int) -> None:
         raise ValueError("unroll must be in [1, 8]")
 
 
-def decode_grid(m: int, n: int, k: int, *, wgsize: int = 256, unroll: int = 4) -> tuple[int, int, int]:
+def _input_bytes(dtype: str) -> int:
+    if dtype not in ("fp32", "bf16"):
+        raise ValueError("decode dtype must be fp32 or bf16")
+    return 2 if dtype == "bf16" else 4
+
+
+def decode_grid(
+    m: int, n: int, k: int, *, wgsize: int = 256, unroll: int = 4, dtype: str = "fp32",
+) -> tuple[int, int, int]:
     """Validate grid and 32-bit row offsets, including inactive lanes in the last iteration."""
     _check_schedule(wgsize, unroll)
     step = wgsize * unroll
-    if not 1 <= m <= 65535 or not 0 < n < 1 << 30 or not 0 < k < 1 << 30:
+    width = _input_bytes(dtype)
+    if not 1 <= m <= 65535 or not 0 < n < 1 << 30 or not 0 < k * width < 1 << 32:
         raise ValueError("require positive dimensions, M <= 65535 and rows smaller than 4 GiB")
-    if cdiv(k, step) * step > 1 << 30 or n * wgsize >= 1 << 32:
+    if cdiv(k, step) * step * width > 1 << 32 or n * wgsize >= 1 << 32:
         raise ValueError("padded row offsets or grid X thread count exceed 32 bits")
     return n, m, 1
 
 
-def build_decode_gemv(*, target: str = "gfx942", wgsize: int = 256, unroll: int = 4, eager_wait: bool = False) -> KernelDef:
-    """One workgroup per output. Pass n=N and row_bytes=4*K with decode_grid."""
+def build_decode_gemv(
+    *, target: str = "gfx942", wgsize: int = 256, unroll: int = 4,
+    eager_wait: bool = False, dtype: str = "fp32",
+) -> KernelDef:
+    """One workgroup per output. Pass n=N and row_bytes=K times the input element size."""
     _check_schedule(wgsize, unroll)
+    width = _input_bytes(dtype)
     args = Args(x="ptr", w="ptr", y="ptr", n="u32", row_bytes="u32")
 
     def body(b: Builder) -> None:
@@ -57,29 +70,40 @@ def build_decode_gemv(*, target: str = "gfx942", wgsize: int = 256, unroll: int 
 
         slot, addr, acc = b.v("slot"), b.v("addr"), b.v("acc")
         b.emit("v_lshlrev_b32", dsts=[slot], srcs=[2, b.tid_x])
-        b.emit("v_mov_b32", dsts=[addr], srcs=[slot])
+        if width == 2:
+            b.emit("v_lshlrev_b32", dsts=[addr], srcs=[1, b.tid_x])
+        else:
+            b.emit("v_mov_b32", dsts=[addr], srcs=[slot])
         b.emit("v_mov_b32", dsts=[acc], srcs=[0])
         left = b.s("left")
         b.emit("s_sub_u32", dsts=[left], srcs=[stride, 1])
         loop = b.label(".L_stream_k")
-        # Adjacent lanes read adjacent FP32s. Single-dword loads let the row
-        # descriptor zero-fill the final partial wave without touching the next row.
+        # One element per lane preserves the FP32 reduction order and lets the
+        # descriptor suppress the tail even when a BF16 row ends on a halfword.
         pairs = []
         for i in range(unroll):
             vx, vw = b.v(f"x{i}"), b.v(f"w{i}")
-            b.buffer_load(vx, addr, rx)
-            b.buffer_load(vw, addr, rw, nt=True)
-            b.emit("v_add_u32", dsts=[addr], srcs=[wgsize * 4, addr])
+            if width == 2:
+                b.emit("buffer_load_ushort", dsts=[vx], srcs=[addr, rx, 0], mods=[{"Flag": "offen"}])
+                b.emit("buffer_load_ushort", dsts=[vw], srcs=[addr, rw, 0],
+                       mods=[{"Flag": "offen"}, {"Flag": "nt"}])
+            else:
+                b.buffer_load(vx, addr, rx)
+                b.buffer_load(vw, addr, rw, nt=True)
+            b.emit("v_add_u32", dsts=[addr], srcs=[wgsize * width, addr])
             pairs.append((vx, vw))
         if eager_wait:
             b.wait(*(v for pair in pairs for v in pair))
         for i, (vx, vw) in enumerate(pairs):
             if not eager_wait:
                 b.wait(vx, vw)
+            if width == 2:
+                for v in (vx, vw):
+                    b.emit("v_lshlrev_b32", dsts=[v], srcs=[16, v])
             prod = b.v(f"prod{i}")
             b.emit("v_mul_f32", dsts=[prod], srcs=[vx, vw])
             b.emit("v_add_f32", dsts=[acc], srcs=[acc, prod])
-        b.emit("s_sub_u32", dsts=[left], srcs=[left, wgsize * unroll * 4])
+        b.emit("s_sub_u32", dsts=[left], srcs=[left, wgsize * unroll * width])
         b.emit("s_cbranch_scc0", srcs=[loop])
 
         # Gather from lane XOR distance. DS addresses select a lane by bits 7:2.
@@ -111,5 +135,6 @@ def build_decode_gemv(*, target: str = "gfx942", wgsize: int = 256, unroll: int 
         b.wait_queue("vmcnt", 0)
         b.endpgm()
 
-    return KernelDef("decode_gemv_stream", args, body, wgsize=wgsize, target=target,
+    name = "decode_gemv_stream_bf16" if width == 2 else "decode_gemv_stream"
+    return KernelDef(name, args, body, wgsize=wgsize, target=target,
                      workgroup_ids=(True, True, False))

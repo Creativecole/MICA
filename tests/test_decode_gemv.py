@@ -193,3 +193,41 @@ def test_compiled_dots(target, wgsize, unroll, k):
         addr, result = _simulate(asm, args, rows, wgsize, gx, gy)
         assert addr == pointers[2] + (gy*n + gx)*4
         assert result == x @ w
+
+
+def test_bf16_row_bounds():
+    assert gemv.decode_grid(1, 1, (1 << 31) - 1, dtype="bf16") == (1, 1, 1)
+    with pytest.raises(ValueError):
+        gemv.decode_grid(1, 1, 1 << 31, dtype="bf16")
+    with pytest.raises(ValueError):
+        gemv.decode_grid(1, 1, (1 << 31) - 1, dtype="bf16", wgsize=192, unroll=3)
+    with pytest.raises(ValueError, match="dtype"):
+        gemv.build_decode_gemv(dtype="fp16")
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+@pytest.mark.parametrize("wg,unroll", [(64, 1), (256, 4)])
+def test_native_bf16_decode_matches_promoted_fp32(target, wg, unroll):
+    from mica import optimize_binary, roundtrip_co, verify_equivalence
+    from mica.emu import bf16_bits, emulate_co
+
+    opts = dict(wgsize=wg, unroll=unroll)
+    fp = compile(gemv.build_decode_gemv(target=target, **opts))
+    bf = compile(gemv.build_decode_gemv(target=target, dtype="bf16", **opts))
+    assert bf.asm.count("buffer_load_ushort") == 2 * unroll
+    image = bf.emit_co()
+    assert roundtrip_co(image, target=target).rebuilt == image
+    rewritten = optimize_binary(image).rebuilt
+    assert verify_equivalence(image, rewritten)["verified"]
+    rng = np.random.default_rng(5)
+    for k in (1, wg * unroll - 1, wg * unroll, wg * unroll + 3):
+        x, w = [bf16_bits(rng.normal(size=(r, k)).astype(np.float32)) for r in (2, 3)]
+        a, b = [(v.astype(np.uint32) << 16).view(np.float32) for v in (x, w)]
+        grid = gemv.decode_grid(2, 3, k, dtype="bf16", **opts)
+        ref = np.full(10, -99999, dtype=np.float32)
+        fp.emulate(grid=grid, args=(a, b, ref, 3, k * 4))
+        for co in (image, rewritten):
+            out = np.full_like(ref, -99999)
+            emulate_co(co, symbol=bf.name, grid=grid, args=(x, w, out, 3, k * 2), check_async=True)
+            np.testing.assert_array_equal(out.view(np.uint32), ref.view(np.uint32))
+            assert (out[6:] == -99999).all()

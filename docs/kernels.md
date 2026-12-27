@@ -103,18 +103,21 @@ Prologue fills the first 32 KiB buffer. Steady state issues 32 DMA ops to the al
 
 ### `decode_gemv_stream` ([`kernels/decode_gemv.py`](../kernels/decode_gemv.py))
 
-Computes `Y = X @ W.T` for contiguous FP32 `X[M,K]`, `W[N,K]`, `Y[M,N]`, one workgroup per output element. Grid X selects the weight row; grid Y selects the batch row.
+Computes `Y = X @ W.T` for contiguous `X[M,K]` and `W[N,K]` with matching FP32 or BF16 inputs. Each workgroup accumulates one FP32 output. Grid X selects the weight row and grid Y selects the batch row.
 
 ```python
 from kernels.decode_gemv import build_decode_gemv, decode_grid
 from mica import compile
 
 m, n, k = 4, 19, 259
-grid = decode_grid(m, n, k)  # (19, 4, 1)
-kernel = compile(build_decode_gemv(target="gfx942"))
+grid = decode_grid(m, n, k, dtype="bf16")  # (19, 4, 1)
+kernel = compile(build_decode_gemv(target="gfx942", dtype="bf16"))
+assert kernel.name == "decode_gemv_stream_bf16"
 ```
 
-Argument order is `x, w, y, n, row_bytes` with `row_bytes=4*K` (replacing the older `k_chunks` argument). Pass the same `wgsize` and `unroll` to `decode_grid` and the builder. Row starts use 64-bit pointer arithmetic; six XOR gather steps reduce each wave, multi-wave groups combine through LDS in a fixed order, and a 4-byte descriptor restricts the store to thread zero. [`tests/test_decode_gemv.py`](../tests/test_decode_gemv.py) checks load coverage, address carry, and unique output stores.
+Pass `x, w, y, n, row_bytes` in that order. Use `row_bytes=4*K` for the default FP32 kernel or `2*K` for BF16. Match `dtype`, `wgsize` and `unroll` between `decode_grid` and the builder. Each BF16 load reads one halfword and shifts its bits into an FP32 register. Odd K needs no padding.
+
+Row starts use 64-bit pointer arithmetic. Six XOR gather steps reduce each wave, then multi-wave groups combine through LDS in a fixed order. A 4-byte descriptor restricts the store to thread zero. [`tests/test_decode_gemv.py`](../tests/test_decode_gemv.py) checks address carry, unique output stores and bitwise agreement with FP32 decode on promoted BF16 inputs.
 
 ### Additional GEMM & LLM Kernels
 
@@ -216,7 +219,9 @@ w = torch.ones((17, 39), dtype=torch.bfloat16)
 y = linear(x, w)
 ```
 
-Importing `inference_bench.linear` registers `torch.ops.mica.linear`, and importing `inference_bench.ops` also registers `torch.ops.mica.flash_attention`, `torch.ops.mica.rmsnorm`, and `torch.ops.mica.swiglu` with `register_fake` support for zero-graph-break `torch.compile(..., fullgraph=True)`. All inputs must be inference tensors (`requires_grad=False`) on the same device with matching dtypes. CPU runs the `gfx942` emulator; ROCm uses the current stream. Output is FP32. Unbenchmarked auto dispatch in `linear` picks FP32 decode for `M <= 16`, BF16 v2 through `64`, and BF16 v3 above `64`. Decode promotes BF16 to FP32; larger FP32 inputs require explicit `"decode"` or `"v1"`. MFMA paths zero-pad inputs and crop outputs.
+Importing `inference_bench.linear` registers `torch.ops.mica.linear`, and importing `inference_bench.ops` also registers `torch.ops.mica.flash_attention`, `torch.ops.mica.rmsnorm`, and `torch.ops.mica.swiglu` with `register_fake` support for `torch.compile(..., fullgraph=True)`. All inputs must be inference tensors (`requires_grad=False`) on the same device with matching dtypes. CPU runs the `gfx942` emulator for FP32 and BF16. ROCm uses the current stream. Output is FP32.
+
+For `M <= 16`, `linear` selects decode in the input dtype. Explicit `"decode"` uses the same rule at any M. Contiguous BF16 weights stay in their original storage. For larger batches, auto dispatch selects v1 for FP32, v2 for BF16 through 64 rows and v3 for BF16 above 64 rows. MFMA paths zero-pad inputs and crop outputs. These thresholds have no hardware timing data yet.
 
 On seed 7 (`gfx942` CPU model), `gemm_v3` plain and XOR at 128×128×256 matched NumPy with conflicted LDS phases dropping from 2,560/3,584 to 0/3,584.
 
