@@ -39,9 +39,9 @@ fn launch(
         .ok_or("missing descriptor bytes")?;
     let wg = field(meta, ".max_flat_workgroup_size")?;
     let size = field(meta, ".kernarg_segment_size")?;
-    // Some V4 assembly objects leave KERNARG_SIZE zero. The metadata
-    // still has to describe each argument and exactly fill the segment.
-    let metadata_size = abi == 4 && kd[8..12] == [0; 4] && size != 0;
+    // Some COV4 (EI_ABIVERSION=2) and COV6 (EI_ABIVERSION=4) assembly objects leave
+    // KERNARG_SIZE zero in the KD; metadata still describes every argument and fills the segment.
+    let metadata_size = matches!(abi, 2 | 4) && kd[8..12] == [0; 4] && size != 0;
     let rsrc1 = u32::from_le_bytes(kd[48..52].try_into().unwrap());
     let rsrc2 = u32::from_le_bytes(kd[52..56].try_into().unwrap());
     let props = u16::from_le_bytes(kd[56..58].try_into().unwrap());
@@ -84,8 +84,8 @@ fn launch(
         return Err("missing kernel arguments".into());
     };
     let is_pad = |spec: &MpValue| -> bool {
-        // Native MICA arguments may use the same suffix as V4 padding slots.
-        if abi != 4 {
+        // Native MICA COV5 (EI_ABIVERSION=3) arguments may use the same suffix as external pad slots.
+        if !matches!(abi, 2 | 4) {
             return false;
         }
         let kind = spec.get(".value_kind").and_then(MpValue::as_str);

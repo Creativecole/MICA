@@ -33,22 +33,44 @@ def test_native_elf_load_layout(target):
     assert image[7:9] == bytes([64, 3])
     start, = struct.unpack_from("<Q", image, 32)
     size, count = struct.unpack_from("<HH", image, 54)
-    assert start == 64 and size == 56 and count == 2
-    segments = {kind: fields for kind, *fields in struct.iter_unpack(
-        "<IIQQQQQQ", image[start:start + size * count]
-    )}
-    flags, offset, address, _, filesz, memsz, align = segments[1]
-    assert flags == 5 and filesz == memsz and offset + filesz <= len(image)
-    assert address % align == offset % align
+    assert start == 64 and size == 56 and count == 6
+    phdrs = list(struct.iter_unpack("<IIQQQQQQ", image[start:start + size * count]))
+    loads = [p for p in phdrs if p[0] == 1]
+    assert [p[1] for p in loads] == [4, 5, 6]  # PF_R, PF_R|PF_X, PF_R|PF_W
+    for _, _, offset, address, _, filesz, memsz, align in loads:
+        assert filesz == memsz and offset + filesz <= len(image)
+        assert address % align == offset % align
     sec = sections(image)
-    for name in (".text", ".rodata", ".note"):
+    for name in (".note", ".dynsym", ".hash", ".dynstr", ".rodata", ".text", ".dynamic"):
+        assert name in sec
+    # R segment covers .note, .dynsym, .hash, .dynstr, .rodata
+    ro_off, ro_addr, ro_sz = loads[0][2], loads[0][3], loads[0][5]
+    for name in (".note", ".dynsym", ".hash", ".dynstr", ".rodata"):
         addr, off, body = sec[name]
-        assert addr - address == off - offset
-        assert offset <= off < off + len(body) <= offset + filesz
-    assert segments[4][1] == sec[".note"][1]
-    assert segments[4][4] == len(sec[".note"][2])
+        assert addr - ro_addr == off - ro_off
+        assert ro_off <= off < off + len(body) <= ro_off + ro_sz
+    # RX segment covers .text plus 256-byte s_code_end SQC prefetch guard
+    rx_off, rx_addr, rx_sz = loads[1][2], loads[1][3], loads[1][5]
+    t_addr, t_off, t_body = sec[".text"]
+    assert t_off == rx_off and t_addr == rx_addr
+    assert rx_sz == len(t_body) + 256
+    assert image[t_off + len(t_body):t_off + rx_sz] == bytes.fromhex("00009fbf") * 64
+    # RW segment & PT_DYNAMIC cover .dynamic
+    rw_off, rw_sz = loads[2][2], loads[2][5]
+    dyn_phdr = next(p for p in phdrs if p[0] == 2)
+    assert dyn_phdr[2] == rw_off == sec[".dynamic"][1]
+    assert dyn_phdr[5] == rw_sz == len(sec[".dynamic"][2])
+    # PT_NOTE covers .note
+    note_phdr = next(p for p in phdrs if p[0] == 4)
+    assert note_phdr[2] == sec[".note"][1]
+    assert note_phdr[5] == len(sec[".note"][2])
+    # Kernel function symbol has STV_PROTECTED (3) in .dynsym
+    _, dynsym_off, _ = sec[".dynsym"]
+    _, _, st_other, _, _, _ = struct.unpack_from("<IBBHQQ", image, dynsym_off + 24)
+    assert st_other == 3
     addr, _, descriptor = sec[".rodata"]
     assert struct.unpack_from("<I", descriptor, 8)[0] == kernel.manifest["kernarg_bytes"] == 32
+    assert struct.unpack_from("<q", descriptor, 16)[0] > 0
     assert addr + struct.unpack_from("<q", descriptor, 16)[0] == sec[".text"][0]
     assert kernel.emit_co() == image
 

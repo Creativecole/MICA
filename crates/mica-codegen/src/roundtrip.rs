@@ -161,7 +161,10 @@ pub fn instruction_coverage(
         let [AsmItem::Instruction(ins)] = items.as_slice() else {
             continue;
         };
-        let rel = if mnemonic == "s_branch" || mnemonic.starts_with("s_cbranch_") {
+        let rel = if mnemonic == "s_branch"
+            || mnemonic.starts_with("s_cbranch_")
+            || mnemonic == "s_call_b64"
+        {
             let Some(dest) = word
                 .text
                 .split_whitespace()
@@ -198,7 +201,8 @@ pub fn compact_waits(image: &[u8]) -> Result<Vec<u8>, String> {
     let original = roundtrip_co(image, None)?;
     let mut body = String::new();
     let mut run = vec![];
-    let mut ended = false;
+    let mut saw_endpgm = false;
+    let mut trailing_pad = false;
     let flush = |run: &mut Vec<Instr>, body: &mut String| {
         if let Some(wait) = mica_passes::waitcnt::fold_waits(run) {
             writeln!(body, "{}", wait.render(&[])).unwrap();
@@ -209,14 +213,18 @@ pub fn compact_waits(image: &[u8]) -> Result<Vec<u8>, String> {
         match item {
             AsmItem::Directive { .. } => continue,
             AsmItem::Label { name, .. } => {
+                if trailing_pad {
+                    return Err(format!("unsupported label after s_code_end at {name}"));
+                }
                 flush(&mut run, &mut body);
                 writeln!(body, "{name}:").unwrap();
             }
             AsmItem::Instruction(ins) => {
-                if ins.mnemonic == "s_code_end" && ended {
+                if ins.mnemonic == "s_code_end" && saw_endpgm {
+                    trailing_pad = true;
                     continue;
                 }
-                if ended
+                if trailing_pad
                     || ins.mnemonic.contains("pc_")
                     || ins.mnemonic.starts_with("s_call")
                     || ins.mnemonic.starts_with("s_rfe")
@@ -238,12 +246,14 @@ pub fn compact_waits(image: &[u8]) -> Result<Vec<u8>, String> {
                     continue;
                 }
                 flush(&mut run, &mut body);
-                ended = ins.mnemonic == "s_endpgm";
+                if ins.mnemonic == "s_endpgm" {
+                    saw_endpgm = true;
+                }
                 writeln!(body, "{}", ins.text).unwrap();
             }
         }
     }
-    if !ended {
+    if !saw_endpgm {
         return Err("expected terminal s_endpgm".into());
     }
     let mut code = assemble_text_body_for_target(&body, original.target)?;

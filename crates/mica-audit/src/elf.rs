@@ -221,12 +221,43 @@ pub(crate) fn enclosing_text<'a>(image: &'a [u8], k: &KernelEntry) -> Option<(&'
     (code.get(start..start.checked_add(k.code_size)?)? == k.code_bytes).then_some((code, start))
 }
 
+fn scan_amdgpu_metadata_notes(data: &[u8]) -> Option<MpValue> {
+    let mut at = 0usize;
+    while at.checked_add(12).is_some_and(|e| e <= data.len()) {
+        let namesz = r_u32(data, at).ok()? as usize;
+        let descsz = r_u32(data, at + 4).ok()? as usize;
+        let ntype = r_u32(data, at + 8).ok()?;
+        let name_start = at + 12;
+        let name_end = name_start.checked_add(namesz)?;
+        let desc_start = align4_checked(name_end)?;
+        let desc_end = desc_start.checked_add(descsz)?;
+        let next = align4_checked(desc_end)?;
+        if desc_end > data.len() {
+            break;
+        }
+        if ntype == NT_AMDGPU_METADATA {
+            let owner = &data[name_start..name_end];
+            if owner == b"AMDGPU\0" || owner == b"AMDGPU" {
+                let desc = &data[desc_start..desc_end];
+                if let Ok(mp) = decode_msgpack(desc) {
+                    return Some(mp);
+                }
+            }
+        }
+        if next <= at {
+            break;
+        }
+        at = next;
+    }
+    None
+}
+
 /// Parses an ELF64 AMDGPU code object from raw bytes.
 pub fn read_code_object(img: &[u8]) -> Result<CodeObject, ElfError> {
     let (target, e_flags, sections) = section_table(img)?;
     let syms = parse_raw_symbols(img, &sections)?;
 
-    // Parse NT_AMDGPU_METADATA MessagePack notes.
+    // Parse NT_AMDGPU_METADATA MessagePack notes (SHT_NOTE sections, falling back to PT_NOTE).
     let mut metadata: Option<MpValue> = None;
     for sec in &sections {
         if sec.kind != SHT_NOTE {
@@ -235,25 +266,32 @@ pub fn read_code_object(img: &[u8]) -> Result<CodeObject, ElfError> {
         let Some(data) = img.get(sec.offset as usize..(sec.offset + sec.size) as usize) else {
             continue;
         };
-        let mut at = 0usize;
-        while at + 12 <= data.len() {
-            let namesz = r_u32(data, at)? as usize;
-            let descsz = r_u32(data, at + 4)? as usize;
-            let ntype = r_u32(data, at + 8)?;
-            let name_start = at + 12;
-            let desc_start = align4(name_start + namesz);
-            let next = align4(desc_start + descsz);
-            if desc_start + descsz > data.len() {
-                break;
-            }
-            if ntype == NT_AMDGPU_METADATA {
-                let desc = &data[desc_start..desc_start + descsz];
-                if let Ok(mp) = decode_msgpack(desc) {
-                    metadata = Some(mp);
-                    break;
+        if let Some(mp) = scan_amdgpu_metadata_notes(data) {
+            metadata = Some(mp);
+            break;
+        }
+    }
+    if metadata.is_none() {
+        let phoff = r_u64(img, 32)? as usize;
+        let phentsize = usize::from(r_u16(img, 54)?);
+        let phnum = usize::from(r_u16(img, 56)?);
+        if phentsize >= 56 && phoff <= img.len() && phnum <= (img.len() - phoff) / phentsize {
+            for i in 0..phnum {
+                let base = phoff + i * phentsize;
+                if r_u32(img, base)? == 4 {
+                    let p_offset = r_u64(img, base + 8)? as usize;
+                    let p_filesz = r_u64(img, base + 32)? as usize;
+                    if let Some(data) = p_offset
+                        .checked_add(p_filesz)
+                        .and_then(|end| img.get(p_offset..end))
+                    {
+                        if let Some(mp) = scan_amdgpu_metadata_notes(data) {
+                            metadata = Some(mp);
+                            break;
+                        }
+                    }
                 }
             }
-            at = next;
         }
     }
 
@@ -332,10 +370,24 @@ pub fn read_code_object(img: &[u8]) -> Result<CodeObject, ElfError> {
             .unwrap_or(&[])
             .to_vec();
         let descriptor_image = descriptors.get(&s.name).copied();
-        let descriptor = descriptor_image
-            .as_ref()
-            .map(|(_, kd)| decode_kernel_descriptor(kd));
         let meta = kernel_meta.get(&s.name).cloned();
+        let descriptor = descriptor_image.as_ref().map(|(_, kd)| {
+            let mut d = decode_kernel_descriptor(kd);
+            // In CDNA 3/4 KDs, accum_offset is 4-aligned while total_unified is 8-aligned,
+            // so a 0-AGPR kernel with vgprs % 8 in 1..=4 has total_unified - accum_offset == 4.
+            // Refine with MsgPack `.agpr_count` when present to avoid a false 4-AGPR report.
+            if let Some(agpr_meta) = meta
+                .as_ref()
+                .and_then(|m| m.get(".agpr_count"))
+                .and_then(MpValue::as_u64)
+            {
+                if agpr_meta == 0 {
+                    d.agpr_count = 0;
+                    d.vgpr_split = d.allocated_unified_vgprs;
+                }
+            }
+            d
+        });
         kernels.push(KernelEntry {
             name: s.name.clone(),
             vaddr: s.value,
@@ -422,8 +474,8 @@ fn r_u64(b: &[u8], at: usize) -> Result<u64, ElfError> {
     field(b, at).map(u64::from_le_bytes)
 }
 
-const fn align4(n: usize) -> usize {
-    (n + 3) & !3
+fn align4_checked(n: usize) -> Option<usize> {
+    n.checked_add(3).map(|v| v & !3)
 }
 
 /// Verified isolated kernel code slice eligible for in-place binary rewriting.
@@ -440,9 +492,11 @@ pub struct KernelTextSlice {
 }
 
 fn parse_raw_symbols(img: &[u8], sections: &[RawSection]) -> Result<Vec<RawSym>, ElfError> {
+    let has_symtab = sections.iter().any(|s| s.kind == SHT_SYMTAB);
+    let target_kind = if has_symtab { SHT_SYMTAB } else { SHT_DYNSYM };
     let mut syms = Vec::new();
     for sec in sections {
-        if sec.kind == SHT_SYMTAB || sec.kind == SHT_DYNSYM {
+        if sec.kind == target_kind {
             let strtab = sections
                 .get(sec.link as usize)
                 .filter(|s| s.kind == 3)
@@ -597,11 +651,19 @@ pub fn single_entry_text(image: &[u8]) -> Result<(), ElfError> {
     let [k] = obj.kernels.as_slice() else {
         return Err(ElfError("expected one kernel".into()));
     };
-    if !matches!(enclosing_text(image,k),Some((bytes,0)) if bytes.len()==k.code_size)
-        || section_table(image)?
-            .2
-            .iter()
-            .any(|s| matches!(s.kind, 4 | 9) && s.size != 0)
+    let trailing_padding = |tail: &[u8]| {
+        tail.len() % 4 == 0
+            && tail.chunks_exact(4).all(|word| {
+                word == 0xbf9f0000u32.to_le_bytes() || word == 0xbf800000u32.to_le_bytes()
+            })
+    };
+    if !matches!(
+        enclosing_text(image, k),
+        Some((bytes, 0)) if bytes.len() >= k.code_size && trailing_padding(&bytes[k.code_size..])
+    ) || section_table(image)?
+        .2
+        .iter()
+        .any(|s| matches!(s.kind, 4 | 9) && s.size != 0)
     {
         return Err(ElfError(
             "expected one full text symbol without relocations".into(),

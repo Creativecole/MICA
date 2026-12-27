@@ -101,6 +101,11 @@ fn read_value(b: &[u8], pos: &mut usize, depth: usize) -> Result<MpValue, String
             let _ = take(b, pos, len)?;
             Ok(MpValue::Nil)
         }
+        0xC6 => {
+            let len = u32::from_be_bytes(take(b, pos, 4)?.try_into().expect("4")) as usize;
+            let _ = take(b, pos, len)?;
+            Ok(MpValue::Nil)
+        }
         0xCA => {
             let _ = take(b, pos, 4)?;
             Ok(MpValue::Nil)
@@ -226,18 +231,24 @@ fn write_value(val: &MpValue, out: &mut Vec<u8>) {
             } else if b.len() <= 255 {
                 out.push(0xD9);
                 out.push(b.len() as u8);
-            } else {
+            } else if b.len() <= 0xFFFF {
                 out.push(0xDA);
                 out.extend_from_slice(&(b.len() as u16).to_be_bytes());
+            } else {
+                out.push(0xDB);
+                out.extend_from_slice(&(b.len() as u32).to_be_bytes());
             }
             out.extend_from_slice(b);
         }
         MpValue::Array(items) => {
             if items.len() <= 15 {
                 out.push(0x90 | (items.len() as u8));
-            } else {
+            } else if items.len() <= 0xFFFF {
                 out.push(0xDC);
                 out.extend_from_slice(&(items.len() as u16).to_be_bytes());
+            } else {
+                out.push(0xDD);
+                out.extend_from_slice(&(items.len() as u32).to_be_bytes());
             }
             for item in items {
                 write_value(item, out);
@@ -246,9 +257,12 @@ fn write_value(val: &MpValue, out: &mut Vec<u8>) {
         MpValue::Map(map) => {
             if map.len() <= 15 {
                 out.push(0x80 | (map.len() as u8));
-            } else {
+            } else if map.len() <= 0xFFFF {
                 out.push(0xDE);
                 out.extend_from_slice(&(map.len() as u16).to_be_bytes());
+            } else {
+                out.push(0xDF);
+                out.extend_from_slice(&(map.len() as u32).to_be_bytes());
             }
             for (k, v) in map {
                 write_value(&MpValue::Str(k.clone()), out);

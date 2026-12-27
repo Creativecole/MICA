@@ -267,14 +267,20 @@ pub struct Program {
 }
 
 impl Program {
-    /// Total kernarg segment byte size (rounded up to 8 bytes).
+    /// Required alignment in bytes of the kernarg segment (at least 8 bytes).
+    pub fn kernarg_align(&self) -> u32 {
+        self.args.iter().map(|a| a.align).max().unwrap_or(8).max(8)
+    }
+
+    /// Total kernarg segment byte size (rounded up to `kernarg_align()`).
     pub fn kernarg_size(&self) -> u32 {
         let end = self
             .args
             .iter()
-            .map(|a| a.offset + a.size)
+            .map(|a| a.offset.saturating_add(a.size))
             .max()
             .unwrap_or(0);
-        end.div_ceil(8) * 8
+        let align = self.kernarg_align();
+        end.div_ceil(align) * align
     }
 }

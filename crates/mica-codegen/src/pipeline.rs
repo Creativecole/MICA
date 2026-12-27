@@ -10,9 +10,10 @@
 //! 7. Verify rendered assembly with the independent assembly wait verifier (`verify_asm_waits`).
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::time::Instant;
 
-use mica_audit::{audit_asm, InstructionMix};
+use mica_audit::{compute_ir_instruction_mix, InstructionMix};
 use mica_ir::{Diag, DiagKind, Program, Severity, Snapshot};
 use mica_isa::{Residency, Target};
 use mica_passes::{
@@ -259,30 +260,46 @@ pub fn compile_program(
             message: e.message,
         }]
     })?;
-    let (final_prog, hazards_inserted) = if opts.insert_hazards {
-        insert_hazards(&snap2)
+    let (snap_final, hazards_inserted) = if opts.insert_hazards {
+        let (padded_prog, inserted) = insert_hazards(&snap2);
+        let built = Snapshot::build(padded_prog).map_err(|e| {
+            vec![Diag {
+                severity: Severity::Error,
+                kind: DiagKind::DataflowError,
+                instr_index: None,
+                byte_offset: None,
+                line: None,
+                instr_text: String::new(),
+                message: e.message,
+            }]
+        })?;
+        (built, inserted)
     } else {
-        (snap2.program.clone(), 0)
+        (snap2, 0)
     };
     pass_times.insert("hazards".to_owned(), ms(t3));
 
     // 5. Static safety verification + occupancy budget check.
     let t4 = Instant::now();
-    let snap_final = Snapshot::build(final_prog.clone()).map_err(|e| {
-        vec![Diag {
-            severity: Severity::Error,
-            kind: DiagKind::DataflowError,
-            instr_index: None,
-            byte_offset: None,
-            line: None,
-            instr_text: String::new(),
-            message: e.message,
-        }]
-    })?;
-
     let mut diags = audit_program(&snap_final, opts.audit);
     if opts.insert_hazards {
         diags.extend(audit_hazards(&snap_final));
+    }
+    let final_prog = snap_final.program;
+
+    if !(2..=16).contains(&final_prog.user_sgpr_count) {
+        return Err(vec![Diag {
+            severity: Severity::Error,
+            kind: DiagKind::ResourceBudget,
+            instr_index: None,
+            byte_offset: None,
+            line: None,
+            instr_text: final_prog.name.clone(),
+            message: format!(
+                "user_sgpr_count ({}) must be within AMDHSA hardware range 2..=16",
+                final_prog.user_sgpr_count
+            ),
+        }]);
     }
 
     let vgprs = alloc_rep.vgpr.allocated_dwords.max(1);
@@ -291,6 +308,21 @@ pub fn compile_program(
         .sgpr
         .allocated_dwords
         .max(final_prog.user_sgpr_count + 4);
+    let max_sgprs = final_prog.target.spec().max_sgprs_per_wave;
+    if sgprs > max_sgprs {
+        return Err(vec![Diag {
+            severity: Severity::Error,
+            kind: DiagKind::ResourceBudget,
+            instr_index: None,
+            byte_offset: None,
+            line: None,
+            instr_text: final_prog.name.clone(),
+            message: format!(
+                "allocated SGPRs ({sgprs}) exceed {} hardware limit ({max_sgprs})",
+                final_prog.target.name()
+            ),
+        }]);
+    }
 
     let residency = final_prog
         .target
@@ -324,7 +356,7 @@ pub fn compile_program(
     if opts.verify_waits {
         diags.extend(verify_asm_waits(&asm, final_prog.target));
     }
-    let audit_rep = audit_asm(&asm, final_prog.target, &final_prog.name);
+    let mix = compute_ir_instruction_mix(&final_prog.instrs);
     pass_times.insert("verify_waits".to_owned(), ms(t6));
 
     // Fail compilation if any fatal Error diagnostic was produced.
@@ -342,13 +374,13 @@ pub fn compile_program(
          vgpr={vgprs} agpr={agprs} sgpr={sgprs} lds={}B | {} WG/CU ({:.1}% occ, limiter={})",
         final_prog.name,
         final_prog.target.name(),
-        audit_rep.mix.total,
-        audit_rep.mix.mfma,
-        audit_rep.mix.vmem_load + audit_rep.mix.vmem_store,
-        audit_rep.mix.vmem_lds_dma,
-        audit_rep.mix.ds_read + audit_rep.mix.ds_write,
-        audit_rep.mix.waitcnt,
-        audit_rep.mix.nop,
+        mix.total,
+        mix.mfma,
+        mix.vmem_load + mix.vmem_store,
+        mix.vmem_lds_dma,
+        mix.ds_read + mix.ds_write,
+        mix.waitcnt,
+        mix.nop,
         final_prog.lds_bytes,
         residency.wgs_per_cu,
         residency.occupancy_pct,
@@ -369,7 +401,7 @@ pub fn compile_program(
         residency,
         allocation: alloc_rep,
         hazards_inserted,
-        mix: audit_rep.mix,
+        mix,
         pass_times_ms: pass_times,
     };
 
@@ -384,113 +416,98 @@ pub fn compile_program(
 }
 
 fn render_amdhsa_asm(prog: &Program, vgprs: u32, agprs: u32, sgprs: u32) -> String {
-    let mut s = String::new();
+    let mut s = String::with_capacity(prog.instrs.len().saturating_mul(44) + 1280);
     let name = &prog.name;
     let target = prog.target;
-    let accum_offset = if agprs > 0 {
-        vgprs.div_ceil(4) * 4
-    } else {
-        // When no AGPRs are used, AMDHSA requires accum_offset >= vgprs rounded up to 4.
-        vgprs.div_ceil(4) * 4
-    };
+    let accum_offset = vgprs.div_ceil(4) * 4;
     let next_free_vgpr = if agprs > 0 {
         accum_offset + agprs
     } else {
         vgprs
     };
+    let kernarg_size = prog.kernarg_size();
+    let kernarg_align = prog.kernarg_align();
 
-    s.push_str("\t.amdhsa_code_object_version 5\n");
-    s.push_str(&format!("\t.amdgcn_target \"{}\"\n", target.triple()));
-    s.push_str("\t.text\n");
-    s.push_str(&format!("\t.globl {name}\n"));
-    s.push_str("\t.p2align 8\n");
-    s.push_str(&format!("\t.type {name},@function\n"));
-    s.push_str(&format!("{name}:\n"));
+    let _ = writeln!(s, "\t.amdhsa_code_object_version 5");
+    let _ = writeln!(s, "\t.amdgcn_target \"{}\"", target.triple());
+    let _ = writeln!(s, "\t.text");
+    let _ = writeln!(s, "\t.globl {name}");
+    let _ = writeln!(s, "\t.p2align 8");
+    let _ = writeln!(s, "\t.type {name},@function");
+    let _ = writeln!(s, "{name}:");
 
     for ins in &prog.instrs {
         s.push_str(&ins.render(&prog.values));
         s.push('\n');
     }
 
-    s.push_str(&format!(".Lfunc_end_{name}:\n"));
-    s.push_str(&format!("\t.size {name}, .Lfunc_end_{name}-{name}\n\n"));
+    let _ = writeln!(s, ".Lfunc_end_{name}:");
+    let _ = writeln!(s, "\t.size {name}, .Lfunc_end_{name}-{name}\n");
 
     // AMDHSA kernel descriptor block (.rodata).
-    s.push_str("\t.rodata\n");
-    s.push_str("\t.p2align 6\n");
-    s.push_str(&format!("\t.amdhsa_kernel {name}\n"));
-    s.push_str(&format!(
-        "\t\t.amdhsa_group_segment_fixed_size {}\n",
-        prog.lds_bytes
-    ));
-    s.push_str("\t\t.amdhsa_private_segment_fixed_size 0\n");
-    s.push_str(&format!(
-        "\t\t.amdhsa_kernarg_size {}\n",
-        prog.kernarg_size()
-    ));
-    s.push_str(&format!(
-        "\t\t.amdhsa_user_sgpr_count {}\n",
-        prog.user_sgpr_count
-    ));
-    s.push_str("\t\t.amdhsa_user_sgpr_kernarg_segment_ptr 1\n");
-    s.push_str(&format!(
-        "\t\t.amdhsa_system_sgpr_workgroup_id_x {}\n",
+    let _ = writeln!(s, "\t.rodata");
+    let _ = writeln!(s, "\t.p2align 6");
+    let _ = writeln!(s, "\t.amdhsa_kernel {name}");
+    let _ = writeln!(s, "\t\t.amdhsa_group_segment_fixed_size {}", prog.lds_bytes);
+    let _ = writeln!(s, "\t\t.amdhsa_private_segment_fixed_size 0");
+    let _ = writeln!(s, "\t\t.amdhsa_kernarg_size {kernarg_size}");
+    let _ = writeln!(s, "\t\t.amdhsa_user_sgpr_count {}", prog.user_sgpr_count);
+    let _ = writeln!(s, "\t\t.amdhsa_user_sgpr_kernarg_segment_ptr 1");
+    let _ = writeln!(
+        s,
+        "\t\t.amdhsa_system_sgpr_workgroup_id_x {}",
         u8::from(prog.workgroup_ids[0])
-    ));
-    s.push_str(&format!(
-        "\t\t.amdhsa_system_sgpr_workgroup_id_y {}\n",
+    );
+    let _ = writeln!(
+        s,
+        "\t\t.amdhsa_system_sgpr_workgroup_id_y {}",
         u8::from(prog.workgroup_ids[1])
-    ));
-    s.push_str(&format!(
-        "\t\t.amdhsa_system_sgpr_workgroup_id_z {}\n",
+    );
+    let _ = writeln!(
+        s,
+        "\t\t.amdhsa_system_sgpr_workgroup_id_z {}",
         u8::from(prog.workgroup_ids[2])
-    ));
-    s.push_str("\t\t.amdhsa_system_vgpr_workitem_id 0\n");
-    s.push_str(&format!("\t\t.amdhsa_accum_offset {accum_offset}\n"));
-    s.push_str(&format!("\t\t.amdhsa_next_free_vgpr {next_free_vgpr}\n"));
-    s.push_str(&format!("\t\t.amdhsa_next_free_sgpr {sgprs}\n"));
-    s.push_str("\t\t.amdhsa_ieee_mode 1\n");
-    s.push_str("\t\t.amdhsa_dx10_clamp 1\n");
-    s.push_str("\t.end_amdhsa_kernel\n\n");
+    );
+    let _ = writeln!(s, "\t\t.amdhsa_system_vgpr_workitem_id 0");
+    let _ = writeln!(s, "\t\t.amdhsa_accum_offset {accum_offset}");
+    let _ = writeln!(s, "\t\t.amdhsa_next_free_vgpr {next_free_vgpr}");
+    let _ = writeln!(s, "\t\t.amdhsa_next_free_sgpr {sgprs}");
+    let _ = writeln!(s, "\t\t.amdhsa_ieee_mode 1");
+    let _ = writeln!(s, "\t\t.amdhsa_dx10_clamp 1");
+    let _ = writeln!(s, "\t.end_amdhsa_kernel\n");
 
     // AMDHSA Code Object v5 YAML metadata block.
-    s.push_str("\t.amdgpu_metadata\n");
-    s.push_str("---\n");
-    s.push_str("amdhsa.version:\n  - 1\n  - 2\n");
-    s.push_str(&format!("amdhsa.target: '{}'\n", target.triple()));
-    s.push_str("amdhsa.kernels:\n");
-    s.push_str(&format!("  - .name: {name}\n"));
-    s.push_str(&format!("    .symbol: {name}.kd\n"));
-    s.push_str(&format!(
-        "    .kernarg_segment_size: {}\n",
-        prog.kernarg_size()
-    ));
-    s.push_str("    .kernarg_segment_align: 8\n");
-    s.push_str(&format!(
-        "    .group_segment_fixed_size: {}\n",
-        prog.lds_bytes
-    ));
-    s.push_str("    .private_segment_fixed_size: 0\n");
-    s.push_str("    .wavefront_size: 64\n");
-    s.push_str(&format!("    .sgpr_count: {sgprs}\n"));
-    s.push_str(&format!("    .vgpr_count: {next_free_vgpr}\n"));
-    s.push_str(&format!("    .agpr_count: {agprs}\n"));
-    s.push_str(&format!("    .max_flat_workgroup_size: {}\n", prog.wgsize));
+    let _ = writeln!(s, "\t.amdgpu_metadata");
+    let _ = writeln!(s, "---");
+    let _ = writeln!(s, "amdhsa.version:\n  - 1\n  - 2");
+    let _ = writeln!(s, "amdhsa.target: '{}'", target.triple());
+    let _ = writeln!(s, "amdhsa.kernels:");
+    let _ = writeln!(s, "  - .name: '{name}'");
+    let _ = writeln!(s, "    .symbol: '{name}.kd'");
+    let _ = writeln!(s, "    .kernarg_segment_size: {kernarg_size}");
+    let _ = writeln!(s, "    .kernarg_segment_align: {kernarg_align}");
+    let _ = writeln!(s, "    .group_segment_fixed_size: {}", prog.lds_bytes);
+    let _ = writeln!(s, "    .private_segment_fixed_size: 0");
+    let _ = writeln!(s, "    .wavefront_size: 64");
+    let _ = writeln!(s, "    .sgpr_count: {sgprs}");
+    let _ = writeln!(s, "    .vgpr_count: {next_free_vgpr}");
+    let _ = writeln!(s, "    .agpr_count: {agprs}");
+    let _ = writeln!(s, "    .max_flat_workgroup_size: {}", prog.wgsize);
     if !prog.args.is_empty() {
-        s.push_str("    .args:\n");
+        let _ = writeln!(s, "    .args:");
         for arg in &prog.args {
             // LLVM YAML interprets bare argument names such as y and n as booleans.
-            s.push_str(&format!("      - .name: arg_{}\n", arg.name));
-            s.push_str(&format!("        .value_kind: {}\n", arg.kind));
+            let _ = writeln!(s, "      - .name: arg_{}", arg.name);
+            let _ = writeln!(s, "        .value_kind: {}", arg.kind);
             if arg.kind == "global_buffer" {
-                s.push_str("        .address_space: global\n");
+                let _ = writeln!(s, "        .address_space: global");
             }
-            s.push_str(&format!("        .size: {}\n", arg.size));
-            s.push_str(&format!("        .offset: {}\n", arg.offset));
+            let _ = writeln!(s, "        .size: {}", arg.size);
+            let _ = writeln!(s, "        .offset: {}", arg.offset);
         }
     }
-    s.push_str("...\n");
-    s.push_str("\t.end_amdgpu_metadata\n");
+    let _ = writeln!(s, "...");
+    let _ = writeln!(s, "\t.end_amdgpu_metadata");
     s
 }
 

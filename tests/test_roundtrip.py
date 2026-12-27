@@ -81,7 +81,11 @@ def test_malformed_or_empty_text():
     with pytest.raises(ValueError):
         roundtrip_co(image[:50])
     shoff, = struct.unpack_from("<Q", image, 40)
-    struct.pack_into("<Q", image, shoff + 64 + 32, 0)
+    shentsize, shnum = struct.unpack_from("<HH", image, 58)
+    for idx in range(shnum):
+        flags, = struct.unpack_from("<Q", image, shoff + idx * shentsize + 8)
+        if flags & 4:  # SHF_EXECINSTR (.text)
+            struct.pack_into("<Q", image, shoff + idx * shentsize + 32, 0)
     with pytest.raises(ValueError, match="text"):
         roundtrip_co(image)
 

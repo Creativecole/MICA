@@ -125,10 +125,8 @@ pub fn audit_code_object(
     raw_bytes: &[u8],
     target_hint: Option<Target>,
 ) -> Result<Vec<AuditReport>, String> {
-    let image = match target_hint {
-        Some(target) => crate::bundle::select(raw_bytes, target).map_err(|err| err.0)?,
-        None => raw_bytes,
-    };
+    let (image, _) =
+        crate::bundle::select_bundle_slice(raw_bytes, target_hint).map_err(|err| err.0)?;
     let obj = read_code_object(image).map_err(|e| e.0)?;
     let mut reports = Vec::with_capacity(obj.kernels.len());
 
@@ -213,6 +211,39 @@ pub fn audit_code_object(
     Ok(reports)
 }
 
+/// Computes static instruction mix directly from IR instructions without rendering or reparsing `.s`.
+pub fn compute_ir_instruction_mix(instrs: &[mica_ir::Instr]) -> InstructionMix {
+    let mut mix = InstructionMix::default();
+    for ins in instrs {
+        if ins.is_label() || ins.wait_directive.is_some() {
+            continue;
+        }
+        mix.total += 1;
+        classify_mix_op(&mut mix, &ins.mnemonic, ins.has_lds_mod());
+    }
+    mix
+}
+
+fn classify_mix_op(mix: &mut InstructionMix, mnemonic: &str, has_lds: bool) {
+    match lookup_op(mnemonic, has_lds).map(|o| o.class) {
+        Some(OpClass::Mfma) => mix.mfma += 1,
+        Some(OpClass::Valu) => mix.valu += 1,
+        Some(OpClass::Salu | OpClass::Clock) => mix.salu += 1,
+        Some(OpClass::Smem) => mix.smem += 1,
+        Some(OpClass::VmemLoad) => mix.vmem_load += 1,
+        Some(OpClass::VmemStore) => mix.vmem_store += 1,
+        Some(OpClass::VmemLdsDma) => mix.vmem_lds_dma += 1,
+        Some(OpClass::ScratchLoad | OpClass::ScratchStore) => mix.scratch += 1,
+        Some(OpClass::DsRead) => mix.ds_read += 1,
+        Some(OpClass::DsWrite) => mix.ds_write += 1,
+        Some(OpClass::Wait) => mix.waitcnt += 1,
+        Some(OpClass::Barrier) => mix.barrier += 1,
+        Some(OpClass::Nop) => mix.nop += 1,
+        Some(OpClass::Branch | OpClass::Endpgm) => mix.branch += 1,
+        None => mix.other += 1,
+    }
+}
+
 fn compute_instruction_mix(asm_text: &str) -> InstructionMix {
     let mut mix = InstructionMix::default();
     let Ok(items) = parse_asm(asm_text) else {
@@ -223,23 +254,7 @@ fn compute_instruction_mix(asm_text: &str) -> InstructionMix {
             continue;
         };
         mix.total += 1;
-        match lookup_op(&ins.mnemonic, ins.has_lds_mod()).map(|o| o.class) {
-            Some(OpClass::Mfma) => mix.mfma += 1,
-            Some(OpClass::Valu) => mix.valu += 1,
-            Some(OpClass::Salu | OpClass::Clock) => mix.salu += 1,
-            Some(OpClass::Smem) => mix.smem += 1,
-            Some(OpClass::VmemLoad) => mix.vmem_load += 1,
-            Some(OpClass::VmemStore) => mix.vmem_store += 1,
-            Some(OpClass::VmemLdsDma) => mix.vmem_lds_dma += 1,
-            Some(OpClass::ScratchLoad | OpClass::ScratchStore) => mix.scratch += 1,
-            Some(OpClass::DsRead) => mix.ds_read += 1,
-            Some(OpClass::DsWrite) => mix.ds_write += 1,
-            Some(OpClass::Wait) => mix.waitcnt += 1,
-            Some(OpClass::Barrier) => mix.barrier += 1,
-            Some(OpClass::Nop) => mix.nop += 1,
-            Some(OpClass::Branch | OpClass::Endpgm) => mix.branch += 1,
-            None => mix.other += 1,
-        }
+        classify_mix_op(&mut mix, &ins.mnemonic, ins.has_lds_mod());
     }
     mix
 }
