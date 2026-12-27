@@ -595,7 +595,7 @@ def test_writelane_m0_selector_constant_bus(target):
 @pytest.mark.parametrize("target", ["gfx942", "gfx950"])
 def test_llvm_paged_and_tiled_variants(llvm, target):
     from kernels import (
-        GemmV5Config, build_gemm_v5_grouped, build_gemm_v5_tiled,
+        GEMM_V5_PRESETS, GemmV5Config, build_gemm_v5_grouped, build_gemm_v5_tiled,
         build_paged_attention, build_paged_attention_merge,
     )
 
@@ -608,6 +608,8 @@ def test_llvm_paged_and_tiled_variants(llvm, target):
         build_gemm_v5_tiled(cfg),
     ]
     if target == "gfx950":
+        cases.extend(build_gemm_v5_tiled(GEMM_V5_PRESETS[name])
+                     for name in ("cdna4_32x128_k64", "cdna4_64x128_k64"))
         cases.append(build_gemm_v5_tiled(GemmV5Config(
             tile_m=64, tile_n=64, tile_k=128, target=target, input_dtype="mxfp4",
         )))

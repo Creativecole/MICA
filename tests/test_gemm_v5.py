@@ -145,8 +145,9 @@ def test_gemm_v5_fused_epilogue_and_out_dtype(epilogue: str, out_dtype: str):
 
 @pytest.mark.parametrize("split_k", [2, 4])
 @pytest.mark.parametrize("out_dtype", ["fp32", "bf16"])
-def test_gemm_v5_splitk_and_fused_reduce(split_k: int, out_dtype: str):
-    cfg = replace(GEMM_V5_PRESETS["skinny_32x128"], split_k=split_k)
+@pytest.mark.parametrize("preset", ["skinny_32x128", "cdna4_32x128_k64", "cdna4_64x128_k64"])
+def test_gemm_v5_splitk_and_fused_reduce(split_k: int, out_dtype: str, preset: str):
+    cfg = replace(GEMM_V5_PRESETS[preset], split_k=split_k)
     main_def = build_gemm_v5_tiled(cfg)
     red_def = build_gemm_v5_splitk_reduce(epilogue="bias_gelu", out_dtype=out_dtype, target=cfg.target)
     main_co = compile(main_def, verify_waits=True).emit_co()
@@ -472,3 +473,23 @@ def test_dispatch_score_does_not_charge_lds_conflicts_twice(monkeypatch):
     key = "32x4096x256"
     assert changed["shapes"][key]["lds_max_way_conflict"] == 32
     assert changed["shapes"][key]["score"] == baseline["shapes"][key]["score"]
+
+
+def test_cdna4_dispatch_uses_small_tiles_before_padding(monkeypatch):
+    from inference_bench import torch_op
+
+    compiled = []
+
+    def record(definition, **kwargs):
+        compiled.append(definition.name)
+        return compile(definition, **kwargs)
+
+    monkeypatch.setattr(torch_op, "compile", record)
+    dispatcher = GemmV5Dispatcher(target="gfx950")
+    assert not compiled
+    for m, rows, cols in [(17, 32, 128), (32, 32, 128), (33, 64, 128), (64, 64, 128), (65, 128, 256)]:
+        decision = dispatcher.select(m, 127, 65)
+        assert decision.padded_shape == (rows, cols, 128)
+        assert decision.grid == (1, 1, 1)
+        assert f"{rows}x{cols}" in decision.kernel.name
+    assert len(set(compiled)) == len(compiled) == 3

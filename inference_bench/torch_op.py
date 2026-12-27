@@ -99,47 +99,46 @@ class GemmV5Dispatcher:
     """Selects across `decode_gemv` and GEMM v5 presets (`32x128`, `64x128`, `128x128`, `128x256`)."""
 
     def __init__(self, *, target: str = "gfx942", decode_threshold: int = 16) -> None:
+        if target not in ("gfx942", "gfx950"):
+            raise ValueError(f"unsupported target {target!r}")
         self.target = target
         self.decode_threshold = decode_threshold
-        self._decode = compile(build_decode_gemv(target=target))
-        self._presets: dict[str, tuple[Any, CompiledKernel]] = {}
-        preset_names = (
-            ("skinny_32x128", "mid_64x128", "balanced_128x128", "pingpong_128x256")
-            if target == "gfx942"
-            else ("cdna4_128x256_k64",)
-        )
-        for name in preset_names:
-            cfg = GEMM_V5_PRESETS[name]
-            self._presets[name] = (cfg, compile(build_gemm_v5_tiled(cfg), verify_waits=True))
+        self._kernels: dict[str, CompiledKernel] = {}
 
     def select(self, m: int, n: int, k: int) -> DispatchDecision:
         if m <= self.decode_threshold:
+            grid = decode_grid(m, n, k)
+            if "decode" not in self._kernels:
+                self._kernels["decode"] = compile(build_decode_gemv(target=self.target))
             return DispatchDecision(
-                kernel=self._decode,
+                kernel=self._kernels["decode"],
                 regime="decode_memory_bound",
                 batch_invariant=False,
-                grid=decode_grid(m, n, k),
+                grid=grid,
             )
-        if self.target == "gfx950":
-            chosen = "cdna4_128x256_k64"
-        elif m <= 32:
-            chosen = "skinny_32x128"
+        if m <= 32:
+            chosen = "cdna4_32x128_k64" if self.target == "gfx950" else "skinny_32x128"
         elif m <= 64:
-            chosen = "mid_64x128"
+            chosen = "cdna4_64x128_k64" if self.target == "gfx950" else "mid_64x128"
+        elif self.target == "gfx950":
+            chosen = "cdna4_128x256_k64"
         elif m <= 256:
             chosen = "balanced_128x128"
         else:
             chosen = "pingpong_128x256"
-        cfg, kern = self._presets[chosen]
+        cfg = GEMM_V5_PRESETS[chosen]
         padded = (
             (m + cfg.tile_m - 1) // cfg.tile_m * cfg.tile_m,
             (n + cfg.tile_n - 1) // cfg.tile_n * cfg.tile_n,
             (k + cfg.tile_k - 1) // cfg.tile_k * cfg.tile_k,
         )
+        grid = gemm_v5_grid(*padded, cfg)
+        if chosen not in self._kernels:
+            self._kernels[chosen] = compile(build_gemm_v5_tiled(cfg), verify_waits=True)
         return DispatchDecision(
-            kernel=kern,
+            kernel=self._kernels[chosen],
             regime="prefill_compute_bound",
             batch_invariant=False,
-            grid=gemm_v5_grid(*padded, cfg),
+            grid=grid,
             padded_shape=padded,
         )

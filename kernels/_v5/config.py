@@ -170,6 +170,8 @@ GEMM_V5_PRESETS: dict[str, GemmV5Config] = {
     "pingpong_256x128": GemmV5Config(
         tile_m=256, tile_n=128, tile_k=32, waves_m=4, waves_n=2, double_buffer=True, pingpong=True
     ),
+    "cdna4_32x128_k64": GemmV5Config(tile_m=32, tile_n=128, target="gfx950"),
+    "cdna4_64x128_k64": GemmV5Config(tile_m=64, tile_n=128, target="gfx950"),
     "cdna4_128x256_k64": GemmV5Config(
         tile_m=128,
         tile_n=256,
