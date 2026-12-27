@@ -247,3 +247,20 @@ def test_aiter_topk_per_row_strict_rewrite_and_equivalence():
         assert opt.nops_removed >= min_nops
         eq = verify_equivalence(raw, opt.rebuilt)
         assert eq["verified"] is True
+
+
+@pytest.mark.parametrize("path,metric", [
+    ("hsa/gfx950/a16w8gemm/a16w8gemm_bf16_fp8_n4608_k8192_m2.co", "waits_eliminated"),
+    ("hsa/gfx950/fmha_v3_bwd/bwd_hd128_dq_shuffle.co", "scheduled_ops_moved"),
+    ("hsa/gfx942/topksoftmax/topksoftmax_4x128x4.co", "nops_removed"),
+    ("hsa/gfx950/topksoftmax/topksoftmax_4x128x4.co", "nops_removed"),
+])
+def test_small_kernel_fast_paths_preserve_rewrite_opportunities(path, metric):
+    from mica import optimize_binary, verify_equivalence
+
+    cache, online = _require_aiter_source()
+    image = run_aiter_kernels._load_image(path, cache_dir=cache, download=online)
+    result = optimize_binary(image)
+    assert getattr(result, metric) > 0
+    assert result.rebuilt != image
+    assert verify_equivalence(image, result.rebuilt)["verified"]

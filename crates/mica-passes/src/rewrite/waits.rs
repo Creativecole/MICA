@@ -22,11 +22,11 @@ use crate::{
 
 pub(super) fn eliminate_redundant_waits(
     items: &mut Vec<Item>,
+    f: &crate::flow::Flow,
     target: Target,
     stats: &mut WaitOptStats,
 ) -> Result<bool, String> {
-    let f = items_to_flow(items)?;
-    let in_q = analyze_asm_queues_fast(&f, target)?;
+    let in_q = analyze_asm_queues_fast(f, target)?;
     let protected = clause_protected(items);
 
     let mut updates = Vec::new();
@@ -53,7 +53,7 @@ pub(super) fn eliminate_redundant_waits(
         return Ok(false);
     }
 
-    let mut haz_model = HazardModel::new(&f);
+    let mut haz_model = HazardModel::new(f);
     let mut to_remove: Vec<usize> = Vec::new();
     let mut changed = false;
 

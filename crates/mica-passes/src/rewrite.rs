@@ -419,18 +419,11 @@ fn rewrite(asm_text: &str, target: Target, schedule: bool) -> Result<WaitRewrite
         ..WaitOptStats::default()
     };
 
-    let all_instrs: Vec<ParsedInstruction> = items
-        .iter()
-        .filter_map(|it| match it {
-            Item::Instr(ins) => Some(ins.clone()),
-            Item::Label(_) => None,
-        })
-        .collect();
-    let kernarg_ok = alias::kernarg_base_unmodified(&all_instrs);
+    let kernarg_ok = alias::kernarg_base_unmodified(&baseline_flow.instrs);
 
     if schedule {
         // Clear dead waits and NOPs first so they do not fragment basic-block DAG windows.
-        eliminate_redundant_waits(&mut items, target, &mut stats)?;
+        eliminate_redundant_waits(&mut items, &baseline_flow, target, &mut stats)?;
         binary::eliminate_and_shrink_nops(&mut items, target, &mut stats)?;
         crossblock::hoist_loop_invariant_ops(&mut items, target, &mut stats)?;
         crossblock::sink_pure_ops_into_single_pred_arm(&mut items, target, &mut stats)?;
@@ -438,12 +431,19 @@ fn rewrite(asm_text: &str, target: Target, schedule: bool) -> Result<WaitRewrite
         crossblock::schedule_linear_superblocks(&mut items, target, kernarg_ok, &mut stats)?;
     }
 
-    for _round in 0..4 {
+    for round in 0..4 {
         let mut changed = false;
         if schedule {
             changed |= binary::relax_waits_in_blocks(&mut items, target, &mut stats)?;
         }
-        changed |= eliminate_redundant_waits(&mut items, target, &mut stats)?;
+        let current;
+        let wait_flow = if !schedule && round == 0 {
+            &baseline_flow
+        } else {
+            current = items_to_flow(&items)?;
+            &current
+        };
+        changed |= eliminate_redundant_waits(&mut items, wait_flow, target, &mut stats)?;
         changed |= sink_waits_in_blocks(&mut items, target, kernarg_ok, &mut stats)?;
         changed |= merge_adjacent_waits(&mut items, target, &mut stats)?;
         if schedule {
@@ -455,9 +455,11 @@ fn rewrite(asm_text: &str, target: Target, schedule: bool) -> Result<WaitRewrite
     }
 
     if schedule {
-        binary::eliminate_and_shrink_nops(&mut items, target, &mut stats)?;
-        schedule::fill_nop_slots(&mut items, target, kernarg_ok, &mut stats)?;
-        binary::eliminate_and_shrink_nops(&mut items, target, &mut stats)?;
+        let cleaned = binary::eliminate_and_shrink_nops(&mut items, target, &mut stats)?;
+        let filled = schedule::fill_nop_slots(&mut items, target, kernarg_ok, &mut stats)?;
+        if cleaned || filled {
+            binary::eliminate_and_shrink_nops(&mut items, target, &mut stats)?;
+        }
 
         // If wait/NOP cleanup freed instruction slack, split pinned combined waits once so the
         // independent queue can sink past its neighbor, then re-merge any adjacent waits.

@@ -165,6 +165,11 @@ pub(super) fn hoist_loop_invariant_ops(
     let mut any_changed = false;
     for _round in 0..8 {
         let cfg = items_to_flow(items)?;
+        if !cfg.succs.iter().enumerate().any(|(latch, edges)| {
+            cfg.reachable[latch] && edges.iter().any(|&header| header != 0 && header <= latch)
+        }) {
+            break;
+        }
         let n = cfg.instrs.len();
         let rws: Vec<dep::FullRw> = cfg.instrs.iter().map(dep::full_rw).collect();
         let live_in = block_entry_liveness(&cfg, &rws);
@@ -314,6 +319,24 @@ pub(super) fn hoist_loop_invariant_ops(
     Ok(any_changed)
 }
 
+pub(super) fn has_linear_label(items: &[Item], cfg: &crate::flow::Flow) -> bool {
+    // A scheduling window must cross at least one single-predecessor
+    // fallthrough label. Branch targets at joins cannot qualify.
+    let mut next = 0;
+    items.iter().any(|item| match item {
+        Item::Instr(_) => {
+            next += 1;
+            false
+        }
+        Item::Label(_) => {
+            next > 0
+                && next < cfg.instrs.len()
+                && cfg.succs[next - 1] == [next]
+                && cfg.preds[next] == [next - 1]
+        }
+    })
+}
+
 /// Schedules dependency-DAG regions across contiguous single-predecessor fallthrough labels.
 pub(super) fn schedule_linear_superblocks(
     items: &mut [Item],
@@ -324,7 +347,13 @@ pub(super) fn schedule_linear_superblocks(
     if schedule::has_gpr_idx(items) {
         return Ok(());
     }
+    if !items.iter().any(|it| matches!(it, Item::Label(_))) {
+        return Ok(());
+    }
     let cfg = items_to_flow(items)?;
+    if !has_linear_label(items, &cfg) {
+        return Ok(());
+    }
     let bcfg = cfg.block_cfg();
     let protected = clause_protected(items);
     let item_to_instr = schedule::build_item_to_instr(items);
@@ -480,6 +509,12 @@ pub(super) fn sink_pure_ops_into_single_pred_arm(
     target: Target,
     stats: &mut WaitOptStats,
 ) -> Result<bool, String> {
+    if !items
+        .iter()
+        .any(|it| matches!(it, Item::Instr(ins) if ins.mnemonic.starts_with("s_cbranch_")))
+    {
+        return Ok(false);
+    }
     if schedule::has_gpr_idx(items) {
         return Ok(false);
     }

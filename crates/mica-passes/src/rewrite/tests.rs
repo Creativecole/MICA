@@ -871,3 +871,36 @@ fn perf_timeline_conserves_stalls_issues_and_truncation() {
     assert!(capped.truncated);
     assert_eq!(capped.issues.len(), 2);
 }
+
+#[test]
+fn only_linear_labels_enable_superblock_analysis() {
+    for (asm, expected) in [
+        ("v_mov_b32 v1, v2\ns_endpgm", false),
+        (".Lentry:\nv_mov_b32 v1, v2\ns_endpgm", false),
+        (
+            "s_cbranch_scc1 .Ljoin\nv_mov_b32 v1, v2\n.Ljoin:\ns_endpgm",
+            false,
+        ),
+        (
+            "v_mov_b32 v1, v2\n.La:\n.Lb:\nv_mov_b32 v3, v4\ns_endpgm",
+            true,
+        ),
+        ("v_mov_b32 v1, v2\ns_endpgm\n.Ltail:", false),
+    ] {
+        let items: Vec<_> = parse_asm(asm)
+            .unwrap()
+            .into_iter()
+            .map(|item| match item {
+                AsmItem::Instruction(ins) => Item::Instr(ins),
+                AsmItem::Label { name, .. } => Item::Label(name),
+                AsmItem::Directive { .. } => unreachable!(),
+            })
+            .collect();
+        let cfg = items_to_flow(&items).unwrap();
+        assert_eq!(
+            crossblock::has_linear_label(&items, &cfg),
+            expected,
+            "{asm}"
+        );
+    }
+}

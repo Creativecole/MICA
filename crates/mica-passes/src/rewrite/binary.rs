@@ -266,6 +266,26 @@ pub(super) fn move_across_branches(
     stats: &mut WaitOptStats,
 ) -> Result<bool, String> {
     let cfg = items_to_flow(items)?;
+    // Branch and label motion require an adjacent wait. Loop hoisting
+    // also accepts interior waits, so check actual edges, including numeric targets.
+    let adjacent = items.windows(2).any(|pair| {
+        matches!(&pair[0], Item::Instr(ins) if ins.mnemonic == "s_waitcnt")
+            && match &pair[1] {
+                Item::Label(_) => true,
+                Item::Instr(ins) => {
+                    ins.mnemonic == "s_branch" || ins.mnemonic.starts_with("s_cbranch_")
+                }
+            }
+    });
+    if !adjacent
+        && !cfg
+            .succs
+            .iter()
+            .enumerate()
+            .any(|(i, edges)| edges.iter().any(|&j| j <= i))
+    {
+        return Ok(false);
+    }
     let in_q = analyze_asm_queues_fast(&cfg, target)?;
     let protected = clause_protected(items);
 
@@ -609,9 +629,6 @@ pub(super) fn eliminate_and_shrink_nops(
     stats: &mut WaitOptStats,
 ) -> Result<bool, String> {
     let protected = clause_protected(items);
-    let f = items_to_flow(items)?;
-    let mut model = HazardModel::new(&f);
-
     let mut nop_sites: Vec<(usize, usize, u8)> = Vec::new();
     let mut instr_idx = 0usize;
     for (pos, it) in items.iter().enumerate() {
@@ -624,6 +641,12 @@ pub(super) fn eliminate_and_shrink_nops(
             }
         }
     }
+
+    if nop_sites.is_empty() {
+        return Ok(false);
+    }
+    let f = items_to_flow(items)?;
+    let mut model = HazardModel::new(&f);
 
     let mut edits: Vec<(usize, Option<u8>)> = Vec::new();
     for (pos, idx, orig_imm) in nop_sites.into_iter().rev() {
