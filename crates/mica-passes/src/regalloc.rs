@@ -7,7 +7,7 @@ mod analysis;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use mica_ir::{
     Diag, DiagKind, Instr, Operand, Program, RegFile, Severity, Snapshot, ValId, ValueDef,
@@ -16,6 +16,7 @@ use mica_ir::{
 use mica_isa::TargetSpec;
 use serde::{Deserialize, Serialize};
 
+use crate::waitcnt::PhysRegMask;
 use analysis::{
     compute_exec_narrowed, compute_in_flight_async_loads, validate_program_values_and_operands,
 };
@@ -84,14 +85,19 @@ const fn file_idx(file: RegFile) -> usize {
     }
 }
 
-// CDNA ISA §3.6.3 requires even SGPR pairs and quad-aligned wide SMEM results.
-fn tuple_align(v: &ValueDef) -> u16 {
-    let hardware = match (v.file, v.dwords) {
+// CDNA 3/4 ISA §3.6.3 requires even alignment for all multi-dword VGPR/AGPR tuples,
+// even SGPR pairs, and quad-aligned 3+/4+ SGPR tuples.
+pub(super) fn hw_tuple_align(file: RegFile, dwords: u16) -> u16 {
+    match (file, dwords) {
         (RegFile::S, 2) => 2,
-        (RegFile::S, 4..) => 4,
+        (RegFile::S, 3..) => 4,
+        (RegFile::V | RegFile::A, 2..) => 2,
         _ => 1,
-    };
-    v.align.max(hardware)
+    }
+}
+
+fn tuple_align(v: &ValueDef) -> u16 {
+    v.align.max(hw_tuple_align(v.file, v.dwords))
 }
 
 /// Per-register-file allocation and peak pressure report.
@@ -234,24 +240,23 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
         for &d_id in &defs[i] {
             let d = d_id.0 as usize;
             let f = val_file[d];
-            // Keep the A/B inputs of a multi-pass matrix operation disjoint
-            // from its destination even at their last use. C may alias D.
-            if prog.instrs[i]
-                .mnemonic
-                .trim()
-                .to_ascii_lowercase()
-                .starts_with("v_mfma_")
-            {
-                for id in prog.instrs[i]
-                    .srcs
-                    .iter()
-                    .take(2)
-                    .filter_map(Operand::virt_id)
-                {
-                    let s = id.0 as usize;
-                    if s != d && val_file[s] == f {
-                        interferes[d].set(s);
-                        interferes[s].set(d);
+            // Keep non-accumulator inputs of a multi-pass matrix operation disjoint
+            // from its destination even at their last use (A, B, scaleA, scaleB, sparse idx).
+            // Accumulator C (src index 2 on non-sparse MFMA) may alias D.
+            let lower_mnem = prog.instrs[i].mnemonic.trim().to_ascii_lowercase();
+            let is_mfma = lower_mnem.starts_with("v_mfma_");
+            let is_smfmac = lower_mnem.starts_with("v_smfmac_");
+            if is_mfma || is_smfmac {
+                for (si, op) in prog.instrs[i].srcs.iter().enumerate() {
+                    if is_mfma && si == 2 {
+                        continue;
+                    }
+                    if let Some(id) = op.virt_id() {
+                        let s = id.0 as usize;
+                        if s != d && val_file[s] == f {
+                            interferes[d].set(s);
+                            interferes[s].set(d);
+                        }
                     }
                 }
             }
@@ -296,9 +301,9 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
 
     // Independent backward CFG liveness fixpoint over explicit `Operand::Phys` registers so
     // virtual values never clobber a live explicit physical register across instructions.
-    let mut phys_defs: Vec<BTreeSet<(RegFile, u16)>> = vec![BTreeSet::new(); n];
-    let mut phys_whole_defs: Vec<BTreeSet<(RegFile, u16)>> = vec![BTreeSet::new(); n];
-    let mut phys_uses: Vec<BTreeSet<(RegFile, u16)>> = vec![BTreeSet::new(); n];
+    let mut phys_defs: Vec<PhysRegMask> = vec![PhysRegMask::default(); n];
+    let mut phys_whole_defs: Vec<PhysRegMask> = vec![PhysRegMask::default(); n];
+    let mut phys_uses: Vec<PhysRegMask> = vec![PhysRegMask::default(); n];
     let mut has_explicit_phys = false;
     for (i, ins) in prog.instrs.iter().enumerate() {
         if !snap.reachable[i] {
@@ -311,11 +316,11 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
                 let partial_exec = exec_narrowed[i] && matches!(file, RegFile::V | RegFile::A);
                 let end = start.saturating_add(*count);
                 for r in *start..end {
-                    phys_defs[i].insert((*file, r));
+                    phys_defs[i].insert_ir(*file, r);
                     if rmw || partial_exec {
-                        phys_uses[i].insert((*file, r));
+                        phys_uses[i].insert_ir(*file, r);
                     } else {
-                        phys_whole_defs[i].insert((*file, r));
+                        phys_whole_defs[i].insert_ir(*file, r);
                     }
                 }
             }
@@ -325,30 +330,26 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
                 has_explicit_phys = true;
                 let end = start.saturating_add(*count);
                 for r in *start..end {
-                    phys_uses[i].insert((*file, r));
+                    phys_uses[i].insert_ir(*file, r);
                 }
             }
         }
     }
 
-    let mut phys_live_in: Vec<BTreeSet<(RegFile, u16)>> = vec![BTreeSet::new(); n];
-    let mut phys_live_out: Vec<BTreeSet<(RegFile, u16)>> = vec![BTreeSet::new(); n];
+    let mut phys_live_in: Vec<PhysRegMask> = vec![PhysRegMask::default(); n];
+    let mut phys_live_out: Vec<PhysRegMask> = vec![PhysRegMask::default(); n];
     if has_explicit_phys {
         let mut phys_changed = true;
         while phys_changed {
             phys_changed = false;
             for i in (0..n).rev() {
-                let mut out_set = BTreeSet::new();
+                let mut out_set = PhysRegMask::default();
                 for &s in &snap.succs[i] {
-                    out_set.extend(&phys_live_in[s]);
+                    out_set.union_assign(&phys_live_in[s]);
                 }
-                let mut in_set = out_set.clone();
-                for d in &phys_whole_defs[i] {
-                    in_set.remove(d);
-                }
-                for &u in &phys_uses[i] {
-                    in_set.insert(u);
-                }
+                let mut in_set = out_set;
+                in_set.sub_assign(&phys_whole_defs[i]);
+                in_set.union_assign(&phys_uses[i]);
                 if out_set != phys_live_out[i] || in_set != phys_live_in[i] {
                     phys_live_out[i] = out_set;
                     phys_live_in[i] = in_set;
@@ -360,17 +361,19 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
 
     // Also interfere with any explicit physical registers written/read or live across an
     // instruction while a value is live, defined, or has an async load in flight.
-    let mut blocked_phys: Vec<BTreeSet<u16>> = vec![BTreeSet::new(); num_vals];
+    let mut blocked_phys: Vec<PhysRegMask> = vec![PhysRegMask::default(); num_vals];
     if has_explicit_phys {
         for (i, ins) in prog.instrs.iter().enumerate() {
             for op in ins.dsts.iter().chain(&ins.srcs) {
                 if let Operand::Phys { file, start, count } = op {
                     let end = start.saturating_add(*count);
                     let f = file_idx(*file);
+                    let mut mask = PhysRegMask::default();
+                    for r in *start..end {
+                        mask.insert_ir(*file, r);
+                    }
                     let mut block_v = |v: usize| {
-                        for r in *start..end {
-                            blocked_phys[v].insert(r);
-                        }
+                        blocked_phys[v].union_file_assign(*file, &mask);
                     };
                     live_in[i].for_each_one_masked(&file_mask[f], &mut block_v);
                     live_out[i].for_each_one_masked(&file_mask[f], &mut block_v);
@@ -386,38 +389,41 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
                     }
                 }
             }
-            for &(p_file, r) in &phys_live_in[i] {
-                let f = file_idx(p_file);
-                live_in[i].for_each_one_masked(&file_mask[f], |v| {
-                    blocked_phys[v].insert(r);
-                });
-                for &v in &in_flight[i] {
-                    if val_file[v.0 as usize] == f {
-                        blocked_phys[v.0 as usize].insert(r);
+            for file in [RegFile::V, RegFile::S, RegFile::A] {
+                let f = file_idx(file);
+                if phys_live_in[i].has_any_file(file) {
+                    let p = &phys_live_in[i];
+                    live_in[i].for_each_one_masked(&file_mask[f], |v| {
+                        blocked_phys[v].union_file_assign(file, p);
+                    });
+                    for &v in &in_flight[i] {
+                        if val_file[v.0 as usize] == f {
+                            blocked_phys[v.0 as usize].union_file_assign(file, p);
+                        }
                     }
                 }
-            }
-            for &(p_file, r) in &phys_live_out[i] {
-                let f = file_idx(p_file);
-                live_out[i].for_each_one_masked(&file_mask[f], |v| {
-                    blocked_phys[v].insert(r);
-                });
-                for &d in &defs[i] {
-                    if val_file[d.0 as usize] == f {
-                        blocked_phys[d.0 as usize].insert(r);
+                if phys_live_out[i].has_any_file(file) {
+                    let p = &phys_live_out[i];
+                    live_out[i].for_each_one_masked(&file_mask[f], |v| {
+                        blocked_phys[v].union_file_assign(file, p);
+                    });
+                    for &d in &defs[i] {
+                        if val_file[d.0 as usize] == f {
+                            blocked_phys[d.0 as usize].union_file_assign(file, p);
+                        }
+                    }
+                    for &v in &in_flight[i] {
+                        if val_file[v.0 as usize] == f {
+                            blocked_phys[v.0 as usize].union_file_assign(file, p);
+                        }
                     }
                 }
-                for &v in &in_flight[i] {
-                    if val_file[v.0 as usize] == f {
-                        blocked_phys[v.0 as usize].insert(r);
-                    }
-                }
-            }
-            for &(p_file, r) in &phys_defs[i] {
-                let f = file_idx(p_file);
-                for &d in &defs[i] {
-                    if val_file[d.0 as usize] == f {
-                        blocked_phys[d.0 as usize].insert(r);
+                if phys_defs[i].has_any_file(file) {
+                    let p = &phys_defs[i];
+                    for &d in &defs[i] {
+                        if val_file[d.0 as usize] == f {
+                            blocked_phys[d.0 as usize].union_file_assign(file, p);
+                        }
                     }
                 }
             }
@@ -426,6 +432,7 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
 
     // 4. Allocate per file: pinned values first, then widest/most-constrained values first-fit.
     let mut assigned_vec: Vec<Option<u16>> = vec![None; num_vals];
+    let degs: Vec<usize> = interferes.iter().map(BitSet::count_ones).collect();
 
     for file in [RegFile::V, RegFile::S, RegFile::A] {
         let limit = file_limit(&spec, file);
@@ -482,7 +489,7 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
                     ),
                 });
             }
-            if (start..end).any(|r| blocked_phys[v.id.0 as usize].contains(&r)) {
+            if (start..end).any(|r| blocked_phys[v.id.0 as usize].contains_ir(file, r)) {
                 return Err(Diag {
                     severity: Severity::Error,
                     kind: DiagKind::ResourceBudget,
@@ -527,7 +534,6 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
 
         // Sort unpinned values: widest first, then highest alignment, then highest interference degree.
         file_vals.retain(|v| v.pinned.is_none());
-        let degs: Vec<usize> = interferes.iter().map(BitSet::count_ones).collect();
         file_vals.sort_by(|a, b| {
             b.dwords
                 .cmp(&a.dwords)
@@ -541,11 +547,9 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
         for v in file_vals {
             let align = tuple_align(v);
             occupied.fill(0);
-            for &r in &blocked_phys[v.id.0 as usize] {
-                let idx = usize::from(r);
-                if idx < usize::from(limit) {
-                    occupied[idx >> 6] |= 1u64 << (idx & 63);
-                }
+            let bwords = blocked_phys[v.id.0 as usize].file_words(file);
+            for (dst, &src) in occupied.iter_mut().zip(bwords.iter()) {
+                *dst |= src;
             }
             interferes[v.id.0 as usize].for_each_one(|nbr| {
                 if let Some(ns) = assigned_vec[nbr] {

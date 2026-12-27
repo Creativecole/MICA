@@ -155,10 +155,20 @@ pub(super) fn schedule_region(
         for &r in &rw.reads {
             if let Some(slot) = reg_slot(r) {
                 if let Some(w) = last_writer[slot] {
+                    // Respect CDNA 2-wait-state manual hazard (3 issue slots = 12 cycles)
+                    // for VALU -> MFMA / DPP so the list scheduler emits hazard-clean orders.
+                    let hazard_lat = if classes[w] == Some(OpClass::Valu)
+                        && (classes[j] == Some(OpClass::Mfma)
+                            || mica_isa::op::is_dpp_mnemonic(&region[j].mnemonic))
+                    {
+                        12
+                    } else {
+                        0
+                    };
                     push_edge(
                         w,
                         j,
-                        profiles[w].result_latency,
+                        profiles[w].result_latency.max(hazard_lat),
                         &mut edge_mark,
                         &mut edge_pos,
                         &mut succs,

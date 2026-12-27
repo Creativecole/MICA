@@ -34,6 +34,8 @@ struct Pending {
     tag: PendingTag,
     younger: usize,
     unordered: bool,
+    is_flat: bool,
+    is_store: bool,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct QueueState {
@@ -52,6 +54,8 @@ impl QueueState {
                 if let Some(old) = dst.iter_mut().find(|v| v.tag == op.tag) {
                     old.younger = old.younger.min(op.younger);
                     old.unordered |= op.unordered;
+                    old.is_flat |= op.is_flat;
+                    old.is_store |= op.is_store;
                 } else {
                     dst.push(op.clone());
                 }
@@ -80,6 +84,8 @@ impl QueueState {
     }
 }
 
+type ResolvedWait = (Option<u8>, Option<u8>, Option<u8>);
+
 /// Lowers every [`WaitTarget`] directive in `snap` into a conservative `s_waitcnt` instruction.
 pub fn lower_waits(snap: &Snapshot) -> Result<Program, Diag> {
     let prog = &snap.program;
@@ -88,7 +94,7 @@ pub fn lower_waits(snap: &Snapshot) -> Result<Program, Diag> {
     let max_lgkm = usize::from(prog.target.spec().max_lgkmcnt);
 
     let mut out_state: Vec<QueueState> = vec![QueueState::default(); n];
-    let mut resolved_waits: Vec<Option<(Option<u8>, Option<u8>)>> = vec![None; n];
+    let mut resolved_waits: Vec<Option<ResolvedWait>> = vec![None; n];
 
     let mut changed = true;
     let mut iters = 0usize;
@@ -108,8 +114,9 @@ pub fn lower_waits(snap: &Snapshot) -> Result<Program, Diag> {
 
             let ins = &prog.instrs[i];
             if let Some(target) = &ins.wait_directive {
-                let (vm_need, lgkm_need) = resolve_wait_target(target, &st, max_vm, max_lgkm);
-                resolved_waits[i] = Some((vm_need, lgkm_need));
+                let (vm_need, lgkm_need, exp_need) =
+                    resolve_wait_target(target, &st, max_vm, max_lgkm);
+                resolved_waits[i] = Some((vm_need, lgkm_need, exp_need));
                 if let Some(v) = vm_need {
                     st.drain_vm(usize::from(v), max_vm);
                 }
@@ -134,12 +141,18 @@ pub fn lower_waits(snap: &Snapshot) -> Result<Program, Diag> {
     new_prog.instrs = Vec::with_capacity(n);
     for (i, ins) in prog.instrs.iter().enumerate() {
         if let Some(target) = &ins.wait_directive {
-            let (vm_need, lgkm_need) = resolved_waits[i].unwrap_or((None, None));
+            let (vm_need, lgkm_need, exp_need) = resolved_waits[i].unwrap_or((None, None, None));
             let mut mods = Vec::new();
             if let Some(v) = vm_need {
                 mods.push(InstrMod::WaitCnt {
                     counter: "vmcnt".to_owned(),
                     value: v,
+                });
+            }
+            if let Some(e) = exp_need {
+                mods.push(InstrMod::WaitCnt {
+                    counter: "expcnt".to_owned(),
+                    value: e,
                 });
             }
             if let Some(l) = lgkm_need {
@@ -150,9 +163,29 @@ pub fn lower_waits(snap: &Snapshot) -> Result<Program, Diag> {
             }
             if !mods.is_empty() {
                 let mut wait_ins = Instr::op("s_waitcnt", vec![], vec![], mods);
+                wait_ins.label = ins.label.clone();
                 wait_ins.source_line = ins.source_line;
                 wait_ins.comment = Some(format!("wait {:?}", wait_summary(target, &prog.values)));
+                if wait_ins.label.is_none() {
+                    if let Some(prev) = new_prog.instrs.last() {
+                        if let Some(mut merged) = fold_waits(&[prev.clone(), wait_ins.clone()]) {
+                            merged.source_line = prev.source_line;
+                            merged.comment = match (&prev.comment, &wait_ins.comment) {
+                                (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+                                (Some(a), None) => Some(a.clone()),
+                                (None, Some(b)) => Some(b.clone()),
+                                (None, None) => None,
+                            };
+                            *new_prog.instrs.last_mut().expect("non-empty") = merged;
+                            continue;
+                        }
+                    }
+                }
                 new_prog.instrs.push(wait_ins);
+            } else if let Some(lbl) = &ins.label {
+                let mut lbl_ins = Instr::label(lbl.clone());
+                lbl_ins.source_line = ins.source_line;
+                new_prog.instrs.push(lbl_ins);
             }
         } else {
             new_prog.instrs.push(ins.clone());
@@ -166,13 +199,16 @@ fn resolve_wait_target(
     st: &QueueState,
     max_vm: usize,
     max_lgkm: usize,
-) -> (Option<u8>, Option<u8>) {
+) -> (Option<u8>, Option<u8>, Option<u8>) {
     match target {
-        WaitTarget::Queue { counter, count } => match counter.as_str() {
-            "vmcnt" => (Some(*count), None),
-            "lgkmcnt" => (None, Some(*count)),
-            _ => (Some(0), Some(0)),
-        },
+        WaitTarget::Queue { counter, count } => {
+            match counter.trim().to_ascii_lowercase().as_str() {
+                "vmcnt" => (Some(*count), None, None),
+                "lgkmcnt" => (None, Some(*count), None),
+                "expcnt" => (None, None, Some(*count)),
+                _ => (Some(0), Some(0), None),
+            }
+        }
         WaitTarget::LdsRegion(region) => {
             let vm = min_younger_for(
                 &st.vm,
@@ -186,7 +222,7 @@ fn resolve_wait_target(
                 max_lgkm,
                 |t| matches!(t, PendingTag::LdsRegion(r) if r == region),
             );
-            (vm, lgkm)
+            (vm, lgkm, None)
         }
         WaitTarget::Values(vals) => {
             let set: HashSet<ValId> = vals.iter().copied().collect();
@@ -202,7 +238,7 @@ fn resolve_wait_target(
                 max_lgkm,
                 |t| matches!(t, PendingTag::Value(v) if set.contains(v)),
             );
-            (vm, lgkm)
+            (vm, lgkm, None)
         }
     }
 }
@@ -230,13 +266,27 @@ fn min_younger_for(
 
 fn apply_instr_to_queues(ins: &Instr, st: &mut QueueState, max_vm: usize, max_lgkm: usize) {
     if ins.mnemonic.trim().eq_ignore_ascii_case("s_waitcnt") {
+        let mut saw_mod = false;
         for m in &ins.mods {
             if let InstrMod::WaitCnt { counter, value } = m {
-                match counter.as_str() {
+                saw_mod = true;
+                match counter.trim().to_ascii_lowercase().as_str() {
                     "vmcnt" => st.drain_vm(usize::from(*value), max_vm),
                     "lgkmcnt" => st.drain_lgkm(usize::from(*value), max_lgkm),
                     _ => {}
                 }
+            }
+        }
+        if !saw_mod {
+            if let Some(Operand::Int(imm)) = ins.srcs.first() {
+                let bits = *imm as u16;
+                let vm = ((bits & 0x000F) as usize) | ((((bits >> 14) & 0x0003) as usize) << 4);
+                let lgkm = ((bits >> 8) & 0x000F) as usize;
+                st.drain_vm(vm, max_vm);
+                st.drain_lgkm(lgkm, max_lgkm);
+            } else {
+                st.drain_vm(0, max_vm);
+                st.drain_lgkm(0, max_lgkm);
             }
         }
         return;
@@ -269,10 +319,15 @@ fn apply_instr_to_queues(ins: &Instr, st: &mut QueueState, max_vm: usize, max_lg
         .trim()
         .to_ascii_lowercase()
         .starts_with("flat_");
+    let is_store = matches!(spec.class, OpClass::VmemStore | OpClass::ScratchStore);
     let unordered = matches!(spec.class, OpClass::Smem | OpClass::Clock);
     let push_pending = |q: &mut Vec<Pending>, saturated: &mut bool, limit: usize| {
         for x in q.iter_mut() {
-            if !unordered && !x.unordered {
+            // Unordered ops (SMEM/Clock), mixed flat vs non-flat, and stores after loads
+            // cannot establish return ordering for earlier entries on the same counter.
+            let ordered_pair =
+                !unordered && !x.unordered && x.is_flat == is_flat && !(is_store && !x.is_store);
+            if ordered_pair {
                 x.younger += 1;
             }
             if x.younger >= limit {
@@ -285,6 +340,8 @@ fn apply_instr_to_queues(ins: &Instr, st: &mut QueueState, max_vm: usize, max_lg
             tag: tag.clone(),
             younger: 0,
             unordered,
+            is_flat,
+            is_store,
         });
     };
     match spec.queue {
@@ -329,6 +386,7 @@ pub(crate) struct PhysReg {
 pub(crate) struct InFlightOp {
     pub(crate) younger: usize,
     pub(crate) class: OpClass,
+    pub(crate) is_flat: bool,
     /// Physical registers written by this pending load (empty for stores / LDS DMAs).
     pub(crate) writes: Vec<PhysReg>,
     /// Index of producer instruction inside `Flow::instrs`.
@@ -489,7 +547,16 @@ pub fn verify_asm_waits(asm_text: &str, target: Target) -> Vec<Diag> {
     verify_flow_waits(&flow, target)
 }
 
-pub(super) fn same_ordered_load_queue(cur: Option<OpClass>, pending: OpClass, is_vm: bool) -> bool {
+pub(super) fn same_ordered_load_queue(
+    cur: Option<OpClass>,
+    cur_is_flat: bool,
+    pending: OpClass,
+    pending_is_flat: bool,
+    is_vm: bool,
+) -> bool {
+    if cur_is_flat != pending_is_flat {
+        return false;
+    }
     matches!(
         (is_vm, cur, pending),
         (true, Some(OpClass::VmemLoad), OpClass::VmemLoad)
@@ -517,13 +584,14 @@ pub(crate) fn verify_flow_waits(flow: &crate::flow::Flow, target: Target) -> Vec
         let st = &in_q[i];
         let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
 
-        // Check 1: s_barrier with unwaited VMEM-to-LDS DMA or DS write still in flight.
+        // Check 1: s_barrier with unwaited VMEM-to-LDS DMA, DS write, or FLAT store/atomic still in flight.
         if matches!(spec.map(|s| s.class), Some(OpClass::Barrier)) {
             // Queue order is not issue order after a CFG join. The smallest age
             // covers every outstanding writer, including those on alternate paths.
-            for (queue, class, name, kind, counter, limit) in [
+            for (queue, check_lgkm_flat, class, name, kind, counter, limit) in [
                 (
                     &st.vm,
+                    false,
                     OpClass::VmemLdsDma,
                     "LDS DMA",
                     "VMEM",
@@ -532,6 +600,7 @@ pub(crate) fn verify_flow_waits(flow: &crate::flow::Flow, target: Target) -> Vec
                 ),
                 (
                     &st.lgkm,
+                    true,
                     OpClass::DsWrite,
                     "DS write",
                     "LGKM",
@@ -541,7 +610,10 @@ pub(crate) fn verify_flow_waits(flow: &crate::flow::Flow, target: Target) -> Vec
             ] {
                 if let Some(pending) = queue
                     .iter()
-                    .filter(|p| p.class == class)
+                    .filter(|p| {
+                        p.class == class
+                            || (check_lgkm_flat && p.is_flat && p.class == OpClass::VmemStore)
+                    })
                     .min_by_key(|p| p.younger)
                 {
                     let younger = pending.younger;
@@ -606,11 +678,18 @@ pub(crate) fn verify_flow_waits(flow: &crate::flow::Flow, target: Target) -> Vec
 
         // Check 3: WAW hazard (overwriting a register with an unwaited load still pending on another queue or ALU).
         let cls = spec.map(|s| s.class);
+        let cur_is_flat = ins.mnemonic.starts_with("flat_");
         for (is_vm, queue_name, queue) in [(true, "vmcnt", &st.vm), (false, "lgkmcnt", &st.lgkm)] {
             'waw_loop: for w in &writes {
                 for pending in queue.iter().rev() {
                     if pending.writes.contains(w)
-                        && !same_ordered_load_queue(cls, pending.class, is_vm)
+                        && !same_ordered_load_queue(
+                            cls,
+                            cur_is_flat,
+                            pending.class,
+                            pending.is_flat,
+                            is_vm,
+                        )
                     {
                         let younger = pending.younger;
                         let is_sat = if is_vm {
@@ -704,6 +783,7 @@ fn step_asm_queue_meta(
     let make_op = || InFlightOp {
         younger: 0,
         class: spec.class,
+        is_flat,
         writes: m.writes.clone(),
         producer_idx,
         producer_line: ins.line,
@@ -715,12 +795,20 @@ fn step_asm_queue_meta(
         },
     };
     // SMEM and Clock completions cannot establish ordering for other LGKM events.
+    // Mixed FLAT vs non-FLAT operations also complete out of order on both counters,
+    // and VMEM stores can decrement vmcnt ahead of earlier VMEM loads.
     let op_unordered = matches!(spec.class, OpClass::Smem | OpClass::Clock);
+    let op_is_store = matches!(spec.class, OpClass::VmemStore | OpClass::ScratchStore);
     let push_op =
         |pending: &mut Vec<InFlightOp>, saturated: &mut bool, cap: usize, op: InFlightOp| {
             pending.retain_mut(|old| {
                 let old_unordered = matches!(old.class, OpClass::Smem | OpClass::Clock);
-                if !old_unordered && !op_unordered {
+                let old_is_store = matches!(old.class, OpClass::VmemStore | OpClass::ScratchStore);
+                let ordered_pair = !old_unordered
+                    && !op_unordered
+                    && old.is_flat == is_flat
+                    && !(op_is_store && !old_is_store);
+                if ordered_pair {
                     old.younger += 1;
                 }
                 if old.younger >= cap {

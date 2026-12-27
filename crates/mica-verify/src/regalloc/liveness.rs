@@ -396,7 +396,12 @@ fn check_matrix_inputs(
     else {
         return;
     };
-    for op in ins.srcs.iter().take(2) {
+    let lower = ins.mnemonic.trim().to_ascii_lowercase();
+    let is_mfma = lower.starts_with("v_mfma_");
+    for (si, op) in ins.srcs.iter().enumerate() {
+        if is_mfma && si == 2 {
+            continue;
+        }
         let Some((src_id, src)) = operand_phys_range(op, index, claim) else {
             continue;
         };
@@ -404,7 +409,7 @@ fn check_matrix_inputs(
             push_violation(
                 violations,
                 "MATRIX_INPUT_OVERLAP",
-                format!("instruction {pc} matrix destination overlaps a multiplicand"),
+                format!("instruction {pc} matrix destination overlaps a non-accumulator input"),
                 Some(pc),
                 dst_id.into_iter().chain(src_id).collect(),
                 Some((dst.file, dst.start, dst.count)),

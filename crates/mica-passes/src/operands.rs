@@ -24,9 +24,13 @@ pub(crate) fn ir_reads_dst(ins: &Instr) -> bool {
 }
 
 pub(crate) fn has_glc(ins: &Instr) -> bool {
-    ins.mods
-        .iter()
-        .any(|m| matches!(m, InstrMod::Flag(f) if f.eq_ignore_ascii_case("glc")))
+    ins.mods.iter().any(|m| {
+        matches!(
+            m,
+            InstrMod::Flag(f)
+                if f.eq_ignore_ascii_case("glc") || f.eq_ignore_ascii_case("sc0")
+        )
+    })
 }
 
 /// A swap may spell its second output as a source. Buffer atomics can use the
@@ -50,7 +54,7 @@ pub(crate) fn asm_accesses(
     let glc = ins
         .mods
         .iter()
-        .any(|m| matches!(m, ParsedMod::Flag(f) if f == "glc"));
+        .any(|m| matches!(m, ParsedMod::Flag(f) if f == "glc" || f == "sc0"));
     let returning = facts::is_returning_mem_atomic(name, glc);
     let no_dst = facts::is_read_only_salu(name)
         || (n == 2 && (name.starts_with("v_cmp_") || name.starts_with("v_cmpx_")))

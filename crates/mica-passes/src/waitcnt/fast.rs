@@ -27,6 +27,86 @@ impl PhysRegMask {
     }
 
     #[inline]
+    pub(crate) fn insert_ir(&mut self, file: mica_ir::RegFile, idx: u16) {
+        let i = idx as usize;
+        let word = i / 64;
+        let bit = 1u64 << (i % 64);
+        match file {
+            mica_ir::RegFile::V if word < 4 => self.v[word] |= bit,
+            mica_ir::RegFile::A if word < 4 => self.a[word] |= bit,
+            mica_ir::RegFile::S if word < 2 => self.s[word] |= bit,
+            _ => {}
+        }
+    }
+
+    #[inline]
+    pub(crate) fn contains_ir(&self, file: mica_ir::RegFile, idx: u16) -> bool {
+        let i = idx as usize;
+        let word = i / 64;
+        let bit = 1u64 << (i % 64);
+        match file {
+            mica_ir::RegFile::V if word < 4 => (self.v[word] & bit) != 0,
+            mica_ir::RegFile::A if word < 4 => (self.a[word] & bit) != 0,
+            mica_ir::RegFile::S if word < 2 => (self.s[word] & bit) != 0,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn union_assign(&mut self, other: &Self) {
+        for i in 0..4 {
+            self.v[i] |= other.v[i];
+            self.a[i] |= other.a[i];
+        }
+        self.s[0] |= other.s[0];
+        self.s[1] |= other.s[1];
+    }
+
+    #[inline]
+    pub(crate) fn union_file_assign(&mut self, file: mica_ir::RegFile, other: &Self) {
+        match file {
+            mica_ir::RegFile::V => {
+                for i in 0..4 {
+                    self.v[i] |= other.v[i];
+                }
+            }
+            mica_ir::RegFile::A => {
+                for i in 0..4 {
+                    self.a[i] |= other.a[i];
+                }
+            }
+            mica_ir::RegFile::S => {
+                self.s[0] |= other.s[0];
+                self.s[1] |= other.s[1];
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn sub_assign(&mut self, other: &Self) {
+        for i in 0..4 {
+            self.v[i] &= !other.v[i];
+            self.a[i] &= !other.a[i];
+        }
+        self.s[0] &= !other.s[0];
+        self.s[1] &= !other.s[1];
+    }
+
+    #[inline]
+    pub(crate) fn file_words(&self, file: mica_ir::RegFile) -> &[u64] {
+        match file {
+            mica_ir::RegFile::V => &self.v,
+            mica_ir::RegFile::A => &self.a,
+            mica_ir::RegFile::S => &self.s,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_any_file(&self, file: mica_ir::RegFile) -> bool {
+        self.file_words(file).iter().any(|&w| w != 0)
+    }
+
+    #[inline]
     pub(crate) fn from_slice(regs: &[PhysReg]) -> Self {
         let mut m = Self::default();
         for &r in regs {
@@ -66,6 +146,7 @@ pub(crate) struct FastWaitMeta {
 struct FastInFlightOp {
     younger: u16,
     class: OpClass,
+    is_flat: bool,
     producer_idx: u32,
     writes: PhysRegMask,
 }
@@ -82,7 +163,7 @@ pub(crate) fn precompute_fast_wait_meta(flow: &crate::flow::Flow) -> Vec<FastWai
     flow.instrs
         .iter()
         .map(|ins| {
-            if ins.mnemonic == "s_waitcnt" {
+            if ins.mnemonic.trim().eq_ignore_ascii_case("s_waitcnt") {
                 let (vm, lgkm, _) = ins.wait_counts();
                 return FastWaitMeta {
                     is_wait: true,
@@ -153,10 +234,16 @@ fn step_fast_queue(
         return;
     };
     let op_unordered = matches!(spec.class, OpClass::Smem | OpClass::Clock);
+    let op_is_store = matches!(spec.class, OpClass::VmemStore | OpClass::ScratchStore);
     let push_fast = |pending: &mut Vec<FastInFlightOp>, saturated: &mut bool, cap: u16| {
         pending.retain_mut(|old| {
             let old_unordered = matches!(old.class, OpClass::Smem | OpClass::Clock);
-            if !old_unordered && !op_unordered {
+            let old_is_store = matches!(old.class, OpClass::VmemStore | OpClass::ScratchStore);
+            let ordered_pair = !old_unordered
+                && !op_unordered
+                && old.is_flat == m.is_flat
+                && !(op_is_store && !old_is_store);
+            if ordered_pair {
                 old.younger += 1;
             }
             if old.younger >= cap {
@@ -172,6 +259,7 @@ fn step_fast_queue(
         pending.push(FastInFlightOp {
             younger: 0,
             class: spec.class,
+            is_flat: m.is_flat,
             producer_idx,
             writes: m.writes,
         });
@@ -193,7 +281,9 @@ fn fast_state_clean_at(m: &FastWaitMeta, q: &FastQueueState) -> bool {
     let cls = m.spec.map(|s| s.class);
     if matches!(cls, Some(OpClass::Barrier)) {
         return !q.vm.iter().any(|p| p.class == OpClass::VmemLdsDma)
-            && !q.lgkm.iter().any(|p| p.class == OpClass::DsWrite);
+            && !q.lgkm.iter().any(|p| {
+                p.class == OpClass::DsWrite || (p.is_flat && p.class == OpClass::VmemStore)
+            });
     }
     if q.vm.iter().any(|p| m.reads.intersects(&p.writes))
         || q.lgkm.iter().any(|p| m.reads.intersects(&p.writes))
@@ -203,7 +293,7 @@ fn fast_state_clean_at(m: &FastWaitMeta, q: &FastQueueState) -> bool {
     for (is_vm, queue) in [(true, &q.vm), (false, &q.lgkm)] {
         for pending in queue.iter().rev() {
             if m.writes.intersects(&pending.writes)
-                && !same_ordered_load_queue(cls, pending.class, is_vm)
+                && !same_ordered_load_queue(cls, m.is_flat, pending.class, pending.is_flat, is_vm)
             {
                 return false;
             }

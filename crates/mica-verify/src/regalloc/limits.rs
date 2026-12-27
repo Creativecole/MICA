@@ -8,13 +8,11 @@ use mica_ir::{Operand, Program, RegFile, WaitTarget};
 use mica_isa::TargetSpec;
 use std::collections::{BTreeMap, BTreeSet};
 
-fn sgpr_alignment(file: RegFile, count: u16) -> u16 {
-    if file != RegFile::S {
-        return 1;
-    }
-    match count {
-        2 => 2,
-        4.. => 4,
+fn tuple_alignment(file: RegFile, count: u16) -> u16 {
+    match (file, count) {
+        (RegFile::S, 2) => 2,
+        (RegFile::S, 3..) => 4,
+        (RegFile::V | RegFile::A, 2..) => 2,
         _ => 1,
     }
 }
@@ -109,11 +107,21 @@ pub(super) fn check_value_table_and_assignments<'a>(
     for (i, ins) in virtual_prog.instrs.iter().enumerate() {
         for op in ins.dsts.iter().chain(&ins.srcs) {
             if let Some((id, range)) = super::operand_phys_range(op, &val_index, claim) {
-                let alignment = sgpr_alignment(range.file, range.count);
+                let alignment = tuple_alignment(range.file, range.count);
                 if range.start % alignment != 0 {
-                    push_violation(violations, "ALIGNMENT_VIOLATION",
-                        format!("instruction {i} uses a misaligned SGPR tuple at s{} (alignment {alignment})",range.start),
-                        Some(i), id.into_iter().collect(), Some((range.file,range.start,range.count)));
+                    push_violation(
+                        violations,
+                        "ALIGNMENT_VIOLATION",
+                        format!(
+                            "instruction {i} uses a misaligned {} tuple at {}{} (alignment {alignment})",
+                            range.file.letter(),
+                            range.file.letter(),
+                            range.start
+                        ),
+                        Some(i),
+                        id.into_iter().collect(),
+                        Some((range.file, range.start, range.count)),
+                    );
                 }
             }
             match op {
@@ -262,7 +270,7 @@ pub(super) fn check_assignments_and_limits(
             }
         }
 
-        let align = v.align.max(sgpr_alignment(v.file, v.dwords));
+        let align = v.align.max(tuple_alignment(v.file, v.dwords));
         if start % align != 0 {
             push_violation(
                 violations,

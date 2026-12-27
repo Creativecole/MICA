@@ -44,7 +44,6 @@ pub fn audit_program(snap: &Snapshot, opts: StaticAuditOptions) -> Vec<Diag> {
         if ins.is_label() || ins.wait_directive.is_some() {
             continue;
         }
-        let text = ins.render(&prog.values).trim().to_owned();
         if let Some(spec) = lookup_op(&ins.mnemonic, ins.has_lds_mod()) {
             if !spec.supported_on(prog.target) {
                 diags.push(Diag {
@@ -53,7 +52,7 @@ pub fn audit_program(snap: &Snapshot, opts: StaticAuditOptions) -> Vec<Diag> {
                     instr_index: Some(idx),
                     byte_offset: None,
                     line: ins.source_line.map(|l| l as usize),
-                    instr_text: text.clone(),
+                    instr_text: ins.render(&prog.values).trim().to_owned(),
                     message: format!(
                         "`{}` is not supported on target {}",
                         ins.mnemonic,
@@ -68,7 +67,7 @@ pub fn audit_program(snap: &Snapshot, opts: StaticAuditOptions) -> Vec<Diag> {
                     instr_index: Some(idx),
                     byte_offset: None,
                     line: ins.source_line.map(|l| l as usize),
-                    instr_text: text,
+                    instr_text: ins.render(&prog.values).trim().to_owned(),
                     message: "scratch memory access indicates VGPR register spilling".to_owned(),
                 });
             }
@@ -79,7 +78,7 @@ pub fn audit_program(snap: &Snapshot, opts: StaticAuditOptions) -> Vec<Diag> {
                 instr_index: Some(idx),
                 byte_offset: None,
                 line: ins.source_line.map(|l| l as usize),
-                instr_text: text,
+                instr_text: ins.render(&prog.values).trim().to_owned(),
                 message: format!("unrecognized CDNA instruction `{}`", ins.mnemonic),
             });
         }
@@ -186,7 +185,6 @@ fn check_ir_numeric_and_addr(snap: &Snapshot, opts: StaticAuditOptions, diags: &
         let Some(spec) = lookup_op(&ins.mnemonic, ins.has_lds_mod()) else {
             continue;
         };
-        let text = ins.render(&prog.values).trim().to_owned();
 
         if opts.check_truncating_cvt {
             if ins.mnemonic == "v_rndne_f32" {
@@ -209,7 +207,7 @@ fn check_ir_numeric_and_addr(snap: &Snapshot, opts: StaticAuditOptions, diags: &
                             instr_index: Some(idx),
                             byte_offset: None,
                             line: ins.source_line.map(|l| l as usize),
-                            instr_text: text.clone(),
+                            instr_text: ins.render(&prog.values).trim().to_owned(),
                             message: format!(
                                 "`{}` rounds toward zero (truncation), introducing systematic magnitude bias; \
                                  prefer round-to-nearest (`v_rndne_f32` or `v_cvt_pk_f16_f32`)",
@@ -384,11 +382,7 @@ pub fn audit_asm_static(asm_text: &str, target: Target, opts: StaticAuditOptions
                         });
                     }
                 }
-                if !matches!(
-                    spec.class,
-                    OpClass::VmemStore | OpClass::VmemLdsDma | OpClass::DsWrite | OpClass::Branch
-                ) && !ins.mnemonic.starts_with("s_cmp")
-                {
+                if writes_first_operand(ins, spec.class) {
                     if let Some(ParsedOperand::Reg { file, start, count }) = ins.operands.first() {
                         for k in 0..*count {
                             rndne_ready.remove(&(*file, start + k));
@@ -404,7 +398,10 @@ pub fn audit_asm_static(asm_text: &str, target: Target, opts: StaticAuditOptions
                 OpClass::VmemLoad | OpClass::VmemStore | OpClass::VmemLdsDma
             );
             let norm = mica_isa::op::normalize_mnemonic(&ins.mnemonic);
-            let add = matches!(norm, "s_add_u32" | "v_add_u32" | "s_add_i32");
+            let add = matches!(
+                norm,
+                "s_add_u32" | "v_add_u32" | "v_add_co_u32" | "s_add_i32"
+            );
             let shift = matches!(
                 norm,
                 "s_lshl_b32"
@@ -466,11 +463,7 @@ pub fn audit_asm_static(asm_text: &str, target: Target, opts: StaticAuditOptions
                     }
                 }
             }
-            if !matches!(
-                spec.class,
-                OpClass::VmemStore | OpClass::VmemLdsDma | OpClass::DsWrite | OpClass::Branch
-            ) && !ins.mnemonic.starts_with("s_cmp")
-            {
+            if writes_first_operand(ins, spec.class) {
                 if let Some(ParsedOperand::Reg { file, start, count }) = ins.operands.first() {
                     for n in 0..*count {
                         mul32_taint.remove(&(*file, start.saturating_add(n)));
@@ -484,6 +477,16 @@ pub fn audit_asm_static(asm_text: &str, target: Target, opts: StaticAuditOptions
     }
 
     diags
+}
+
+fn writes_first_operand(ins: &ParsedInstruction, class: OpClass) -> bool {
+    let mut writes_zero = false;
+    crate::operands::asm_accesses(ins, Some(class), |i, _, _, write| {
+        if i == 0 && write {
+            writes_zero = true;
+        }
+    });
+    writes_zero
 }
 
 #[cfg(test)]

@@ -160,8 +160,18 @@ pub(crate) fn flow_from_instructions(
             succs[i] = pc_targets(&instrs, &labels, i)
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| format!("line {}: unresolved branch {}", ins.line, ins.text))?;
+        } else if ins.mnemonic == "s_swappc_b64" {
+            return Err(format!(
+                "line {}: unresolved indirect call {}",
+                ins.line, ins.text
+            ));
         } else if class == Some(OpClass::Branch) {
-            let dest = match ins.operands.first() {
+            let target_op = if matches!(ins.mnemonic.as_str(), "s_call_b64" | "s_cbranch_i_fork") {
+                ins.operands.get(1)
+            } else {
+                ins.operands.first()
+            };
+            let dest = match target_op {
                 Some(ParsedOperand::Symbol(name)) => labels.get(name).copied(),
                 Some(ParsedOperand::Int(d)) => numeric(&instrs, i, *d),
                 _ => None,
@@ -282,12 +292,24 @@ fn pc_targets(
         .position(|s| s.byte_offset == Some(target))?])
 }
 
+fn find_by_byte_offset(code: &[ParsedInstruction], target: u64) -> Option<usize> {
+    // Disassembled code has strictly increasing byte offsets; binary search when possible.
+    if code.first().and_then(|i| i.byte_offset).is_some()
+        && code.last().and_then(|i| i.byte_offset).is_some()
+    {
+        if let Ok(idx) = code.binary_search_by_key(&Some(target), |ins| ins.byte_offset) {
+            return Some(idx);
+        }
+    }
+    code.iter().position(|ins| ins.byte_offset == Some(target))
+}
+
 // SOPP displacements count dwords from the end of the branch, not instructions.
 fn numeric(code: &[ParsedInstruction], i: usize, d: i64) -> Option<usize> {
     let mut delta = 4 + 4 * i64::from(i16::try_from(d).ok()?);
     if let Some(pc) = code[i].byte_offset {
         let target = pc.checked_add_signed(delta)?;
-        return code.iter().position(|ins| ins.byte_offset == Some(target));
+        return find_by_byte_offset(code, target);
     }
     let mut j = i;
     let backwards = delta < 0;

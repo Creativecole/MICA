@@ -8,7 +8,7 @@ use mica_ir::{
 };
 use mica_isa::{lookup_op, op::normalize_mnemonic, OpClass, TargetSpec, WaitQueue};
 
-use super::{file_limit, ranges_overlap};
+use super::{file_limit, hw_tuple_align, ranges_overlap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SaveKey {
@@ -91,13 +91,13 @@ fn step_exec_state(state: ExecState, ins: &Instr) -> ExecState {
     if norm.starts_with("v_cmpx_") || mica_isa::facts::is_wrexec(norm) {
         return ExecState::NarrowedUnknown;
     }
-    let writes_exec = ins.dsts.iter().any(|op| {
+    let writes_exec = crate::operands::ir_writes(ins).any(|op| {
         matches!(op, Operand::Named(n) if ["exec", "exec_lo", "exec_hi"].iter().any(|reg| n.eq_ignore_ascii_case(reg)))
     });
     if writes_exec {
-        if norm == "s_mov_b64"
-            && matches!(ins.dsts.as_slice(), [Operand::Named(n)] if n.eq_ignore_ascii_case("exec"))
-        {
+        let dst_is_exec =
+            matches!(ins.dsts.as_slice(), [Operand::Named(n)] if n.eq_ignore_ascii_case("exec"));
+        if dst_is_exec && norm == "s_mov_b64" {
             if matches!(ins.srcs.first(), Some(Operand::Int(-1))) {
                 return ExecState::Full;
             }
@@ -107,10 +107,26 @@ fn step_exec_state(state: ExecState, ins: &Instr) -> ExecState {
                 }
             }
         }
+        if dst_is_exec && matches!(norm, "s_xor_b64" | "s_or_b64") {
+            if let ExecState::NarrowedFrom(Some(k)) = state {
+                let has_exec = ins
+                    .srcs
+                    .iter()
+                    .any(|op| matches!(op, Operand::Named(n) if n.eq_ignore_ascii_case("exec")));
+                let has_saved = ins.srcs.iter().any(|op| operand_save_key(op) == Some(k));
+                if has_exec && has_saved {
+                    return if norm == "s_or_b64" {
+                        ExecState::Full
+                    } else {
+                        ExecState::NarrowedFrom(Some(k))
+                    };
+                }
+            }
+        }
         return ExecState::NarrowedUnknown;
     }
     if let ExecState::NarrowedFrom(Some(k)) = state {
-        let clobbers = ins.dsts.iter().any(|op| match (k, op) {
+        let clobbers = crate::operands::ir_writes(ins).any(|op| match (k, op) {
             (SaveKey::Virt(id), Operand::Virt(d) | Operand::VirtSlice { id: d, .. }) => *d == id,
             (
                 SaveKey::PhysS(s),
@@ -213,6 +229,17 @@ pub(super) fn validate_program_values_and_operands(
                             ),
                         ));
                     }
+                    let slice_align = hw_tuple_align(base.file, *dwords);
+                    if offset % slice_align != 0 {
+                        return Err(dataflow_diag(
+                            Some(i),
+                            ins.mnemonic.clone(),
+                            format!(
+                                "instruction {i} slice offset={offset} (dwords={dwords}) on '{}' violates hardware alignment {slice_align}",
+                                base.name
+                            ),
+                        ));
+                    }
                 }
                 Operand::Phys { file, start, count } => {
                     let limit = file_limit(spec, *file);
@@ -226,6 +253,22 @@ pub(super) fn validate_program_values_and_operands(
                             instr_text: ins.mnemonic.clone(),
                             message: format!(
                                 "explicit physical operand {}[{start}:+{count}] exceeds {} limit ({limit})",
+                                file.letter(),
+                                spec.name
+                            ),
+                        });
+                    }
+                    let phys_align = hw_tuple_align(*file, *count);
+                    if start % phys_align != 0 {
+                        return Err(Diag {
+                            severity: Severity::Error,
+                            kind: DiagKind::ResourceBudget,
+                            instr_index: Some(i),
+                            byte_offset: None,
+                            line: ins.source_line.map(|l| l as usize),
+                            instr_text: ins.mnemonic.clone(),
+                            message: format!(
+                                "explicit physical operand {}[{start}:+{count}] violates {} alignment {phys_align}",
                                 file.letter(),
                                 spec.name
                             ),
@@ -258,6 +301,7 @@ pub(super) fn validate_program_values_and_operands(
 struct PendingLoad {
     younger: usize,
     unordered: bool,
+    is_flat: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -274,6 +318,7 @@ fn merge_async(
         if let Some(old) = dst.get_mut(&k) {
             old.younger = old.younger.min(v.younger);
             old.unordered |= v.unordered;
+            old.is_flat |= v.is_flat;
         } else {
             dst.insert(k, v.clone());
         }
@@ -369,14 +414,15 @@ fn step_async_regalloc(
             }
             WaitTarget::Values(vs) => {
                 let set: HashSet<ValId> = vs.iter().copied().collect();
-                for q in [&mut st.vm, &mut st.lgkm] {
+                for (q, cap) in [(&mut st.vm, max_vm), (&mut st.lgkm, max_lgkm)] {
                     let keep = q
                         .iter()
                         .filter(|((_, vid), _)| set.contains(vid))
                         .map(|(_, p)| p.younger)
                         .min();
                     if let Some(k) = keep {
-                        q.retain(|_, p| p.younger < k);
+                        let effective = if k >= cap { 0 } else { k };
+                        q.retain(|_, p| p.younger < effective);
                     }
                 }
             }
@@ -420,39 +466,47 @@ fn step_async_regalloc(
     let Some(op_spec) = lookup_op(&ins.mnemonic, ins.has_lds_mod()) else {
         return;
     };
-    let (q, cap) = match op_spec.queue {
-        WaitQueue::Vmcnt => (&mut st.vm, max_vm),
-        WaitQueue::Lgkmcnt => (&mut st.lgkm, max_lgkm),
-        _ => return,
-    };
-    // Never evict an unwaited in-flight entry merely because `cap` younger ops were issued;
-    // saturate at `cap` so only an explicit `s_waitcnt` with `keep < cap` can drain it.
+    let lower_mnem = ins.mnemonic.trim().to_ascii_lowercase();
+    let is_flat = lower_mnem.starts_with("flat_");
     let unordered = matches!(op_spec.class, OpClass::Smem | OpClass::Clock);
-    for p in q.values_mut() {
-        if !(p.unordered || unordered) {
-            p.younger = p.younger.saturating_add(1).min(cap);
-        }
-    }
-
+    let is_store = matches!(op_spec.class, OpClass::VmemStore | OpClass::ScratchStore);
     let is_load = matches!(
         op_spec.class,
         OpClass::VmemLoad | OpClass::DsRead | OpClass::Smem | OpClass::ScratchLoad | OpClass::Clock
     );
-    let returns_data = mica_isa::facts::is_returning_mem_atomic(
-        &ins.mnemonic.trim().to_ascii_lowercase(),
-        crate::operands::has_glc(ins),
-    );
-    if is_load || returns_data {
-        for op in crate::operands::ir_writes(ins) {
-            if let Some(vid) = op.virt_id() {
-                q.insert(
-                    (idx, vid),
-                    PendingLoad {
-                        younger: 0,
-                        unordered,
-                    },
-                );
+    let returns_data =
+        mica_isa::facts::is_returning_mem_atomic(&lower_mnem, crate::operands::has_glc(ins));
+    let push_to = |q: &mut BTreeMap<(usize, ValId), PendingLoad>, cap: usize| {
+        // Never evict an unwaited in-flight entry merely because `cap` younger ops were issued;
+        // saturate at `cap` so only an explicit `s_waitcnt` with `keep < cap` can drain it.
+        for p in q.values_mut() {
+            if !p.unordered && !unordered && p.is_flat == is_flat && !is_store {
+                p.younger = p.younger.saturating_add(1).min(cap);
             }
         }
+        if is_load || returns_data {
+            for op in crate::operands::ir_writes(ins) {
+                if let Some(vid) = op.virt_id() {
+                    q.insert(
+                        (idx, vid),
+                        PendingLoad {
+                            younger: 0,
+                            unordered,
+                            is_flat,
+                        },
+                    );
+                }
+            }
+        }
+    };
+    match op_spec.queue {
+        WaitQueue::Vmcnt => {
+            push_to(&mut st.vm, max_vm);
+            if is_flat {
+                push_to(&mut st.lgkm, max_lgkm);
+            }
+        }
+        WaitQueue::Lgkmcnt => push_to(&mut st.lgkm, max_lgkm),
+        _ => {}
     }
 }

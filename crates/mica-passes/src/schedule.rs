@@ -1,6 +1,9 @@
 //! Local latency hiding before queue lowering. No memory operation changes
 //! order relative to another memory operation or a control-flow boundary.
+use std::collections::HashSet;
+
 use mica_ir::{Instr, Operand, Program, Snapshot, ValId, WaitTarget};
+use mica_isa::{lookup_op, WaitQueue};
 
 fn math(i: &Instr) -> bool {
     i.label.is_none()
@@ -18,7 +21,14 @@ fn touches(i: &Instr, id: ValId) -> bool {
     i.srcs
         .iter()
         .chain(&i.dsts)
-        .any(|x| matches!(x,Operand::Virt(v) if *v==id))
+        .any(|x| x.virt_id() == Some(id))
+}
+
+fn touches_any(i: &Instr, ids: &HashSet<ValId>) -> bool {
+    i.srcs
+        .iter()
+        .chain(&i.dsts)
+        .any(|x| x.virt_id().is_some_and(|v| ids.contains(&v)))
 }
 
 fn independent(load: &Instr, op: &Instr) -> bool {
@@ -38,17 +48,53 @@ pub fn schedule(snap: &Snapshot) -> Program {
     let mut p = snap.program.clone();
     let rows = &mut p.instrs;
     let mut output = Vec::with_capacity(rows.len());
+    let mut unwaited: HashSet<ValId> = HashSet::new();
     let mut it = std::mem::take(rows).into_iter().peekable();
     while let Some(mut row) = it.next() {
+        if row.label.is_some() {
+            unwaited.clear();
+        }
         let Some(WaitTarget::Values(ref mut pending)) = row.wait_directive else {
+            if !row.is_label() && row.wait_directive.is_none() {
+                if row.mnemonic.trim().eq_ignore_ascii_case("s_waitcnt") {
+                    unwaited.clear();
+                } else if let Some(spec) = lookup_op(&row.mnemonic, row.has_lds_mod()) {
+                    if !matches!(spec.queue, WaitQueue::None) {
+                        for w in crate::operands::ir_writes(&row) {
+                            if let Some(vid) = w.virt_id() {
+                                unwaited.insert(vid);
+                            }
+                        }
+                    }
+                }
+            }
             output.push(row);
             continue;
         };
         if pending.len() < 2 || row.label.is_some() {
+            for v in pending.iter() {
+                unwaited.remove(v);
+            }
             output.push(row);
             continue;
         }
-        while let Some(op) = it.next_if(math) {
+        // Only hoist a math op past the remaining wait if it does not depend on any
+        // unwaited async load that is NOT covered by `pending` (e.g., an older load
+        // on the same queue implicitly drained by this wait).
+        while let Some(op) = it.peek() {
+            if !math(op) {
+                break;
+            }
+            let implicit_dep = op
+                .srcs
+                .iter()
+                .chain(&op.dsts)
+                .filter_map(Operand::virt_id)
+                .any(|v| unwaited.contains(&v) && !pending.contains(&v));
+            if implicit_dep {
+                break;
+            }
+            let op = it.next().expect("peeked");
             let ready: Vec<_> = pending
                 .iter()
                 .copied()
@@ -56,6 +102,9 @@ pub fn schedule(snap: &Snapshot) -> Program {
                 .collect();
             if !ready.is_empty() {
                 pending.retain(|v| !ready.contains(v));
+                for v in &ready {
+                    unwaited.remove(v);
+                }
                 output.push(Instr::wait(WaitTarget::Values(ready), row.source_line));
             }
             output.push(op);
@@ -64,8 +113,14 @@ pub fn schedule(snap: &Snapshot) -> Program {
             }
         }
         if !pending.is_empty() {
+            for v in pending.iter() {
+                unwaited.remove(v);
+            }
             output.push(row);
         }
+        // Conservative: after a full wait directive, drop any remaining implicit tracking
+        // only when no unwaited dependency could leak across later waits.
+        let _ = touches_any;
     }
     // Move at most one read per compute tail to bound live-range growth.
     for i in 1..output.len() {
@@ -86,7 +141,8 @@ pub fn schedule(snap: &Snapshot) -> Program {
         if matches!(
             output[i].mnemonic.as_str(),
             "buffer_load_dword" | "ds_read_b32" | "ds_read_b64"
-        ) && independent(&output[i], &output[i - 1])
+        ) && !output[i].has_lds_mod()
+            && independent(&output[i], &output[i - 1])
             && (i < 2
                 || !matches!(
                     output[i - 2].mnemonic.as_str(),

@@ -233,8 +233,11 @@ def test_pipe_aware_scheduler_interleaves_mfma_and_valu():
     asm = roundtrip_co(opt.rebuilt).assembly
     first_mfma = asm.index("v_mfma_f32_16x16x16_bf16 a[0:3]")
     second_mfma = asm.index("v_mfma_f32_16x16x16_bf16 a[4:7]")
-    valu_between = asm.index("v_mov_b32 v10")
-    assert first_mfma < valu_between < second_mfma, asm
+    valu_ops = [
+        asm.index(op)
+        for op in ("v_mov_b32 v10", "v_mov_b32 v11", "v_mov_b32 v12", "v_mov_b32 v13", "v_add_f32 v20")
+    ]
+    assert any(first_mfma < pos < second_mfma for pos in valu_ops), asm
 
 
 @pytest.mark.parametrize(

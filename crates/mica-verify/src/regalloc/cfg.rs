@@ -42,7 +42,7 @@ pub(super) fn compute_exec_narrowed(prog: &Program, cfg: &LocalCfg) -> Vec<bool>
     let mut queue = VecDeque::from([0]);
     while let Some(pc) = queue.pop_front() {
         let Some(state) = inputs[pc] else { continue };
-        let after = step_exec_state(state, &prog.instrs[pc]);
+        let after = step_exec_state(state, &prog.instrs[pc], prog.target);
         for &succ in &cfg.succs[pc] {
             let next = match inputs[succ] {
                 None => after,
@@ -60,7 +60,7 @@ pub(super) fn compute_exec_narrowed(prog: &Program, cfg: &LocalCfg) -> Vec<bool>
         .collect()
 }
 
-fn step_exec_state(state: ExecState, ins: &Instr) -> ExecState {
+fn step_exec_state(state: ExecState, ins: &Instr, target: mica_isa::Target) -> ExecState {
     let lower = ins.mnemonic.trim().to_ascii_lowercase();
     let norm = normalize_mnemonic(&lower);
     let is_saveexec = norm.contains("_saveexec_");
@@ -73,13 +73,13 @@ fn step_exec_state(state: ExecState, ins: &Instr) -> ExecState {
     if norm.starts_with("v_cmpx_") || norm.contains("_wrexec_") {
         return ExecState::NarrowedUnknown;
     }
-    let writes_exec = ins.dsts.iter().any(|op| {
+    let writes_exec = super::effects::writes(ins, target).any(|op| {
         matches!(op, Operand::Named(n) if matches!(n.to_ascii_lowercase().as_str(), "exec" | "exec_lo" | "exec_hi"))
     });
     if writes_exec {
-        if norm == "s_mov_b64"
-            && matches!(ins.dsts.as_slice(), [Operand::Named(n)] if n.eq_ignore_ascii_case("exec"))
-        {
+        let dst_is_exec =
+            matches!(ins.dsts.as_slice(), [Operand::Named(n)] if n.eq_ignore_ascii_case("exec"));
+        if dst_is_exec && norm == "s_mov_b64" {
             if matches!(ins.srcs.first(), Some(Operand::Int(-1))) {
                 return ExecState::Full;
             }
@@ -89,10 +89,26 @@ fn step_exec_state(state: ExecState, ins: &Instr) -> ExecState {
                 }
             }
         }
+        if dst_is_exec && matches!(norm, "s_xor_b64" | "s_or_b64") {
+            if let ExecState::NarrowedFrom(Some(k)) = state {
+                let has_exec = ins
+                    .srcs
+                    .iter()
+                    .any(|op| matches!(op, Operand::Named(n) if n.eq_ignore_ascii_case("exec")));
+                let has_saved = ins.srcs.iter().any(|op| operand_save_key(op) == Some(k));
+                if has_exec && has_saved {
+                    return if norm == "s_or_b64" {
+                        ExecState::Full
+                    } else {
+                        ExecState::NarrowedFrom(Some(k))
+                    };
+                }
+            }
+        }
         return ExecState::NarrowedUnknown;
     }
     if let ExecState::NarrowedFrom(Some(k)) = state {
-        let clobbers = ins.dsts.iter().any(|op| match (k, op) {
+        let clobbers = super::effects::writes(ins, target).any(|op| match (k, op) {
             (SaveKey::Virt(id), Operand::Virt(d) | Operand::VirtSlice { id: d, .. }) => d.0 == id,
             (
                 SaveKey::PhysS(s),

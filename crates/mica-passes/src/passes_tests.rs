@@ -330,3 +330,210 @@ fn flat_load_tracks_both_vmcnt_and_lgkmcnt() {
     crate::rewrite::equiv::verify_asm_equivalence(flat_then_ds, &rw.assembly, Target::Gfx942)
         .expect("flat_load rewrite must preserve lgkmcnt(0) and verify");
 }
+
+#[test]
+fn sc0_returning_atomic_and_flat_out_of_order_waits_are_enforced() {
+    // `sc0` is the gfx942/gfx950 returning atomic modifier; reading v4 without vmcnt(0) must fail.
+    let atomic_sc0 = r#"
+        buffer_atomic_add v4, v0, s[4:7], 0 offen sc0
+        v_add_u32 v5, v4, 1
+        s_endpgm
+    "#;
+    assert!(
+        !verify_asm_waits(atomic_sc0, Target::Gfx942).is_empty(),
+        "buffer_atomic_add with sc0 must require vmcnt wait before reading returned data"
+    );
+
+    // Mixed flat_load + global_load on vmcnt: global_load does NOT order flat_load, so vmcnt(1) is unsafe.
+    let mixed_flat = r#"
+        flat_load_dword v4, v[0:1]
+        global_load_dword v6, v[2:3], off
+        s_waitcnt vmcnt(1) lgkmcnt(0)
+        v_add_u32 v5, v4, 1
+        s_endpgm
+    "#;
+    assert!(
+        !verify_asm_waits(mixed_flat, Target::Gfx942).is_empty(),
+        "global_load must not increment flat_load younger count"
+    );
+
+    // Unwaited flat_store before s_barrier must be flagged on lgkmcnt.
+    let flat_store_bar = r#"
+        flat_store_dword v[0:1], v2
+        s_waitcnt vmcnt(0)
+        s_barrier
+        s_endpgm
+    "#;
+    assert!(
+        verify_asm_waits(flat_store_bar, Target::Gfx942)
+            .iter()
+            .any(|d| d.message.contains("lgkmcnt")),
+        "unwaited flat_store before s_barrier must require lgkmcnt(0)"
+    );
+}
+
+#[test]
+fn cdna_hazards_cover_agpr_write_mfma_waw_valu_sgpr_and_non_mfma_step() {
+    // 1. v_accvgpr_write -> MFMA reading AGPR needs 2 wait states.
+    let agpr_write = r#"
+        v_accvgpr_write_b32 a0, v0
+        v_mfma_f32_16x16x16_f16 a[0:3], v[0:1], v[2:3], a[0:3]
+        s_endpgm
+    "#;
+    assert!(
+        audit_asm_hazards_for_target(agpr_write, Target::Gfx942)
+            .iter()
+            .any(|d| d.message.contains("VALU_WRITE_AGPR_TO_MFMA")),
+        "v_accvgpr_write -> MFMA must flag VALU_WRITE_AGPR_TO_MFMA"
+    );
+
+    // 2. MFMA -> non-MFMA overwriting same dest is a WAW hazard.
+    let mfma_waw = r#"
+        v_mfma_f32_16x16x16_f16 a[0:3], v[0:1], v[2:3], a[0:3]
+        v_accvgpr_write_b32 a0, 0
+        s_endpgm
+    "#;
+    assert!(
+        audit_asm_hazards_for_target(mfma_waw, Target::Gfx942)
+            .iter()
+            .any(|d| d.message.contains("MFMA_WAW_TO_VALU")),
+        "MFMA -> overwriting VALU must flag MFMA_WAW_TO_VALU"
+    );
+
+    // 3. VALU writes SGPR -> VMEM reads SGPR requires 5 wait states.
+    let valu_sgpr_vmem = r#"
+        v_readfirstlane_b32 s4, v0
+        buffer_load_dword v1, v0, s[4:7], 0 offen
+        s_endpgm
+    "#;
+    assert!(
+        audit_asm_hazards_for_target(valu_sgpr_vmem, Target::Gfx942)
+            .iter()
+            .any(|d| d.message.contains("VALU_WRITE_SGPR_TO_VMEM")),
+        "VALU writing SGPR read by VMEM must flag VALU_WRITE_SGPR_TO_VMEM"
+    );
+
+    // 4. VALU writes SGPR -> v_readlane lane_select (op 2) flags, whereas v_writelane ssrc0 (op 1) does not.
+    let valu_sgpr_lane = r#"
+        v_readlane_b32 s20, v17, 0
+        v_writelane_b32 v14, 0, s20
+        s_endpgm
+    "#;
+    assert!(
+        audit_asm_hazards_for_target(valu_sgpr_lane, Target::Gfx942)
+            .iter()
+            .any(|d| d.message.contains("VALU_WRITE_SGPR_TO_READLANE")),
+        "VALU writing SGPR used as lane_select must flag VALU_WRITE_SGPR_TO_READLANE"
+    );
+    let valu_sgpr_data = r#"
+        v_readlane_b32 s20, v17, 0
+        v_writelane_b32 v14, s20, 0
+        s_endpgm
+    "#;
+    assert!(
+        audit_asm_hazards_for_target(valu_sgpr_data, Target::Gfx942).is_empty(),
+        "v_writelane_b32 reading VALU-written SGPR as ssrc0 (not lane_select) must not false-positive"
+    );
+
+    // 5. Intervening single v_mfma provides only 1 wait state (not 4) for non-MFMA VALU->DPP hazard.
+    let valu_mfma_dpp = r#"
+        v_add_u32 v0, v1, v2
+        v_mfma_f32_16x16x16_f16 a[0:3], v[4:5], v[6:7], a[0:3]
+        v_mov_b32_dpp v3, v0 quad_perm:[1,2,3,0]
+        s_endpgm
+    "#;
+    assert!(
+        audit_asm_hazards_for_target(valu_mfma_dpp, Target::Gfx942)
+            .iter()
+            .any(|d| d.message.contains("VALU_WRITE_VGPR_TO_DPP")),
+        "single intervening v_mfma must provide only 1 wait state for VALU->DPP (still needs 1)"
+    );
+}
+
+#[test]
+fn mfma_scale_inputs_and_exec_ifelse_regalloc_are_sound() {
+    use mica_ir::{Instr, Operand, Program, RegFile, Snapshot, ValId, ValueDef};
+
+    // v_mfma_scale_f32_16x16x128_f8f6f4 destination must not alias scaleA (src 3) or scaleB (src 4).
+    let prog = Program {
+        name: "mfma_scale_alloc".into(),
+        target: Target::Gfx950,
+        wgsize: 64,
+        lds_bytes: 0,
+        args: vec![],
+        values: vec![
+            ValueDef {
+                id: ValId(0),
+                name: "a".into(),
+                file: RegFile::V,
+                dwords: 8,
+                align: 2,
+                pinned: None,
+                entry_live: true,
+            },
+            ValueDef {
+                id: ValId(1),
+                name: "b".into(),
+                file: RegFile::V,
+                dwords: 8,
+                align: 2,
+                pinned: None,
+                entry_live: true,
+            },
+            ValueDef {
+                id: ValId(2),
+                name: "sa".into(),
+                file: RegFile::V,
+                dwords: 1,
+                align: 1,
+                pinned: None,
+                entry_live: true,
+            },
+            ValueDef {
+                id: ValId(3),
+                name: "sb".into(),
+                file: RegFile::V,
+                dwords: 1,
+                align: 1,
+                pinned: None,
+                entry_live: true,
+            },
+            ValueDef {
+                id: ValId(4),
+                name: "dst".into(),
+                file: RegFile::V,
+                dwords: 4,
+                align: 2,
+                pinned: None,
+                entry_live: false,
+            },
+        ],
+        instrs: vec![
+            Instr::op(
+                "v_mfma_scale_f32_16x16x128_f8f6f4",
+                vec![Operand::Virt(ValId(4))],
+                vec![
+                    Operand::Virt(ValId(0)),
+                    Operand::Virt(ValId(1)),
+                    Operand::Int(0),
+                    Operand::Virt(ValId(2)),
+                    Operand::Virt(ValId(3)),
+                ],
+                vec![],
+            ),
+            Instr::op("s_endpgm", vec![], vec![], vec![]),
+        ],
+        user_sgpr_count: 2,
+        workgroup_ids: [false, false, false],
+    };
+    let snap = Snapshot::build(prog).unwrap();
+    let (_placed, rep) = crate::allocate_registers(&snap).unwrap();
+    let dst = rep.assignments[&4];
+    let sa = rep.assignments[&2];
+    let sb = rep.assignments[&3];
+    assert_eq!(dst % 2, 0, "4-dword VGPR must be even-aligned");
+    assert!(
+        !(sa >= dst && sa < dst + 4) && !(sb >= dst && sb < dst + 4),
+        "scaleA ({sa}) and scaleB ({sb}) must not overlap dst v[{dst}:+4]"
+    );
+}

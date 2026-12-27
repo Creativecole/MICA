@@ -5,9 +5,13 @@ use mica_ir::{Instr, InstrMod, Operand};
 use mica_isa::{lookup_isa_operand_dirs, op::normalize_mnemonic, OpClass, Target};
 
 fn glc(ins: &Instr) -> bool {
-    ins.mods
-        .iter()
-        .any(|m| matches!(m, InstrMod::Flag(f) if f.eq_ignore_ascii_case("glc")))
+    ins.mods.iter().any(|m| {
+        matches!(
+            m,
+            InstrMod::Flag(f)
+                if f.eq_ignore_ascii_case("glc") || f.eq_ignore_ascii_case("sc0")
+        )
+    })
 }
 
 fn data_inout(m: &str) -> bool {
@@ -25,7 +29,8 @@ pub(super) fn async_result(ins: &Instr, class: OpClass) -> bool {
         | OpClass::Clock => true,
         OpClass::DsWrite => {
             let m = ins.mnemonic.trim().to_ascii_lowercase();
-            m.contains("_rtn") || matches!(m.as_str(), "ds_append" | "ds_consume")
+            m.contains("_rtn")
+                || matches!(m.as_str(), "ds_append" | "ds_consume" | "ds_ordered_count")
         }
         OpClass::VmemStore | OpClass::ScratchStore => {
             glc(ins) && ins.mnemonic.to_ascii_lowercase().contains("_atomic_")
