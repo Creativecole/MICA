@@ -106,11 +106,9 @@ pub fn emulate_with_trace(
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
+    let prepared = runner::prepare(image, symbol, groups, args, buffers)?;
     runner::execute(
-        image,
-        symbol,
-        groups,
-        args,
+        &prepared,
         buffers,
         config,
         runner::ScheduleMode::Forward,
@@ -173,32 +171,21 @@ pub fn emulate_checked_seeded(
     };
     // The caller's storage stays pristine until the final swap. Only the first
     // replay overlaps the baseline, so every later run can reuse the same buffer.
+    let prepared = runner::prepare(image, symbol, groups, args, buffers)?;
     let mut baseline = buffers.to_vec();
     let mut scratch = buffers.to_vec();
     let half_cpus = (cpus / 2).max(1);
     let (report, first) = std::thread::scope(|scope| {
         let forward = scope.spawn(|| {
             runner::execute(
-                image,
-                symbol,
-                groups,
-                args,
+                &prepared,
                 &mut baseline,
                 config,
                 runner::ScheduleMode::Forward,
                 half_cpus,
             )
         });
-        let first = runner::execute(
-            image,
-            symbol,
-            groups,
-            args,
-            &mut scratch,
-            None,
-            first_mode,
-            half_cpus,
-        );
+        let first = runner::execute(&prepared, &mut scratch, None, first_mode, half_cpus);
         (forward.join(), first)
     });
     let report = report.map_err(|_| "baseline emulator thread panicked")??;
@@ -206,7 +193,7 @@ pub fn emulate_checked_seeded(
     compare_replay(&baseline, &scratch, &first_label)?;
     for (label, mode) in schedules {
         scratch.clone_from_slice(buffers);
-        runner::execute(image, symbol, groups, args, &mut scratch, None, mode, cpus)?;
+        runner::execute(&prepared, &mut scratch, None, mode, cpus)?;
         compare_replay(&baseline, &scratch, &label)?;
     }
     buffers.swap_with_slice(&mut baseline);

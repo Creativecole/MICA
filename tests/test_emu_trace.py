@@ -148,3 +148,18 @@ def test_pmc_samples_require_one_dispatch(tmp_path):
         log.write_text(header + invalid)
         with pytest.raises((ValueError, RuntimeError)):
             counters(tmp_path, ["plain", "xor"], "conflicts")
+
+
+def test_batched_grid_replay_matches_serial_trace():
+    kernel = compile(build_vadd())
+    n = 513 * 256 - 3
+    x = np.arange(n, dtype="f")
+    y = np.ones_like(x)
+    out = np.zeros_like(x)
+    launch = dict(grid=(513, 1, 1), args=(x, y, out, n))
+    serial = kernel.emulate(**launch, trace=TraceConfig(limit=1))
+    serial.pop("trace")
+    out.fill(0)
+    replay = kernel.emulate(**launch, check_async=True, async_schedules=1, async_seed=7)
+    np.testing.assert_array_equal(out, x + y)
+    assert replay == serial

@@ -169,7 +169,7 @@ pub(crate) struct Banks {
     #[serde(skip)]
     hot_totals: HotCounts,
     #[serde(skip)]
-    by_pc_hot: Vec<Option<HotSite>>,
+    by_pc_hot: Vec<Option<Box<HotSite>>>,
 }
 
 impl Banks {
@@ -292,10 +292,12 @@ impl super::Report {
         };
         self.lds.hot_totals.add(ways);
         if let Some(slot) = self.lds.by_pc_hot.get_mut(self.pc_idx) {
-            let site = slot.get_or_insert_with(|| HotSite {
-                pc: self.pc,
-                mnemonic: static_lds_name(op),
-                counts: HotCounts::default(),
+            let site = slot.get_or_insert_with(|| {
+                Box::new(HotSite {
+                    pc: self.pc,
+                    mnemonic: static_lds_name(op),
+                    counts: HotCounts::default(),
+                })
             });
             site.counts.add(ways);
         }

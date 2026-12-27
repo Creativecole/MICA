@@ -1,9 +1,6 @@
 //! AMDHSA kernel launch, workgroup scheduling, and parallel wave execution.
 
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc, Barrier, Mutex,
-};
+use std::sync::{Arc, Barrier, Mutex};
 
 use mica_audit::{read_code_object, select_bundle_slice, KernelEntry, MpValue};
 
@@ -318,20 +315,6 @@ impl LaunchCtx<'_> {
             waves.reverse();
         }
         waves
-    }
-
-    fn run_isolated_wg(
-        &self,
-        coord: (u32, u32, u32),
-        base_global: &[Vec<u8>],
-    ) -> Result<(Report, WgMemResult), String> {
-        let mut local_report = self.new_report();
-        let mut mem = MemSpace::Parallel(WgMem::new(base_global));
-        run_workgroup(self, coord, &mut mem, &mut local_report, None)?;
-        let MemSpace::Parallel(wg_mem) = mem else {
-            unreachable!()
-        };
-        Ok((local_report, wg_mem.finish()))
     }
 }
 
@@ -685,17 +668,23 @@ fn run_workgroup_interleaved(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn execute(
+/// Decoding and ABI validation are independent of wave order.
+pub(crate) struct Prepared {
+    kernel: KernelEntry,
+    target: mica_isa::Target,
+    program: Program,
+    groups: (u32, u32, u32),
+    wg: usize,
+    data: Vec<u8>,
+}
+
+pub(crate) fn prepare(
     image: &[u8],
     symbol: &str,
     groups: (u32, u32, u32),
     args: &[(bool, u64)],
-    buffers: &mut [Vec<u8>],
-    config: Option<TraceConfig>,
-    schedule: ScheduleMode,
-    max_threads: usize,
-) -> Result<Report, String> {
+    buffers: &[Vec<u8>],
+) -> Result<Prepared, String> {
     if groups.0 == 0 || groups.1 == 0 || groups.2 == 0 {
         return Err("empty grid".into());
     }
@@ -703,13 +692,35 @@ pub(crate) fn execute(
     let obj = read_code_object(image).map_err(|e| e.to_string())?;
     let k = obj
         .kernels
-        .iter()
+        .into_iter()
         .find(|k| k.name == symbol)
         .ok_or_else(|| format!("unknown kernel {symbol}"))?;
-    let (wg, data) = launch(k, image[8], groups, args, buffers)?;
-    let program = decode(k, obj.target)?;
+    let (wg, data) = launch(&k, image[8], groups, args, buffers)?;
+    let program = decode(&k, obj.target)?;
+
+    Ok(Prepared {
+        kernel: k,
+        target: obj.target,
+        program,
+        groups,
+        wg,
+        data,
+    })
+}
+
+pub(crate) fn execute(
+    prepared: &Prepared,
+    buffers: &mut [Vec<u8>],
+    config: Option<TraceConfig>,
+    schedule: ScheduleMode,
+    max_threads: usize,
+) -> Result<Report, String> {
+    let k = &prepared.kernel;
+    let symbol = k.name.as_str();
+    let program = &prepared.program;
+    let (wg, groups, target) = (prepared.wg, prepared.groups, prepared.target);
     let mut report = Report::new_hot(
-        obj.target.spec().lds_banks as usize,
+        target.spec().lds_banks as usize,
         program.instrs.len(),
         program.mnemonics.len(),
     );
@@ -735,17 +746,17 @@ pub(crate) fn execute(
     if !has_z && groups.2 != 1 {
         return Err("grid Z requires workgroup ID Z".into());
     }
-    if desc.lds_bytes > obj.target.spec().lds_bytes_per_cu {
+    if desc.lds_bytes > target.spec().lds_bytes_per_cu {
         return Err("LDS exceeds target limit".into());
     }
     let (_, kd) = k.descriptor_image.as_ref().unwrap();
     let ctx = LaunchCtx {
         symbol,
-        target: obj.target,
+        target,
         base_vaddr: k.vaddr,
-        program: &program,
+        program,
         wg,
-        data: &data,
+        data: &prepared.data,
         lds_words: desc.lds_bytes as usize / 4,
         private_bytes: desc.private_bytes as usize,
         agprs: desc.agpr_count as usize,
@@ -764,132 +775,112 @@ pub(crate) fn execute(
         schedule,
     };
 
-    let total_groups = (groups.0 as usize) * (groups.1 as usize) * (groups.2 as usize);
+    let total_groups = (groups.0 as usize)
+        .checked_mul(groups.1 as usize)
+        .and_then(|v| v.checked_mul(groups.2 as usize))
+        .ok_or("grid too large")?;
     let rev = schedule.is_reverse();
-    let order = |n: u32| (0..n).map(move |i| if rev { n - 1 - i } else { i });
-    let mut coords = Vec::with_capacity(total_groups);
-    for z in order(groups.2) {
-        for y in order(groups.1) {
-            for x in order(groups.0) {
-                coords.push((x, y, z));
-            }
-        }
-    }
+    let coord = |idx: usize| {
+        let i = if rev { total_groups - 1 - idx } else { idx };
+        let row = i / groups.0 as usize;
+        (
+            (i % groups.0 as usize) as u32,
+            (row % groups.1 as usize) as u32,
+            (row / groups.1 as usize) as u32,
+        )
+    };
     let mut rng_state = match schedule {
         ScheduleMode::Randomized(seed) => seed.max(1),
         _ => 1,
     };
+    let waves = wg.div_ceil(64);
     if matches!(schedule, ScheduleMode::Randomized(_)) {
+        let mut coords = Vec::new();
+        coords
+            .try_reserve_exact(total_groups)
+            .map_err(|_| "grid too large")?;
+        coords.extend((0..total_groups).map(coord));
         shuffle(&mut coords, &mut rng_state);
-    }
-
-    let is_rand = matches!(schedule, ScheduleMode::Randomized(_));
-    let use_parallel = !is_rand && config.is_none() && total_groups > 1 && max_threads > 1;
-    let num_waves_per_wg = wg.div_ceil(64);
-    let use_parallel_waves_single = !is_rand
-        && config.is_none()
-        && total_groups == 1
-        && num_waves_per_wg > 1
-        && max_threads > 1;
-    let mut need_seq_fallback = !use_parallel && !use_parallel_waves_single;
-
-    if use_parallel_waves_single {
-        let base_ref: &[Vec<u8>] = buffers;
-        let (raw_conflict, wr, wave_mems) =
-            run_workgroup_parallel_waves(&ctx, coords[0], base_ref)?;
-        if raw_conflict {
-            need_seq_fallback = true;
-        } else {
-            commit_writes(buffers, &wave_mems);
-            report.merge_hot(&wr);
-        }
-    } else if use_parallel {
-        let n_workers = max_threads.min(total_groups);
-        let par_waves_in_wg = num_waves_per_wg > 1
-            && total_groups.saturating_mul(num_waves_per_wg) <= max_threads * 2;
-        let base_ref: &[Vec<u8>] = buffers;
-        type WgOutcome = Result<(Report, WgMemResult), String>;
-        let results: Vec<Mutex<Option<WgOutcome>>> =
-            (0..total_groups).map(|_| Mutex::new(None)).collect();
-
-        let ctx_ref = &ctx;
-        let coords_ref = &coords;
-        if total_groups >= n_workers * 4 {
-            // Static chunking avoids per-workgroup atomic/mutex contention on large grids.
-            let chunk = total_groups.div_ceil(n_workers);
-            std::thread::scope(|s| {
-                for w_id in 0..n_workers {
-                    let start = w_id * chunk;
-                    let end = (start + chunk).min(total_groups);
-                    if start >= end {
-                        continue;
-                    }
-                    let results = &results;
-                    s.spawn(move || {
-                        for idx in start..end {
-                            let res = ctx_ref.run_isolated_wg(coords_ref[idx], base_ref);
-                            *results[idx].lock().unwrap() = Some(res);
-                        }
-                    });
-                }
-            });
-        } else {
-            let next = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..n_workers {
-                    let next = &next;
-                    let results = &results;
-                    s.spawn(move || loop {
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        if idx >= total_groups {
-                            break;
-                        }
-                        let res = if par_waves_in_wg {
-                            run_workgroup_parallel_waves(ctx_ref, coords_ref[idx], base_ref)
-                                .and_then(|(raw_conflict, wr, wave_mems)| {
-                                    if raw_conflict {
-                                        ctx_ref.run_isolated_wg(coords_ref[idx], base_ref)
-                                    } else {
-                                        Ok((wr, merge_wave_mem_results(wave_mems, base_ref.len())))
-                                    }
-                                })
-                        } else {
-                            ctx_ref.run_isolated_wg(coords_ref[idx], base_ref)
-                        };
-                        *results[idx].lock().unwrap() = Some(res);
-                    });
-                }
-            });
-        }
-
-        let mut wg_reports = Vec::with_capacity(total_groups);
-        let mut wg_mems = Vec::with_capacity(total_groups);
-        for slot in results {
-            let (lr, lm) = slot.into_inner().unwrap().expect("workgroup slot filled")?;
-            wg_reports.push(lr);
-            wg_mems.push(lm);
-        }
-        if has_inter_wg_raw_conflict(&wg_mems, buffers.len()) {
-            need_seq_fallback = true;
-        } else {
-            commit_writes(buffers, &wg_mems);
-            for lr in &wg_reports {
-                report.merge_hot(lr);
-            }
-        }
-    }
-
-    if need_seq_fallback {
         let mut mem = MemSpace::Direct(buffers);
-        for coord in coords {
-            if is_rand {
-                run_workgroup_interleaved(&ctx, coord, &mut mem, &mut report, &mut rng_state)?;
+        for group in coords {
+            run_workgroup_interleaved(&ctx, group, &mut mem, &mut report, &mut rng_state)?;
+        }
+    } else if config.is_some() || max_threads == 1 || (total_groups == 1 && waves == 1) {
+        let mut mem = MemSpace::Direct(buffers);
+        for group in (0..total_groups).map(coord) {
+            run_workgroup(&ctx, group, &mut mem, &mut report, config.as_ref())?;
+        }
+    } else if total_groups == 1 {
+        let (conflict, counts, writes) = run_workgroup_parallel_waves(&ctx, coord(0), buffers)?;
+        if conflict {
+            run_workgroup(
+                &ctx,
+                coord(0),
+                &mut MemSpace::Direct(buffers),
+                &mut report,
+                None,
+            )?;
+        } else {
+            commit_writes(buffers, &writes);
+            report.merge_hot(&counts);
+        }
+    } else {
+        // Each batch sees the committed prefix in schedule order. Discard
+        // speculative counts and writes together on an intra-batch RAW.
+        const BATCH: usize = 512;
+        let parallel_waves = waves > 1 && total_groups.saturating_mul(waves) <= max_threads * 2;
+        for start in (0..total_groups).step_by(BATCH) {
+            let end = start.saturating_add(BATCH).min(total_groups);
+            let chunk = (end - start).div_ceil(max_threads);
+            let base = &*buffers;
+            let ctx_ref = &ctx;
+            let mut local = ctx.new_report();
+            let mut memories = Vec::with_capacity(end - start);
+            std::thread::scope(|scope| -> Result<(), String> {
+                let mut handles = Vec::new();
+                for first in (start..end).step_by(chunk) {
+                    handles.push(scope.spawn(move || -> Result<_, String> {
+                        let mut counts = ctx_ref.new_report();
+                        let mut writes = Vec::new();
+                        for group in (first..(first + chunk).min(end)).map(coord) {
+                            if parallel_waves {
+                                let (conflict, r, mem) =
+                                    run_workgroup_parallel_waves(ctx_ref, group, base)?;
+                                if !conflict {
+                                    counts.merge_hot(&r);
+                                    writes.push(merge_wave_mem_results(mem, base.len()));
+                                    continue;
+                                }
+                            }
+                            let mut mem = MemSpace::Parallel(WgMem::new(base));
+                            run_workgroup(ctx_ref, group, &mut mem, &mut counts, None)?;
+                            let MemSpace::Parallel(wg) = mem else {
+                                unreachable!()
+                            };
+                            writes.push(wg.finish());
+                        }
+                        Ok((counts, writes))
+                    }));
+                }
+                for handle in handles {
+                    let (counts, mut writes) =
+                        handle.join().map_err(|_| "workgroup worker panicked")??;
+                    local.merge_hot(&counts);
+                    memories.append(&mut writes);
+                }
+                Ok(())
+            })?;
+            if has_inter_wg_raw_conflict(&memories, buffers.len()) {
+                let mut mem = MemSpace::Direct(buffers);
+                for group in (start..end).map(coord) {
+                    run_workgroup(&ctx, group, &mut mem, &mut report, None)?;
+                }
             } else {
-                run_workgroup(&ctx, coord, &mut mem, &mut report, config.as_ref())?;
+                commit_writes(buffers, &memories);
+                report.merge_hot(&local);
             }
         }
     }
-
     report.finalize(&program.mnemonics);
     Ok(report)
 }
