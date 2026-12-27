@@ -231,6 +231,24 @@ Importing `inference_bench.linear` registers `torch.ops.mica.linear`, and import
 
 For `M <= 16`, `linear` selects decode in the input dtype. Explicit `"decode"` uses the same rule at any M. Contiguous BF16 weights stay in their original storage. For larger batches, auto dispatch selects v1 for FP32, v2 for BF16 through 64 rows and v3 for BF16 above 64 rows. MFMA paths zero-pad inputs and crop outputs. These thresholds have no hardware timing data yet.
 
+Use `linear(x, w, "decode_bf16x2")` to request packed decode. To tune auto dispatch, pass representative BF16 tensors on the deployment device. The following example runs on the CPU emulator.
+
+```python
+import torch
+from inference_bench.linear import linear, use_gemm_dispatch
+from inference_bench.tune_linear import tune_linear
+from mica.autotune import build_gemm_dispatch_table
+
+x = torch.ones(32, 64, dtype=torch.bfloat16)
+w = torch.ones(128, 64, dtype=torch.bfloat16)
+table = build_gemm_dispatch_table([(32, 128, 64)], target="gfx942")
+tuned = tune_linear(table, [(x, w), (x[:1], w)])
+with use_gemm_dispatch(tuned):
+    assert linear(x, w).shape == (32, 128)
+```
+
+The tuner checks outputs against default auto dispatch and alternates warm calls for seven rounds. It keeps a candidate if its median time drops by at least 5%. CPU and ROCm timing results stay separate. Use one example per shape. Explicit kernel choices take priority. Unmatched shapes and Split-K workspaces above `max_workspace_bytes` (64 MiB by default) fall back to auto. Passing a static table directly skips the timing filter.
+
 On seed 7 (`gfx942` CPU model), `gemm_v3` plain and XOR at 128×128×256 matched NumPy with conflicted LDS phases dropping from 2,560/3,584 to 0/3,584.
 
 ## ROCm Hardware Tests

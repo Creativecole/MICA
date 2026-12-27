@@ -318,3 +318,68 @@ def test_decode_bf16_overlapping_rows_and_logical_negation():
         torch.testing.assert_close(linear(x, w), expected, rtol=0, atol=0)
     with pytest.raises(ValueError, match="decode_bf16 requires BF16"):
         linear(w.float(), w.float(), "decode_bf16")
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_auto_table_exact_shape_split_and_budget(target):
+    from inference_bench.linear import linear, select, use_gemm_dispatch
+    from mica.autotune import build_gemm_dispatch_table
+
+    shapes = [(32, 128, 64), (32, 128, 1024)]
+    table = build_gemm_dispatch_table(shapes, target=target)
+    with use_gemm_dispatch(table):
+        for m, n, k in shapes:
+            a, w = [torch.randint(-2, 3, (k, r)).T.bfloat16() for r in (m, n)]
+            choice = select(a, w, "auto")
+            assert choice.cfg.target == target
+            assert (choice.cfg.split_k > 1) == (k == 1024)
+            torch.testing.assert_close(linear(a, w), a.float() @ w.float().T, rtol=0, atol=0)
+            assert select(a, w, "v2") == "v2"
+            assert select(a[:17], w, "auto") == "v2"
+            assert select(a.float(), w.float(), "auto") == "v1"
+        table["shapes"]["32x128x1024"]["workspace_bytes"] = 0
+        with use_gemm_dispatch(table, max_workspace_bytes=0):
+            assert select(a, w, "auto") == "v2"
+        assert select(a, w, "auto") == choice
+    assert select(a, w, "auto") == "v2"
+    with pytest.raises(ValueError, match="preset"):
+        with use_gemm_dispatch(dict(table, target="gfx942" if target == "gfx950" else "gfx950")):
+            pass
+
+
+def test_packed_bf16_decode_opt_in():
+    from inference_bench.linear import linear, select
+
+    a, w = [torch.randn(r, 2050).bfloat16() for r in (2, 3)]
+    assert select(a, w, "auto") == "decode_bf16"
+    torch.testing.assert_close(linear(a, w, "decode_bf16x2"), a.float() @ w.float().T,
+                               atol=1e-4, rtol=1e-5)
+    with pytest.raises(ValueError, match="even K"):
+        linear(a[:, 1:], w[:, 1:], "decode_bf16x2")
+
+
+def test_tune_linear_rejects_slower_candidates(monkeypatch):
+    from inference_bench import tune_linear as tuning
+    from inference_bench.linear import linear, select, use_gemm_dispatch
+    from mica.autotune import build_gemm_dispatch_table
+
+    table = build_gemm_dispatch_table([(32, 128, 64)])
+    w = torch.ones(128, 64, dtype=torch.bfloat16)
+    a, b = w[:1], w[:32]
+
+    def elapsed(x, w):
+        if select(x, w, "auto") in ("decode_bf16", "v2"):
+            return 10
+        return 5 if x.shape[0] == 1 else 12
+
+    monkeypatch.setattr(tuning, "_sample", elapsed)
+    tuned = tuning.tune_linear(table, [(a, w), (b, w)], repeats=3)
+    assert tuned["measured_on"] == "cpu"
+    assert list(tuned["shapes"]) == ["1x128x64"]
+    compiled = torch.compile(linear, backend="eager", fullgraph=True)
+    with use_gemm_dispatch(tuned):
+        torch.testing.assert_close(compiled(a, w), a.float() @ w.float().T)
+        assert select(a, w, "auto") == "decode_bf16x2"
+        assert select(b, w, "auto") == "v2"
+    with use_gemm_dispatch(dict(tuned, measured_on="cuda")):
+        assert select(a, w, "auto") == "decode_bf16"

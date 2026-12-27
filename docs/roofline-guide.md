@@ -37,7 +37,7 @@ times each method and collects counters after validation succeeds.
 - `timing.json` records unprofiled GPU event medians for decode (1,4096,4096)
   and GEMM v1, v2, v3 plain and v3 XOR (1024,1024,1024) under `--shapes default`,
   or larger LLM and GEMM v5 vs hipBLASLt sweeps under `--shapes llm|hipblaslt|all`.
-  The LLM sweep pairs FP32 and BF16 decode at (1,8192,8192) with the same integer inputs.
+  The LLM sweep compares FP32, scalar BF16 and packed BF16 decode at (1,8192,8192) with the same integer inputs.
   Each shape runs MICA, rocBLAS GEMM Ex, hipBLASLt (with cached plans outside the
   timed loop when available), and PyTorch mm on the same small integer inputs.
   The timing excludes compilation, heuristic planning, packing and padding. It includes 20
@@ -53,6 +53,14 @@ The MI300X roof uses `MI300X_CEILING` (5.3 TB/s HBM, 163.4 FP32 TFLOP/s and 1,30
 `--target gfx950` selects `MI355X_CEILING` modeling assumptions.
 Effective bandwidth counts one read per input and one write per output.
 Actual HBM traffic, clock stability and sustained ceilings require separate measurements.
+
+## Calibrate GEMM dispatch
+
+On a ROCm host, set `CLOCK_MHZ` to the sustained clock observed under load and run
+`uv run --with torch python -m tools.calibrate_gemm --target gfx942 --clock-mhz "$CLOCK_MHZ" > rates.json`.
+Use `gfx950` on CDNA 4. The probe checks FP32 vector addition, then times one workgroup and a 768 MiB stream. It uses the small launch as an overhead estimate and the difference to estimate effective bandwidth. Both include runtime effects.
+
+Load the JSON object with `GemmCalibration(**rates)` from `mica.autotune` and pass it as `calibration=` to `build_gemm_dispatch_table`. Each stage adds launch overhead to the larger of simulated compute time and minimum traffic time. The model counts partial writes and reads separately. The table retains `hardware=NOT_RUN` until candidates are timed. Cache reuse, clock changes and contention can change the ranking.
 
 ## 1. Establish empirical ceilings
 

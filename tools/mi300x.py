@@ -22,6 +22,7 @@ from tools import mi300x_validation as validation
 SHAPES = {"decode": (1, 4096, 4096), **dict.fromkeys(("v1", "v2", "plain", "v3"), (1024, 1024, 1024))}
 LLM_SHAPES = {
     "decode_8192": (1, 8192, 8192),
+    "decode_bf16x2_8192": (1, 8192, 8192),
     "decode_bf16_8192": (1, 8192, 8192),
     "v3_4096": (4096, 4096, 4096),
     "v3_8192_4096": (4096, 8192, 4096),
@@ -46,6 +47,8 @@ def _select_shapes(preset):
 
 
 def _shape_kind(label, m=None):
+    if label.startswith("decode_bf16x2"):
+        return "decode_bf16x2"
     if label.startswith("decode_bf16"):
         return "decode_bf16"
     if label.startswith("decode"):
