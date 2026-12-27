@@ -116,7 +116,7 @@ def repair_waits(image: bytes) -> bytes:
 
 def compact_waits(image: bytes) -> bytes:
     """Fold consecutive explicit waits in a single-entry ELF and verify the result."""
-    return _native.compact_waits(image)
+    return _native.compact_waits(bytes(image))
 
 
 @dataclass(frozen=True)

@@ -39,8 +39,9 @@ class MFMAAtom:
     a_dwords: int
     b_dwords: int
     acc_dwords: int
-    elem_bytes: int
+    elem_bytes: int | float
     targets: tuple[str, ...] = ("gfx942", "gfx950")
+    scaled: bool = False
 
     def __post_init__(self) -> None:
         if self.m not in (16, 32) or self.n != self.m:
@@ -58,7 +59,7 @@ class MFMAAtom:
 
     @property
     def k_bytes(self) -> int:
-        return self.k * self.elem_bytes
+        return int(self.k * self.elem_bytes)
 
     @classmethod
     def for_target(cls, dtype: str = "bf16", *, target: str = "gfx942", m: int = 16) -> MFMAAtom:
@@ -124,9 +125,11 @@ class MFMAAtom:
         b_frag: Val | ValSlice,
         c: Val | int | None = None,
         *,
+        scale_a: Val | ValSlice | None = None,
+        scale_b: Val | ValSlice | None = None,
         comment: str | None = None,
     ) -> None:
-        """Validate fragment widths and target compatibility, then emit `b.mfma(...)`."""
+        """Validate fragment widths and target compatibility, then emit the MFMA instruction."""
         if b.target not in self.targets:
             raise ValueError(f"{self.mnemonic} requires target in {self.targets}, got {b.target!r}")
         if acc.dwords != self.acc_dwords:
@@ -135,7 +138,18 @@ class MFMAAtom:
             raise ValueError(f"{self.mnemonic} expects {self.a_dwords}-dword A frag, got {a_frag.dwords}")
         if b_frag.dwords != self.b_dwords:
             raise ValueError(f"{self.mnemonic} expects {self.b_dwords}-dword B frag, got {b_frag.dwords}")
-        b.mfma(self.mnemonic, acc, a_frag, b_frag, c, comment=comment)
+        if self.scaled:
+            if scale_a is None or scale_b is None:
+                raise ValueError(f"{self.mnemonic} requires scale_a and scale_b operands")
+            b.emit(
+                O.mfma_scale_mxfp4_16x16x128(
+                    acc, a_frag, b_frag, scale_a, scale_b, c=c, comment=comment
+                )
+            )
+        else:
+            if scale_a is not None or scale_b is not None:
+                raise ValueError(f"{self.mnemonic} does not accept scale_a/scale_b operands")
+            b.mfma(self.mnemonic, acc, a_frag, b_frag, c, comment=comment)
 
 
 MFMA_16X16X16_BF16 = MFMAAtom(
@@ -154,7 +168,16 @@ MFMA_16X16X32_FP8 = MFMAAtom(
     "v_mfma_f32_16x16x32_fp8_fp8", 16, 16, 32, a_dwords=2, b_dwords=2, acc_dwords=4, elem_bytes=1, targets=("gfx942", "gfx950")
 )
 MFMA_16X16X128_FP4 = MFMAAtom(
-    "v_mfma_scale_f32_16x16x128_f8f6f4", 16, 16, 128, a_dwords=8, b_dwords=8, acc_dwords=4, elem_bytes=1, targets=("gfx950",)
+    "v_mfma_scale_f32_16x16x128_f8f6f4",
+    16,
+    16,
+    128,
+    a_dwords=4,
+    b_dwords=4,
+    acc_dwords=4,
+    elem_bytes=0.5,
+    targets=("gfx950",),
+    scaled=True,
 )
 
 

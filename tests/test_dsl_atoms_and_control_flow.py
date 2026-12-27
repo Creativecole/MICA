@@ -489,3 +489,38 @@ def test_atoms_copy_interleave_and_control_flow_validation() -> None:
     with pytest.raises(RuntimeError, match="must immediately follow"):
         with b942.otherwise():
             pass
+
+    # b.V.f32(1) coerces int to float 1.0, and priority validates `restore` upfront.
+    b_f = Builder("f32_init_and_prio", Args(), target="gfx942", wgsize=64)
+    v_one = b_f.V.f32(1)
+    assert v_one.dtype == "f32"
+    assert b_f._instrs[0]["srcs"] == [{"Float": "1.0"}]
+    with pytest.raises(ValueError, match="restore level"):
+        with b_f.priority(1, restore=4):
+            pass
+
+    # MFMA_16X16X128_FP4 has 4-dword A/B fragments, 64-byte K, and requires scale_a/scale_b.
+    from mica import MFMA_16X16X128_FP4
+    assert MFMA_16X16X128_FP4.a_dwords == 4
+    assert MFMA_16X16X128_FP4.b_dwords == 4
+    assert MFMA_16X16X128_FP4.k_bytes == 64
+    b950 = Builder("fp4_atom", Args(), target="gfx950", wgsize=64)
+    acc4 = MFMA_16X16X128_FP4.alloc_acc(b950, "acc", file="A")
+    af4 = b950.v("af", dwords=4, align=4)
+    bf4 = b950.v("bf", dwords=4, align=4)
+    sa = b950.V.u32(127)
+    sb = b950.V.u32(127)
+    with pytest.raises(ValueError, match="scale_a and scale_b"):
+        MFMA_16X16X128_FP4.emit(b950, acc4, af4, bf4)
+    MFMA_16X16X128_FP4.emit(b950, acc4, af4, bf4, scale_a=sa, scale_b=sb)
+    assert b950._instrs[-1]["mnemonic"] == "v_mfma_scale_f32_16x16x128_f8f6f4"
+
+    # wg_reduce_sum inside lds_union arms allocates distinct region names despite identical cursor offset.
+    from mica.primitives import wg_reduce_sum
+    b_red = Builder("red_union", Args(), target="gfx942", wgsize=128)
+    x = b_red.V.f32(1.0)
+    with b_red.lds_union():
+        wg_reduce_sum(b_red, x)
+        wg_reduce_sum(b_red, x)
+    assert len(b_red._lds_regions) == 2
+    assert len(set(b_red._lds_regions)) == 2

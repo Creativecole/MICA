@@ -210,6 +210,7 @@
     "crates/mica-passes/src/flow.rs": "verifier",
     "crates/mica-passes/src/hazards.rs": "verifier",
     "crates/mica-passes/src/hazards/incremental.rs": "verifier",
+    "crates/mica-passes/src/hazards/mask.rs": "verifier",
     "crates/mica-passes/src/lib.rs": "verifier",
     "crates/mica-passes/src/operands.rs": "verifier",
     "crates/mica-passes/src/rewrite/alias.rs": "verifier",

@@ -290,10 +290,10 @@ def _wg_reduce_f32(
     """Workgroup-wide FP32 reduction across all waves in `b.wgsize`, broadcast to all lanes."""
     wave_fn = _wave_reduce_f32_dpp if use_dpp else _wave_reduce_f32
     w_val = wave_fn(b, val, combine_op)
-    num_waves = b.wgsize // 64
+    num_waves = (b.wgsize + 63) // 64
     if num_waves <= 1:
         return w_val
-    lds_name = name if name is not None else f"wg_red_{b._lds_cursor}"
+    lds_name = name if name is not None else f"wg_red_{len(b._lds_regions)}"
     scratch = b.alloc_lds(lds_name, num_waves * 4, align=4)
     lane = b.V.u32()
     b.emit("v_and_b32", dsts=[lane], srcs=[63, b.tid_x])

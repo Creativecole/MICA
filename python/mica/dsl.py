@@ -112,6 +112,8 @@ class _RegFactory:
     def f32(self, init: Any = None, *, name: str | None = None) -> Val:
         if self._file != "V":
             raise TypeError("scalar FP32 registers are not supported; use b.V.f32()")
+        if isinstance(init, int) and not isinstance(init, bool):
+            init = float(init)
         return self._make(init, "f32", dwords=1, name=name)
 
 
@@ -744,9 +746,13 @@ class Builder:
     @contextmanager
     def priority(self, level: int, *, restore: int = 0) -> Iterator[None]:
         """Raises wave scheduling priority for the block and restores it on exit."""
+        if not 0 <= restore <= 3:
+            raise ValueError(f"s_setprio restore level must be in 0..=3, got {restore}")
         self.setprio(level)
-        yield
-        self.setprio(restore)
+        try:
+            yield
+        finally:
+            self.setprio(restore)
 
     def ds_read2(
         self,

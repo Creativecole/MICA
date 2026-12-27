@@ -28,12 +28,14 @@ class _Range(NamedTuple):
                 and other.start < self.start + self.width)
 
 
-def _sgpr_alignment(file: str, width: int) -> int:
+def _tuple_alignment(file: str, width: int) -> int:
     if file == "S":
-        if width >= 4:
+        if width >= 3:
             return 4
         if width == 2:
             return 2
+    elif file in ("V", "A") and width >= 2:
+        return 2
     return 1
 
 
@@ -86,7 +88,7 @@ class _Allocation:
             raise ValueError("invalid physical range")
         self.high[file] = max(self.high[file], start + width)
         self.constraints.append(f"(<= (+ {start} {width}) {self.limits[file]})")
-        align = max(align, _sgpr_alignment(file, width))
+        align = max(align, _tuple_alignment(file, width))
         if align > 1:
             self.constraints.append(f"(= (mod {start} {align}) 0)")
 
@@ -157,6 +159,10 @@ class _Effect:
     kills: int = 0
     queues: tuple[str, ...] = ()
     unordered: bool = False
+    is_flat: bool = False
+    is_non_returning_store: bool = False
+    returns_vm: bool = False
+    async_result: bool = False
 
 
 _RMW_PREFIXES = (
@@ -173,17 +179,21 @@ def _effects(ins, alloc):
     srcs, dsts = ins["srcs"], ins["dsts"]
     mods = ins.get("mods", ())
     flags = {mod.get("Flag", "").lower() for mod in mods}
+    has_glc = bool(flags & {"glc", "sc0"})
     reads = [r for op in srcs if (r := alloc.operand(op))]
     writes = [r for op in dsts if (r := alloc.operand(op))]
     swap = m.startswith(("v_swap_", "v_permlane16_swap_", "v_permlane32_swap_"))
-    inout = "glc" in flags and m.startswith(("s_atomic_", "s_buffer_atomic_", "buffer_atomic_"))
+    inout = has_glc and m.startswith(("s_atomic_", "s_buffer_atomic_", "buffer_atomic_"))
     if ((swap and len(dsts) == 1) or (inout and not dsts)) and srcs:
         if r := alloc.operand(srcs[0]):
             writes.append(r)
     if m.startswith(("v_mfma_", "v_smfmac_")) and writes:
-        for op in srcs[:2]:
+        is_mfma = m.startswith("v_mfma_")
+        for si, op in enumerate(srcs):
             if (r := alloc.operand(op)) and r.overlaps(writes[0]):
-                raise ValueError("matrix result overlaps multiplicand")
+                if is_mfma and si == 2 and r.start == writes[0].start and r.width == writes[0].width:
+                    continue
+                raise ValueError("matrix result overlaps input")
     if (swap or inout or m.startswith(_RMW_PREFIXES) or "_d16" in m or m.endswith(("_sdwa", "_dpp"))
             or any(mod.get("KeyVal", {}).get("key") in ("row_mask", "bank_mask", "bound_ctrl", "dst_unused")
                    for mod in mods)):
@@ -195,14 +205,29 @@ def _effects(ins, alloc):
         e.defs |= r.mask
         if r.value is None or r.width == alloc.values[r.value].width:
             e.kills |= r.mask
-    if m.startswith(("s_load_", "s_store_", "s_buffer_", "s_atomic_", "s_memtime", "s_memrealtime")):
+    e.is_flat = m.startswith("flat_")
+    if m.startswith(("s_load_", "s_store_", "s_buffer_", "s_atomic_", "s_memtime", "s_memrealtime", "s_sendmsg")):
         e.queues, e.unordered = ("lgkmcnt",), True
     elif m.startswith("ds_") and m != "ds_nop":
         e.queues = ("lgkmcnt",)
-    elif m.startswith("flat_"):
+    elif e.is_flat:
         e.queues = ("vmcnt", "lgkmcnt")
     elif m.startswith(("buffer_", "tbuffer_", "global_", "scratch_", "image_")):
         e.queues = ("vmcnt",)
+    is_store = m.startswith(("buffer_store", "tbuffer_store", "global_store", "scratch_store", "flat_store", "image_store"))
+    is_vm_atomic = "_atomic_" in m and "vmcnt" in e.queues
+    e.is_non_returning_store = is_store or (is_vm_atomic and not has_glc)
+    e.returns_vm = "vmcnt" in e.queues and not e.is_non_returning_store and bool(writes)
+    e.async_result = bool(writes) and (
+        ("vmcnt" in e.queues and not e.is_non_returning_store)
+        or (m.startswith("ds_") and (
+            m.startswith(("ds_read", "ds_bpermute_", "ds_permute_", "ds_swizzle_"))
+            or "_rtn" in m
+            or m in ("ds_append", "ds_consume", "ds_ordered_count")
+        ))
+        or m.startswith(("s_load_", "s_buffer_load", "s_memtime", "s_memrealtime"))
+        or (m.startswith(("s_atomic_", "s_buffer_atomic_")) and has_glc)
+    )
     return e
 
 
@@ -225,9 +250,14 @@ def _exec_and_pending(instrs, effects, graph, caps):
         elif (name.startswith("v_cmpx_") or "_wrexec_" in name or
               any(op.get("Named", "").lower() in ("exec", "exec_lo", "exec_hi") for op in ins["dsts"])):
             after = unknown
-            if (name == "s_mov_b64" and ins["dsts"][0].get("Named", "").lower() == "exec"
+            dst_is_exec = len(ins["dsts"]) == 1 and ins["dsts"][0].get("Named", "").lower() == "exec"
+            if (name == "s_mov_b64" and dst_is_exec
                     and (ins["srcs"] == [{"Int": -1}] or isinstance(saved, _Range) and e.reads == [saved])):
                 after = full
+            elif name in ("s_xor_b64", "s_or_b64") and dst_is_exec and isinstance(saved, _Range):
+                has_exec = any(op.get("Named", "").lower() == "exec" for op in ins["srcs"])
+                if has_exec and saved in e.reads:
+                    after = full if name == "s_or_b64" else saved
         elif isinstance(saved, _Range) and any(saved.overlaps(w) for w in e.writes):
             after = unknown
 
@@ -257,23 +287,36 @@ def _step_queue(pc, ins, e, pending, caps):
         waits = {w["counter"].strip().lower(): int(w["value"])
                  for mod in ins.get("mods", []) if (w := mod.get("WaitCnt"))}
         if not waits:
-            imm = int(ins["srcs"][0]["Int"]) if ins["srcs"] else 0
-            waits = {"vmcnt": (imm & 15) | ((imm >> 10) & 48), "lgkmcnt": (imm >> 8) & 15}
+            if ins["srcs"] and "Int" in ins["srcs"][0]:
+                imm = int(ins["srcs"][0]["Int"])
+                if not 0 <= imm <= 0xFFFF:
+                    return dict(pending)
+                waits = {"vmcnt": (imm & 15) | ((imm >> 10) & 48), "lgkmcnt": (imm >> 8) & 15}
+            else:
+                return dict(pending)
         return {key: age for key, age in pending.items()
                 if (keep := waits.get(key[0], caps[key[0]])) >= caps[key[0]] or age < keep}
     out = {}
     for key, age in pending.items():
-        queue, unordered, dst = key
+        queue, unordered, old_is_flat, old_returns_vm, dst = key
         if any(dst.overlaps(r) for r in e.reads):
             raise ValueError(f"unwaited {queue} read at instruction {pc}")
-        ordered = queue in e.queues and not (unordered or e.unordered)
+        ordered = (
+            queue in e.queues
+            and not (unordered or e.unordered)
+            and not (old_is_flat or e.is_flat)
+            and not (e.is_non_returning_store and old_returns_vm)
+        )
         for write in e.writes:
-            if dst.overlaps(write) and not (ordered and dst.value is not None and dst == write):
+            if dst.overlaps(write) and not (
+                ordered and e.async_result and dst.value is not None and dst == write
+            ):
                 raise ValueError(f"unwaited {queue} overwrite at instruction {pc}")
         out[key] = min(age + int(ordered), caps[queue])
-    for queue in e.queues:
-        for dst in e.writes:
-            out[queue, e.unordered, dst] = 0
+    if e.async_result:
+        for queue in e.queues:
+            for dst in e.writes:
+                out[queue, e.unordered, e.is_flat, e.returns_vm, dst] = 0
     return out
 
 

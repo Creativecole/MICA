@@ -91,3 +91,79 @@ def test_cross_check_uses_live_target_limits_and_unified_granule(monkeypatch):
     for vgpr, expected in [(3, "CHECKED"), (4, "FAILED"), (5, "FAILED")]:
         report = regalloc_check.cross_check_regalloc_with_z3(program, {"assignments": {0: vgpr, 1: 0}})
         assert report["status"] == expected, report
+
+
+def test_z3_regalloc_crosscheck_enforces_vgpr_alignment_sc0_flat_and_mfma_scales():
+    from mica import regalloc_check
+
+    if _import_z3() is None:
+        pytest.skip("z3-solver not installed")
+
+    # 1. Odd-aligned 2-dword VGPR tuple must fail.
+    odd_v2 = {
+        "target": "Gfx942",
+        "values": [dict(id=0, file="V", dwords=2, align=1)],
+        "instrs": [dict(mnemonic="s_endpgm", srcs=[], dsts=[])],
+    }
+    assert regalloc_check.cross_check_regalloc_with_z3(odd_v2, {"assignments": {0: 1}})["status"] == "FAILED"
+    assert regalloc_check.cross_check_regalloc_with_z3(odd_v2, {"assignments": {0: 2}})["status"] == "CHECKED"
+
+    # 2. sc0 returning atomic without wait must fail.
+    sc0_prog = {
+        "target": "Gfx942",
+        "values": [
+            dict(id=0, file="V", dwords=1, align=1, entry_live=True),
+            dict(id=1, file="V", dwords=1, align=1, entry_live=True),
+            dict(id=2, file="S", dwords=4, align=4, entry_live=True),
+            dict(id=3, file="V", dwords=1, align=1),
+        ],
+        "instrs": [
+            dict(mnemonic="buffer_atomic_add", dsts=[], srcs=[{"Virt": 0}, {"Virt": 1}, {"Virt": 2}, {"Int": 0}], mods=[{"Flag": "offen"}, {"Flag": "sc0"}]),
+            dict(mnemonic="v_add_u32", dsts=[{"Virt": 3}], srcs=[{"Virt": 0}, {"Int": 1}], mods=[]),
+            dict(mnemonic="s_endpgm", dsts=[], srcs=[], mods=[]),
+        ],
+    }
+    assert regalloc_check.cross_check_regalloc_with_z3(
+        sc0_prog, {"assignments": {0: 0, 1: 1, 2: 4, 3: 2}}
+    )["status"] == "FAILED"
+
+    # 3. Two flat_load_dword ops cannot order each other via vmcnt(1) lgkmcnt(1).
+    flat_prog = {
+        "target": "Gfx942",
+        "values": [
+            dict(id=0, file="V", dwords=2, align=2, entry_live=True),
+            dict(id=1, file="V", dwords=2, align=2, entry_live=True),
+            dict(id=2, file="V", dwords=1, align=1),
+            dict(id=3, file="V", dwords=1, align=1),
+            dict(id=4, file="V", dwords=1, align=1),
+        ],
+        "instrs": [
+            dict(mnemonic="flat_load_dword", dsts=[{"Virt": 2}], srcs=[{"Virt": 0}], mods=[]),
+            dict(mnemonic="flat_load_dword", dsts=[{"Virt": 3}], srcs=[{"Virt": 1}], mods=[]),
+            dict(mnemonic="s_waitcnt", dsts=[], srcs=[], mods=[{"WaitCnt": {"counter": "vmcnt", "value": 1}}, {"WaitCnt": {"counter": "lgkmcnt", "value": 1}}]),
+            dict(mnemonic="v_add_u32", dsts=[{"Virt": 4}], srcs=[{"Virt": 2}, {"Int": 1}], mods=[]),
+            dict(mnemonic="s_endpgm", dsts=[], srcs=[], mods=[]),
+        ],
+    }
+    assert regalloc_check.cross_check_regalloc_with_z3(
+        flat_prog, {"assignments": {0: 0, 1: 2, 2: 4, 3: 5, 4: 6}}
+    )["status"] == "FAILED"
+
+    # 4. v_mfma_scale dst overlapping scaleA (src 3) must fail.
+    scale_prog = {
+        "target": "Gfx950",
+        "values": [
+            dict(id=0, file="V", dwords=4, align=2, entry_live=True),
+            dict(id=1, file="V", dwords=4, align=2, entry_live=True),
+            dict(id=2, file="V", dwords=1, align=1, entry_live=True),
+            dict(id=3, file="V", dwords=1, align=1, entry_live=True),
+            dict(id=4, file="V", dwords=4, align=2),
+        ],
+        "instrs": [
+            dict(mnemonic="v_mfma_scale_f32_16x16x128_f8f6f4", dsts=[{"Virt": 4}], srcs=[{"Virt": 0}, {"Virt": 1}, {"Int": 0}, {"Virt": 2}, {"Virt": 3}], mods=[]),
+            dict(mnemonic="s_endpgm", dsts=[], srcs=[], mods=[]),
+        ],
+    }
+    assert regalloc_check.cross_check_regalloc_with_z3(
+        scale_prog, {"assignments": {0: 0, 1: 4, 2: 8, 3: 9, 4: 8}}
+    )["status"] == "FAILED"

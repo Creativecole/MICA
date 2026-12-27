@@ -552,7 +552,6 @@ def run_regalloc_mutation_suite(*, z3_crosscheck: bool = False) -> list[dict[str
         rsrc = b.make_buffer_rsrc("rsrc", b.kernarg, 1024)
         tmp = b.v("tmp")
         out = b.v("out")
-        p_v10 = {"Phys": {"file": "V", "start": 10, "count": 1}}
         # Build via virtual IR directly below; here compile a skeleton and inject explicit Phys def/use.
         b.emit("v_mov_b32", dsts=[tmp], srcs=[1])
         b.emit("v_add_u32", dsts=[out], srcs=[tmp, b.tid_x])

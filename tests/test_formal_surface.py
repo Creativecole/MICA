@@ -48,6 +48,8 @@ def test_all_verification_modules_are_bound_and_reviewed():
         ("crates/mica-ir/src", "*.rs"),
         ("crates/mica-isa/src", "*.rs"),
         ("crates/mica-isa/data", "isa_table.json"),
+        ("crates/mica-passes/src/hazards", "*.rs"),
+        ("crates/mica-passes/src/waitcnt", "*.rs"),
         ("crates/mica-passes/src/rewrite", "equiv*.rs"),
     ):
         for file in (ROOT / directory).rglob(pattern):

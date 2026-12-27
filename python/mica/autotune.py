@@ -5,8 +5,18 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any, Callable
+
+
+def _ensure_repo_root_on_path() -> None:
+    root = Path(__file__).resolve().parents[2]
+    if (root / "kernels").is_dir():
+        root_str = str(root)
+        if root_str not in sys.path:
+            sys.path.insert(0, root_str)
 
 from mica.binary import verify_equivalence
 from mica.compiler import CompileError, CompiledKernel, compile
@@ -262,6 +272,7 @@ def gemm_config_space(target: str = "gfx942") -> list[dict[str, Any]]:
 
 
 def _build_builtin_gemm(cfg: dict[str, Any], target: str) -> Any:
+    _ensure_repo_root_on_path()
     try:
         from kernels.gemm_v2_lds_mfma import build_gemm_v2_lds_mfma
         from kernels.gemm_v3_swizzle_db import build_gemm_v3_swizzle_db
@@ -279,6 +290,7 @@ def _build_builtin_gemm(cfg: dict[str, Any], target: str) -> Any:
 
 def _validate_builtin_gemm(compiled: CompiledKernel, image: bytes, cfg: dict[str, Any]) -> bool:
     import numpy as np
+    _ensure_repo_root_on_path()
     try:
         from kernels.gemm_v2_lds_mfma import gemm_v2_grid
         from kernels.gemm_v3_swizzle_db import gemm_v3_grid
@@ -348,6 +360,7 @@ def build_gemm_dispatch_table(
     if target not in ("gfx942", "gfx950"):
         raise ValueError(f"unsupported target {target!r}, expected 'gfx942' or 'gfx950'")
 
+    _ensure_repo_root_on_path()
     try:
         from kernels.gemm_v5_tiled import (
             GEMM_V5_PRESETS,

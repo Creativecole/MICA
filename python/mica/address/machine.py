@@ -121,7 +121,7 @@ class CDNASymbolicMachine(SymbolicState):
     ) -> str | None:
         """Executes one physical instruction. Returns branch label if control-flow op, else None."""
         mn = str(instr.get("mnemonic", "")).lower()
-        if not mn or instr.get("label"):
+        if not mn:
             return None
         if mn in _SYNC_AND_NOP_OPS:
             return None

@@ -217,7 +217,7 @@ def scan_flydsl_source(
         normalized = _normalize_inline_asm(raw_asm, constraints)
         if not normalized.strip():
             continue
-        kernel_label = f"{source_name}:L{lineno}" if len(snippets) > 1 else f"{source_name}:L{lineno}"
+        kernel_label = f"{source_name}:L{lineno}"
         rep = audit_asm(normalized, target=target, name=kernel_label)
         rep["source_file"] = source_name
         rep["source_line"] = lineno
