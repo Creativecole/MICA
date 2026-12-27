@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from mica.primitives import wave_reduce_sum_dpp
 from mica.dsl import Args, Builder, KernelDef, cdiv
 
 
@@ -13,9 +14,9 @@ def _check_schedule(wgsize: int, unroll: int) -> None:
 
 
 def _input_bytes(dtype: str) -> int:
-    if dtype not in ("fp32", "bf16"):
-        raise ValueError("decode dtype must be fp32 or bf16")
-    return 2 if dtype == "bf16" else 4
+    if dtype not in ("fp32", "bf16", "bf16x2"):
+        raise ValueError("decode dtype must be fp32, bf16 or bf16x2")
+    return 2 if dtype != "fp32" else 4
 
 
 def decode_grid(
@@ -23,7 +24,9 @@ def decode_grid(
 ) -> tuple[int, int, int]:
     """Validate grid and 32-bit row offsets, including inactive lanes in the last iteration."""
     _check_schedule(wgsize, unroll)
-    step = wgsize * unroll
+    if dtype == "bf16x2" and k % 2:
+        raise ValueError("packed BF16 requires even K")
+    step = wgsize * unroll * (2 if dtype == "bf16x2" else 1)
     width = _input_bytes(dtype)
     if not 1 <= m <= 65535 or not 0 < n < 1 << 30 or not 0 < k * width < 1 << 32:
         raise ValueError("require positive dimensions, M <= 65535 and rows smaller than 4 GiB")
@@ -36,9 +39,10 @@ def build_decode_gemv(
     *, target: str = "gfx942", wgsize: int = 256, unroll: int = 4,
     eager_wait: bool = False, dtype: str = "fp32",
 ) -> KernelDef:
-    """One workgroup per output. Pass n=N and row_bytes=K times the input element size."""
+    """Use row_bytes=2*K for both BF16 modes. bf16x2 requires even K and reassociates sums."""
     _check_schedule(wgsize, unroll)
-    width = _input_bytes(dtype)
+    packed = dtype == "bf16x2"
+    width = _input_bytes(dtype) * (2 if packed else 1)
     args = Args(x="ptr", w="ptr", y="ptr", n="u32", row_bytes="u32")
 
     def body(b: Builder) -> None:
@@ -78,8 +82,7 @@ def build_decode_gemv(
         left = b.s("left")
         b.emit("s_sub_u32", dsts=[left], srcs=[stride, 1])
         loop = b.label(".L_stream_k")
-        # One element per lane preserves the FP32 reduction order and lets the
-        # descriptor suppress the tail even when a BF16 row ends on a halfword.
+        # Packed loads require full pairs. The descriptor suppresses whole inactive lanes.
         pairs = []
         for i in range(unroll):
             vx, vw = b.v(f"x{i}"), b.v(f"w{i}")
@@ -97,6 +100,18 @@ def build_decode_gemv(
         for i, (vx, vw) in enumerate(pairs):
             if not eager_wait:
                 b.wait(vx, vw)
+            if packed:
+                if target == "gfx950":
+                    b.emit("v_dot2_f32_bf16", dsts=[acc], srcs=[vx, vw, acc])
+                else:
+                    # CDNA 3 has no BF16 dot2. Expand each half before FP32 arithmetic.
+                    a, wgt, prod = b.V.f32(), b.V.f32(), b.V.f32()
+                    for op, mask in (("v_lshlrev_b32", 16), ("v_and_b32", 0xffff0000)):
+                        b.emit(op, dsts=[a], srcs=[mask, vx])
+                        b.emit(op, dsts=[wgt], srcs=[mask, vw])
+                        b.emit("v_mul_f32", dsts=[prod], srcs=[a, wgt])
+                        b.emit("v_add_f32", dsts=[acc], srcs=[acc, prod])
+                continue
             if width == 2:
                 for v in (vx, vw):
                     b.emit("v_lshlrev_b32", dsts=[v], srcs=[16, v])
@@ -106,13 +121,15 @@ def build_decode_gemv(
         b.emit("s_sub_u32", dsts=[left], srcs=[left, wgsize * unroll * width])
         b.emit("s_cbranch_scc0", srcs=[loop])
 
-        # Gather from lane XOR distance. DS addresses select a lane by bits 7:2.
-        for distance in (32, 16, 8, 4, 2, 1):
-            peer, value = b.v(f"peer{distance}"), b.v(f"value{distance}")
-            b.emit("v_xor_b32", dsts=[peer], srcs=[distance * 4, slot])
-            b.emit("ds_bpermute_b32", dsts=[value], srcs=[peer, acc])
-            b.wait(value)
-            b.emit("v_add_f32", dsts=[acc], srcs=[acc, value])
+        if packed:
+            acc = wave_reduce_sum_dpp(b, acc)
+        else:
+            for distance in (32, 16, 8, 4, 2, 1):
+                peer, value = b.v(f"peer{distance}"), b.v(f"value{distance}")
+                b.emit("v_xor_b32", dsts=[peer], srcs=[distance * 4, slot])
+                b.emit("ds_bpermute_b32", dsts=[value], srcs=[peer, acc])
+                b.wait(value)
+                b.emit("v_add_f32", dsts=[acc], srcs=[acc, value])
 
         if wgsize > 64:
             # Each wave writes disjoint slots. Broadcast its first lane to
@@ -136,5 +153,7 @@ def build_decode_gemv(
         b.endpgm()
 
     name = "decode_gemv_stream_bf16" if width == 2 else "decode_gemv_stream"
+    if packed:
+        name = "decode_gemv_stream_bf16x2"
     return KernelDef(name, args, body, wgsize=wgsize, target=target,
                      workgroup_ids=(True, True, False))

@@ -115,9 +115,11 @@ kernel = compile(build_decode_gemv(target="gfx942", dtype="bf16"))
 assert kernel.name == "decode_gemv_stream_bf16"
 ```
 
-Pass `x, w, y, n, row_bytes` in that order. Use `row_bytes=4*K` for the default FP32 kernel or `2*K` for BF16. Match `dtype`, `wgsize` and `unroll` between `decode_grid` and the builder. Each BF16 load reads one halfword and shifts its bits into an FP32 register. Odd K needs no padding.
+Pass `x, w, y, n, row_bytes` in that order. Use `row_bytes=4*K` for the default FP32 kernel or `2*K` for BF16. Match `dtype`, `wgsize` and `unroll` between `decode_grid` and the builder. Each BF16 load reads one halfword and shifts its bits into an FP32 register. Odd K needs no padding in this mode.
 
-Row starts use 64-bit pointer arithmetic. Six XOR gather steps reduce each wave, then multi-wave groups combine through LDS in a fixed order. A 4-byte descriptor restricts the store to thread zero. [`tests/test_decode_gemv.py`](../tests/test_decode_gemv.py) checks address carry, unique output stores and bitwise agreement with FP32 decode on promoted BF16 inputs.
+Use `dtype="bf16x2"` for even K to load two BF16 values per lane with the same `2*K` row stride. This variant uses four DPP steps and two lane gathers. It uses BF16 dot2 on gfx950 and expands each pair on gfx942. The changed summation order can change low bits.
+
+Row starts use 64-bit pointer arithmetic. In the scalar modes, six XOR gather steps reduce each wave, then multi-wave groups combine through LDS in a fixed order. A 4-byte descriptor restricts the store to thread zero. [`tests/test_decode_gemv.py`](../tests/test_decode_gemv.py) checks address carry, unique output stores and bitwise agreement with FP32 decode on promoted BF16 inputs.
 
 ### Additional GEMM & LLM Kernels
 

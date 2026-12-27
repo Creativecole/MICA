@@ -21,7 +21,7 @@ from mica.emu import TraceConfig, bf16_bits, emulate_co, fp8_bits
 from mica.runtime import HipModule, pack_kernargs
 
 WIDE_KERNELS = ("gemm_v2_wide", "gemm_v2_fp16_wide")
-KERNELS = ("vadd", "decode_gemv", "decode_gemv_bf16", "gemm_v2", "gemm_v3", "gemm_v2_fp16", "gemm_v2_fp8")
+KERNELS = ("vadd", "decode_gemv", "decode_gemv_bf16", "decode_gemv_bf16x2", "gemm_v2", "gemm_v3", "gemm_v2_fp16", "gemm_v2_fp8")
 GUARD = 64
 
 
@@ -50,11 +50,11 @@ def make_case(name: str, target: str, seed: int) -> Case:
     if name == "vadd":
         a, b = data(513), data(513)
         return Case(build_vadd(target=target), vadd_grid(a.size), (a, b), (a.size,), a+b)
-    if name in ("decode_gemv", "decode_gemv_bf16"):
-        m, n, k = 2, 7, 2051
+    if name in ("decode_gemv", "decode_gemv_bf16", "decode_gemv_bf16x2"):
+        m, n, k = 2, 7, 2052 if name.endswith("x2") else 2051
         a, b = data(m, k), data(n, k)
-        dtype = "bf16" if name == "decode_gemv_bf16" else "fp32"
-        inputs = (bf16_bits(a), bf16_bits(b)) if dtype == "bf16" else (a, b)
+        dtype = name.removeprefix("decode_gemv_") if name != "decode_gemv" else "fp32"
+        inputs = (bf16_bits(a), bf16_bits(b)) if dtype != "fp32" else (a, b)
         return Case(build_decode_gemv(target=target, dtype=dtype), decode_grid(m, n, k, dtype=dtype),
                     inputs, (n, inputs[0].strides[0]), a @ b.T)
     m, n, k = 128, 128, 256

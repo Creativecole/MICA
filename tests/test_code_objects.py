@@ -234,7 +234,7 @@ def test_unknown_workgroup_has_no_residency():
 
 
 @pytest.mark.parametrize("target", ["gfx942", "gfx950"])
-@pytest.mark.parametrize("name", ["vadd", "decode_gemv", "decode_gemv_bf16", "gemm_v2", "gemm_v3",
+@pytest.mark.parametrize("name", ["vadd", "decode_gemv", "decode_gemv_bf16", "decode_gemv_bf16x2", "gemm_v2", "gemm_v3",
                                   "gemm_v2_fp16", "gemm_v2_fp8"])
 def test_emulate_llvm_linked_code_object(llvm, target, name):
     from mica.emu import emulate_co

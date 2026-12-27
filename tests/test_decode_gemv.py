@@ -231,3 +231,28 @@ def test_native_bf16_decode_matches_promoted_fp32(target, wg, unroll):
             emulate_co(co, symbol=bf.name, grid=grid, args=(x, w, out, 3, k * 2), check_async=True)
             np.testing.assert_array_equal(out.view(np.uint32), ref.view(np.uint32))
             assert (out[6:] == -99999).all()
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_packed_decode_even_tail_and_reduction(target):
+    from mica.emu import bf16_bits, emulate_co
+    from mica import optimize_binary, verify_equivalence
+
+    with pytest.raises(ValueError, match="even K"):
+        gemv.decode_grid(1, 1, 257, dtype="bf16x2")
+    c = compile(gemv.build_decode_gemv(target=target, dtype="bf16x2"))
+    assert c.asm.count("ds_bpermute_b32") == 2
+    assert ("v_dot2_f32_bf16" in c.asm) == (target == "gfx950")
+    raw = c.emit_co()
+    opt = optimize_binary(raw).rebuilt
+    assert verify_equivalence(raw, opt)["verified"]
+    rng = np.random.default_rng(7)
+    for k in (2, 2046, 2048, 2050):
+        a, b = [bf16_bits(rng.normal(size=(r, k)).astype("f")) for r in (2, 3)]
+        x, w = [(v.astype(np.uint32) << 16).view("f") for v in (a, b)]
+        for image in (raw, opt):
+            out = np.full(7, -9876, dtype="f")
+            emulate_co(image, symbol=c.name, grid=gemv.decode_grid(2, 3, k, dtype="bf16x2"),
+                       args=(a, b, out, 3, 2*k), check_async=True)
+            np.testing.assert_allclose(out[:6].reshape(2, 3), x @ w.T, atol=1e-4, rtol=1e-5)
+            assert out[6] == -9876

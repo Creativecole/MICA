@@ -23,7 +23,7 @@ def test_dynamic_addresses_match_layout_model(name, target, banks, v2_ways):
     events = trace["events"]
     assert events[-1]["next_pc"] is None
     assert all(a["next_pc"] == b["pc"] for a, b in zip(events, events[1:]))
-    if name in ("decode_gemv", "decode_gemv_bf16"):
+    if name in ("decode_gemv", "decode_gemv_bf16", "decode_gemv_bf16x2"):
         assert any(e["next_pc"] < e["pc"] for e in events[:-1])
         assert all("lds" not in e for e in events if e["instruction"].startswith("ds_bpermute"))
     lds = report["lds"]
@@ -32,7 +32,7 @@ def test_dynamic_addresses_match_layout_model(name, target, banks, v2_ways):
     assert lds["excess_cycles"] == sum((int(w) - 1) * n for w, n in lds["ways"].items())
     assert sum(lds["ways"].values()) == lds["phases"]
     assert lds["phases"] - lds["ways"].get("1", 0) == lds["conflicted_phases"]
-    expected = {"vadd": 0, "decode_gemv": 1, "decode_gemv_bf16": 1, "gemm_v2": v2_ways, "gemm_v2_fp16": v2_ways,
+    expected = {"vadd": 0, "decode_gemv": 1, "decode_gemv_bf16": 1, "decode_gemv_bf16x2": 1, "gemm_v2": v2_ways, "gemm_v2_fp16": v2_ways,
                 "gemm_v2_fp8": v2_ways, "gemm_v3": 1}
     assert lds["max_way_conflict"] == expected[name]
     accesses = [e for e in events if "lds" in e]
