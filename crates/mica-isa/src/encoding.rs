@@ -177,7 +177,10 @@ mod tests {
             "buffer_load_dword v1, v0, s[4:7], 0 offen offset:bad",
             "buffer_load_dword v1, v0, s[104:107], 0 offen",
             "ds_read_b32 v1, v0 offset:65536",
+            "ds_read_b128 v[1:4], v0",
+            "s_load_dword s0, s[0:1], 0x100000",
             "s_load_dword s0, s[0:1], 0x200000",
+            "s_load_dword s0, s[102:103], 0",
             "s_load_dword s0, s[106:107], 0",
             "s_mov_b32 s0, 0x100000000",
             "v_mov_b32 v256, 0",
@@ -191,7 +194,8 @@ mod tests {
         for line in [
             "buffer_load_dword v1, v0, s[4:7], 0 offen offset:4095",
             "ds_read_b32 v1, v0 offset:65535",
-            "s_load_dword s0, s[0:1], 0x1fffff",
+            "s_load_dword s0, s[0:1], 0x0fffff",
+            "s_load_dword s0, s[0:1], -0x100000",
             "s_mov_b32 s0, 0xffffffff",
         ] {
             assert!(encode_line(line).is_ok(), "{line}");
@@ -387,6 +391,109 @@ mod tests {
             };
             let re_bytes = encode_instruction_for_target(&re_ins, None, target).unwrap();
             assert_eq!(bytes, re_bytes, "{text} -> {}", decoded[0].text);
+        }
+    }
+
+    #[test]
+    fn native_backend_audit_isa_corner_cases_round_trip_and_reject_invalid() {
+        use crate::{decode_stream_for_target, Target};
+        let roundtrip_cases: &[(Target, &str)] = &[
+            (
+                Target::Gfx942,
+                "v_mov_b32_dpp v0, v1 quad_perm:[1,2,3,0] bound_ctrl:0",
+            ),
+            (
+                Target::Gfx942,
+                "v_mov_b32_sdwa v0, v1 dst_sel:DWORD src0_sel:WORD_0",
+            ),
+            (Target::Gfx942, "v_madmk_f16 v0, v1, 0.5, v2"),
+            (Target::Gfx942, "v_madak_f16 v0, v1, v2, 1.5"),
+            (Target::Gfx942, "v_add_co_u32_e32 v0, vcc, v1, v2"),
+            (Target::Gfx942, "v_addc_co_u32_e32 v0, vcc, v1, v2, vcc"),
+            (Target::Gfx942, "v_pk_add_f16 v0, v1, v2 clamp"),
+            (
+                Target::Gfx942,
+                "v_div_scale_f32 v0, s[4:5], -v1, v2, v3 mul:2",
+            ),
+            (
+                Target::Gfx942,
+                "v_cvt_sr_fp8_f32 v0, v1, v2 op_sel:[0,0,1]",
+            ),
+            (
+                Target::Gfx950,
+                "v_permlane16_swap_b32 v0, v1 bound_ctrl:0 fi:1",
+            ),
+            (
+                Target::Gfx942,
+                "s_load_dword s4, s[0:1], s2 offset:0",
+            ),
+            (
+                Target::Gfx942,
+                "tbuffer_load_format_x v0, v1, s[4:7], 0 format:[BUF_DATA_FORMAT_INVALID,BUF_NUM_FORMAT_UNORM] offen",
+            ),
+            (Target::Gfx942, "s_mov_b32 ttmp0, src_shared_limit"),
+            (Target::Gfx942, "s_cmpk_eq_u32 s4, 0x8000"),
+            (Target::Gfx942, "s_mov_b32 s4, 010"),
+        ];
+        for &(target, text) in roundtrip_cases {
+            let mut items = parse_asm(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+            let Some(AsmItem::Instruction(ins)) = items.pop() else {
+                panic!("expected instruction for {text}");
+            };
+            let bytes = encode_instruction_for_target(&ins, None, target)
+                .unwrap_or_else(|e| panic!("encode {text}: {e}"));
+            let decoded = decode_stream_for_target(&bytes, target)
+                .unwrap_or_else(|e| panic!("decode {text}: {e}"));
+            assert_eq!(decoded.len(), 1, "{text}");
+            let mut re_items = parse_asm(&decoded[0].text).unwrap();
+            let Some(AsmItem::Instruction(re_ins)) = re_items.pop() else {
+                panic!("re-parse {}", decoded[0].text);
+            };
+            let re_bytes = encode_instruction_for_target(&re_ins, None, target).unwrap();
+            assert_eq!(bytes, re_bytes, "{text} -> {}", decoded[0].text);
+        }
+
+        // Verify octal 010 == 8, s_endpgm 1 encodes imm=1, and VOP1 SDWA sets src1_sel=0.
+        let oct = encode_line("s_mov_b32 s4, 010").unwrap();
+        assert_eq!(oct, encode_line("s_mov_b32 s4, 8").unwrap());
+        assert_eq!(
+            encode_line("s_endpgm 1").unwrap(),
+            0xbf81_0001u32.to_le_bytes()
+        );
+        let sdwa = encode_line("v_mov_b32_sdwa v0, v1 dst_sel:DWORD src0_sel:WORD_0").unwrap();
+        let sdwa_w1 = u32::from_le_bytes(sdwa[4..8].try_into().unwrap());
+        assert_eq!((sdwa_w1 >> 24) & 0x7, 0, "VOP1 SDWA src1_sel must be 0");
+
+        // Invalid encodings that must be rejected rather than silently emitting wrong bytes.
+        for &(target, bad) in &[
+            (Target::Gfx942, "ds_read_b64 v[1:2], v0"),
+            (
+                Target::Gfx942,
+                "v_mfma_f32_16x16x16_f16 a[1:4], v[0:1], v[2:3], a[0:3]",
+            ),
+            (
+                Target::Gfx942,
+                "buffer_load_dwordx2 v[0:1], v0, s[4:7], 0 offen lds",
+            ),
+            (
+                Target::Gfx942,
+                "buffer_load_dwordx4 v0, v0, s[4:7], 0 offen lds",
+            ),
+            (Target::Gfx942, "ds_read_b32 v0, v1 gds"),
+            (Target::Gfx942, "s_nop 16"),
+            (Target::Gfx942, "s_load_dword s4, s[0:1], 0x100000"),
+            (Target::Gfx942, "s_mov_b32 s102, 0"),
+        ] {
+            let parsed = parse_asm(bad);
+            if let Ok(mut items) = parsed {
+                if let Some(AsmItem::Instruction(ins)) = items.pop() {
+                    assert!(
+                        encode_instruction_for_target(&ins, None, target).is_err(),
+                        "expected {bad} on {} to fail encoding",
+                        target.name()
+                    );
+                }
+            }
         }
     }
 }

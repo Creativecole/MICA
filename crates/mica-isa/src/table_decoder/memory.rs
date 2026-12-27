@@ -175,8 +175,41 @@ pub(super) fn decode_mtbuf(
         }
     }
     let mut text = join_mnem(&entry.mnem, &parts);
-    if dfmt != 0 || nfmt != 0 {
-        text.push_str(&format!(" format:[{dfmt},{nfmt}]"));
+    if dfmt != 1 || nfmt != 0 {
+        let dfmt_name = match dfmt {
+            0 => "BUF_DATA_FORMAT_INVALID",
+            1 => "BUF_DATA_FORMAT_8",
+            2 => "BUF_DATA_FORMAT_16",
+            3 => "BUF_DATA_FORMAT_8_8",
+            4 => "BUF_DATA_FORMAT_32",
+            5 => "BUF_DATA_FORMAT_16_16",
+            6 => "BUF_DATA_FORMAT_10_11_11",
+            7 => "BUF_DATA_FORMAT_11_11_10",
+            8 => "BUF_DATA_FORMAT_10_10_10_2",
+            9 => "BUF_DATA_FORMAT_2_10_10_10",
+            10 => "BUF_DATA_FORMAT_8_8_8_8",
+            11 => "BUF_DATA_FORMAT_32_32",
+            12 => "BUF_DATA_FORMAT_16_16_16_16",
+            13 => "BUF_DATA_FORMAT_32_32_32",
+            14 => "BUF_DATA_FORMAT_32_32_32_32",
+            _ => "",
+        };
+        let nfmt_name = match nfmt {
+            0 => "BUF_NUM_FORMAT_UNORM",
+            1 => "BUF_NUM_FORMAT_SNORM",
+            2 => "BUF_NUM_FORMAT_USCALED",
+            3 => "BUF_NUM_FORMAT_SSCALED",
+            4 => "BUF_NUM_FORMAT_UINT",
+            5 => "BUF_NUM_FORMAT_SINT",
+            6 => "BUF_NUM_FORMAT_SNORM_OGL",
+            7 => "BUF_NUM_FORMAT_FLOAT",
+            _ => "",
+        };
+        if !dfmt_name.is_empty() && !nfmt_name.is_empty() {
+            text.push_str(&format!(" format:[{dfmt_name},{nfmt_name}]"));
+        } else {
+            text.push_str(&format!(" format:[{dfmt},{nfmt}]"));
+        }
     }
     if idxen {
         text.push_str(" idxen");

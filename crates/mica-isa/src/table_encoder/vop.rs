@@ -69,9 +69,9 @@ fn encode_sdwa_word(
     vopc_sdst: Option<u8>,
 ) -> Result<u32, CodecError> {
     let mut dst_sel = 6u32;
-    let mut dst_unused = 0u32;
+    let mut dst_unused = 2u32;
     let mut src0_sel = 6u32;
-    let mut src1_sel = 6u32;
+    let mut src1_sel = if s1_idx.is_some() { 6u32 } else { 0u32 };
     let mut clamp = 0u32;
     let mut omod = 0u32;
 
@@ -118,7 +118,9 @@ fn encode_sdwa_word(
             file: RegFile::V,
             start,
             count,
-        } if u32::from(*count) == src0_dw => (*start as u8, 0u32),
+        } if u32::from(*count) == src0_dw && vec_tuple_aligned(*start, src0_dw) => {
+            (*start as u8, 0u32)
+        }
         other => {
             let (code, lit) = encode_ssrc_dw(Some(other), src0_dw)?;
             if lit.is_some() {
@@ -138,6 +140,23 @@ fn encode_sdwa_word(
                 }) => 0u32,
                 _ => 1u32,
             };
+            // SDWA cannot read two distinct scalar/const-bus sources simultaneously.
+            if s0_flag == 1 && s1_flag == 1 {
+                let is_bus = |c: u8| {
+                    c <= 124
+                        || c == 126
+                        || c == 127
+                        || (235..=239).contains(&c)
+                        || (251..=253).contains(&c)
+                };
+                let s1_code = encode_ssrc_dw(ins.operands.get(idx), 1)?.0;
+                if is_bus(src0_code) && is_bus(s1_code) && src0_code != s1_code {
+                    return Err(CodecError::new(
+                        None,
+                        "invalid operand (violates constant bus restrictions)",
+                    ));
+                }
+            }
             (
                 u32::from((ins.op_sext & (1 << idx)) != 0),
                 u32::from((ins.op_neg & (1 << idx)) != 0),
@@ -338,24 +357,62 @@ pub(super) fn encode_vopc_sdwa(
     Ok([w0.to_le_bytes(), w1.to_le_bytes()].concat())
 }
 
+fn strip_vop2_implicit_vcc<'a>(
+    mnem: &str,
+    operands: &'a [ParsedOperand],
+    expected_base: usize,
+) -> Option<Vec<&'a ParsedOperand>> {
+    let is_vcc = |op: &ParsedOperand| matches!(op, ParsedOperand::Named(n) if n == "vcc");
+    if mnem == "v_cndmask_b32"
+        && operands.len() == expected_base + 1
+        && is_vcc(&operands[expected_base])
+    {
+        return Some(operands[..expected_base].iter().collect());
+    }
+    if crate::facts::is_vop_carry_out(mnem)
+        && operands.len() == expected_base + 1
+        && operands.len() == 4
+        && is_vcc(&operands[1])
+    {
+        return Some(vec![&operands[0], &operands[2], &operands[3]]);
+    }
+    if crate::facts::is_vop_carry_in_out(mnem)
+        && operands.len() == expected_base + 2
+        && operands.len() == 5
+        && is_vcc(&operands[1])
+        && is_vcc(&operands[4])
+    {
+        return Some(vec![&operands[0], &operands[2], &operands[3]]);
+    }
+    if operands.len() == expected_base {
+        return Some(operands.iter().collect());
+    }
+    None
+}
+
+fn parse_vop2_float_lit(mnem: &str, f: &str) -> Result<u32, CodecError> {
+    let v = f
+        .parse::<f32>()
+        .map_err(|_| CodecError::new(None, "invalid VOP2 float literal"))?;
+    if mnem.ends_with("_f16") {
+        Ok(u32::from(f32_to_f16_bits(v)))
+    } else {
+        Ok(v.to_bits())
+    }
+}
+
 pub(super) fn encode_vop2(
     entry: &RawOpEntry,
     ins: &ParsedInstruction,
 ) -> Result<Vec<u8>, CodecError> {
     check_no_operand_mods(ins)?;
-    // VOP2 `v_cndmask_b32` may spell its implicit `vcc` mask as a trailing 4th operand.
-    let vcc_suffix = entry.mnem == "v_cndmask_b32"
-        && ins.operands.len() == entry.ops.len() + 1
-        && matches!(ins.operands.last(), Some(ParsedOperand::Named(n)) if n == "vcc");
-    let ops = if vcc_suffix {
-        &ins.operands[..entry.ops.len()]
-    } else {
-        ins.operands.as_slice()
-    };
     let has_simm32_op = entry.ops.iter().any(|o| o.field == "simm32");
     let needs_extra_lit = entry.lit && !has_simm32_op;
     let expected = entry.ops.len() + usize::from(needs_extra_lit);
-    if !ins.mods.is_empty() || ops.len() != expected {
+    let Some(ops) = strip_vop2_implicit_vcc(&entry.mnem, &ins.operands, expected) else {
+        return Err(CodecError::new(None, "invalid VOP2 operands or modifiers"));
+    };
+    if !ins.mods.is_empty() {
         return Err(CodecError::new(None, "invalid VOP2 operands or modifiers"));
     }
     let mk_swapped = needs_extra_lit
@@ -377,15 +434,23 @@ pub(super) fn encode_vop2(
     let mut lit: Option<u32> = None;
     for (idx, o) in entry.ops.iter().enumerate() {
         let op = if mk_swapped && idx == 2 {
-            &ops[3]
+            ops[3]
         } else {
-            &ops[idx]
+            ops[idx]
         };
         match o.field.as_str() {
             "vdst" => vdst = encode_vgpr_dw(Some(op), o.dwords)?,
             "vsrc1" => vsrc1 = encode_vgpr_dw(Some(op), o.dwords)?,
             "src0" => {
-                let (s, l) = encode_vsrc9_dw(Some(op), o.dwords, false)?;
+                let (s, l) = if let ParsedOperand::Float(f) = op {
+                    if let Some(code) = encode_inline_float(f) {
+                        (u16::from(code), None)
+                    } else {
+                        (255u16, Some(parse_vop2_float_lit(&entry.mnem, f)?))
+                    }
+                } else {
+                    encode_vsrc9_dw(Some(op), o.dwords, false)?
+                };
                 src0 = s;
                 if let Some(v) = l {
                     if lit.is_some_and(|prev| prev != v) {
@@ -401,10 +466,7 @@ pub(super) fn encode_vop2(
                     {
                         *n as u32
                     }
-                    ParsedOperand::Float(f) => f
-                        .parse::<f32>()
-                        .map_err(|_| CodecError::new(None, "invalid VOP2 float literal"))?
-                        .to_bits(),
+                    ParsedOperand::Float(f) => parse_vop2_float_lit(&entry.mnem, f)?,
                     _ => return Err(CodecError::new(None, "expected simm32 literal")),
                 };
                 if lit.is_some_and(|prev| prev != v) {
@@ -417,9 +479,9 @@ pub(super) fn encode_vop2(
     }
     if needs_extra_lit {
         let lit_op = if mk_swapped {
-            ops.get(2)
+            ops.get(2).copied()
         } else {
-            ops.get(entry.ops.len())
+            ops.get(entry.ops.len()).copied()
         };
         let v = match lit_op {
             Some(ParsedOperand::Int(n))
@@ -427,10 +489,7 @@ pub(super) fn encode_vop2(
             {
                 *n as u32
             }
-            Some(ParsedOperand::Float(f)) => f
-                .parse::<f32>()
-                .map_err(|_| CodecError::new(None, "invalid VOP2 float literal"))?
-                .to_bits(),
+            Some(ParsedOperand::Float(f)) => parse_vop2_float_lit(&entry.mnem, f)?,
             _ => return Err(CodecError::new(None, "missing VOP2 literal")),
         };
         if lit.is_some_and(|prev| prev != v) {
@@ -453,32 +512,29 @@ pub(super) fn encode_vop2_dpp(
     entry: &RawOpEntry,
     ins: &ParsedInstruction,
 ) -> Result<Vec<u8>, CodecError> {
-    let vcc_suffix = entry.mnem == "v_cndmask_b32"
-        && ins.operands.len() == entry.ops.len() + 1
-        && matches!(ins.operands.last(), Some(ParsedOperand::Named(n)) if n == "vcc");
-    let ops = if vcc_suffix {
-        &ins.operands[..entry.ops.len()]
-    } else {
-        ins.operands.as_slice()
-    };
-    if ops.len() != entry.ops.len() {
+    let Some(ops) = strip_vop2_implicit_vcc(&entry.mnem, &ins.operands, entry.ops.len()) else {
         return Err(CodecError::new(None, "invalid VOP2 DPP operand count"));
-    }
+    };
+    let carry_shift = usize::from(
+        crate::facts::is_vop_carry_out(&entry.mnem)
+            || crate::facts::is_vop_carry_in_out(&entry.mnem),
+    ) * usize::from(ins.operands.len() > entry.ops.len());
     let mut vdst = 0u8;
     let mut vsrc1 = 0u8;
     let mut src0_vgpr = 0u8;
     let mut s0_idx = 0usize;
     let mut s1_idx = None;
     for (idx, (o, op)) in entry.ops.iter().zip(ops).enumerate() {
+        let orig_idx = if idx >= 1 { idx + carry_shift } else { idx };
         match o.field.as_str() {
             "vdst" => vdst = encode_vgpr_dw(Some(op), o.dwords)?,
             "vsrc1" => {
                 vsrc1 = encode_vgpr_dw(Some(op), o.dwords)?;
-                s1_idx = Some(idx);
+                s1_idx = Some(orig_idx);
             }
             "src0" => {
                 src0_vgpr = encode_vgpr_dw(Some(op), o.dwords)?;
-                s0_idx = idx;
+                s0_idx = orig_idx;
             }
             _ => {}
         }
@@ -493,22 +549,19 @@ pub(super) fn encode_vop2_sdwa(
     entry: &RawOpEntry,
     ins: &ParsedInstruction,
 ) -> Result<Vec<u8>, CodecError> {
-    let vcc_suffix = entry.mnem == "v_cndmask_b32"
-        && ins.operands.len() == entry.ops.len() + 1
-        && matches!(ins.operands.last(), Some(ParsedOperand::Named(n)) if n == "vcc");
-    let ops = if vcc_suffix {
-        &ins.operands[..entry.ops.len()]
-    } else {
-        ins.operands.as_slice()
-    };
-    if ops.len() != entry.ops.len() {
+    let Some(ops) = strip_vop2_implicit_vcc(&entry.mnem, &ins.operands, entry.ops.len()) else {
         return Err(CodecError::new(None, "invalid VOP2 SDWA operand count"));
-    }
+    };
+    let carry_shift = usize::from(
+        crate::facts::is_vop_carry_out(&entry.mnem)
+            || crate::facts::is_vop_carry_in_out(&entry.mnem),
+    ) * usize::from(ins.operands.len() > entry.ops.len());
     let mut vdst = 0u8;
     let mut vsrc1 = 0u8;
     let mut s1_idx = None;
     let mut src0_info = None;
     for (idx, (o, op)) in entry.ops.iter().zip(ops).enumerate() {
+        let orig_idx = if idx >= 1 { idx + carry_shift } else { idx };
         match o.field.as_str() {
             "vdst" => vdst = encode_vgpr_dw(Some(op), o.dwords)?,
             "vsrc1" => {
@@ -517,7 +570,9 @@ pub(super) fn encode_vop2_sdwa(
                         file: RegFile::V,
                         start,
                         count,
-                    } if u32::from(*count) == o.dwords => *start as u8,
+                    } if u32::from(*count) == o.dwords && vec_tuple_aligned(*start, o.dwords) => {
+                        *start as u8
+                    }
                     other => {
                         let (s, lit) = encode_ssrc_dw(Some(other), o.dwords)?;
                         if lit.is_some() {
@@ -526,9 +581,9 @@ pub(super) fn encode_vop2_sdwa(
                         s
                     }
                 };
-                s1_idx = Some(idx);
+                s1_idx = Some(orig_idx);
             }
-            "src0" => src0_info = Some((op, o.dwords, idx)),
+            "src0" => src0_info = Some((op, o.dwords, orig_idx)),
             _ => {}
         }
     }

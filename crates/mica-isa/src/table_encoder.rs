@@ -33,7 +33,7 @@ pub fn encode_instruction_for_target(
 ) -> Result<Vec<u8>, CodecError> {
     for operand in &ins.operands {
         if let ParsedOperand::Reg { file, start, count } = operand {
-            let limit = if *file == RegFile::S { 106 } else { 256 };
+            let limit = if *file == RegFile::S { 102 } else { 256 };
             if *count == 0 || u32::from(*start) + u32::from(*count) > limit {
                 return Err(CodecError::new(None, "register range out of bounds"));
             }
@@ -43,15 +43,40 @@ pub fn encode_instruction_for_target(
     // Explicit special-case SOPP encodings with strict validation.
     match ins.mnemonic.as_str() {
         "s_nop" => {
+            if !ins.mods.is_empty() || ins.operands.len() > 1 {
+                return Err(CodecError::new(None, "invalid s_nop operands or modifiers"));
+            }
             let n = match ins.operands.first() {
                 Some(ParsedOperand::Int(v)) if (0..=15).contains(v) => *v as u16,
                 None => 0,
-                _ => return Err(CodecError::new(None, "s_nop expects immediate in [0, 15]")),
+                _ => return Err(CodecError::new(None, "s_nop immediate must be 0..=15")),
             };
             return Ok(sopp(0x00, n));
         }
-        "s_endpgm" => return Ok(sopp(0x01, 0)),
-        "s_code_end" => return Ok(sopp(0x1f, 0)),
+        "s_endpgm" => {
+            if !ins.mods.is_empty() || ins.operands.len() > 1 {
+                return Err(CodecError::new(
+                    None,
+                    "invalid s_endpgm operands or modifiers",
+                ));
+            }
+            let imm = match ins.operands.first() {
+                Some(ParsedOperand::Int(v)) => u16::try_from(*v)
+                    .map_err(|_| CodecError::new(None, "s_endpgm immediate out of range"))?,
+                None => 0,
+                _ => return Err(CodecError::new(None, "s_endpgm expects integer immediate")),
+            };
+            return Ok(sopp(0x01, imm));
+        }
+        "s_code_end" => {
+            if !ins.mods.is_empty() || !ins.operands.is_empty() {
+                return Err(CodecError::new(
+                    None,
+                    "s_code_end takes no operands or modifiers",
+                ));
+            }
+            return Ok(sopp(0x1f, 0));
+        }
         "s_waitcnt" => {
             let (vm, lgkm, exp) = ins.wait_counts();
             if let [ParsedOperand::Int(v)] = ins.operands.as_slice() {
@@ -94,25 +119,19 @@ pub fn encode_instruction_for_target(
             }
         }
         "v_readfirstlane_b32"
-            if !matches!(
-                ins.operands.as_slice(),
-                [
-                    ParsedOperand::Reg {
-                        file: RegFile::S,
-                        count: 1,
-                        ..
-                    },
+            if ins.operands.len() != 2
+                || !matches!(
+                    &ins.operands[1],
                     ParsedOperand::Reg {
                         file: RegFile::V,
                         count: 1,
                         ..
                     }
-                ]
-            ) =>
+                ) =>
         {
             return Err(CodecError::new(
                 None,
-                "v_readfirstlane_b32 requires one SGPR and one VGPR",
+                "v_readfirstlane_b32 requires one scalar destination and one VGPR",
             ));
         }
         _ => {}
@@ -228,7 +247,7 @@ pub fn encode_instruction_for_target(
             Family::Vop3PMfma => encode_vop3p_mfma(entry, ins),
             Family::Vop3Px2 => encode_vop3px2(entry, ins),
             Family::Ds => encode_ds(entry, ins),
-            Family::Mubuf => encode_mubuf(entry, ins),
+            Family::Mubuf => encode_mubuf(entry, ins, target),
             Family::Flat => encode_flat_global_scratch(entry, ins, 0),
             Family::Scratch => encode_flat_global_scratch(entry, ins, 1),
             Family::Global => encode_flat_global_scratch(entry, ins, 2),

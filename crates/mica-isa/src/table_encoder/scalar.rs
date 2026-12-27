@@ -156,7 +156,9 @@ pub(super) fn encode_sopk(
                         (None, ParsedOperand::Int(v)) => i16::try_from(*v)
                             .map_err(|_| CodecError::new(None, "SOPK label out of range"))?
                             as u16,
-                        _ => 0,
+                        _ => {
+                            return Err(CodecError::new(None, "unresolved SOPK branch/call label"))
+                        }
                     }
                 } else if o.kind == "OPR_HWREG" {
                     match op {
@@ -252,16 +254,16 @@ pub(super) fn encode_smem(
     let is_buf_smem = entry.mnem.starts_with("s_buffer_") || entry.mnem.contains("_buffer");
     let valid_smem_off = |n: i64| -> bool {
         if is_buf_smem {
-            (0..=0x001F_FFFF).contains(&n)
+            (0..=0x000F_FFFF).contains(&n)
         } else {
-            (-0x0010_0000..=0x001F_FFFF).contains(&n)
+            (-0x0010_0000..=0x000F_FFFF).contains(&n)
         }
     };
     let mut glc = false;
     let mut offset_mod: Option<u32> = None;
     for m in &ins.mods {
         match m {
-            ParsedMod::Flag(f) if (f == "glc" || f == "sc0") && !glc => glc = true,
+            ParsedMod::Flag(f) if f == "glc" && !glc => glc = true,
             ParsedMod::KeyValue { key, value } if key == "offset" && offset_mod.is_none() => {
                 let v = parse_int_str(value)
                     .filter(|n| valid_smem_off(*n))
@@ -301,7 +303,7 @@ pub(super) fn encode_smem(
                     count,
                 } if u32::from(*count) == o.dwords
                     && *start % 2 == 0
-                    && u32::from(*start) + u32::from(*count) <= 106 =>
+                    && u32::from(*start) + u32::from(*count) <= 102 =>
                 {
                     sbase = u32::from(*start / 2);
                 }

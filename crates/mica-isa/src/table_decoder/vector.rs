@@ -64,7 +64,7 @@ pub(super) fn decode_vop1(
                         fmt_reg('v', vsrc0, o.dwords)
                     };
                     parts.push(fmt_mod_operand(base, s0_neg, s0_abs, s0_sext));
-                    suffix_mods = fmt_sdwa_mods(sdwa, false);
+                    suffix_mods = fmt_sdwa_mods(sdwa, false, true);
                 } else {
                     let is_acc = o.kind == "OPR_SRC_ACCVGPR";
                     let (ns, txt) = decode_vsrc9(bytes, off, src0, o.dwords, is_acc, size)?;
@@ -130,7 +130,7 @@ pub(super) fn decode_vopc(
                         fmt_reg('v', vsrc0, o.dwords)
                     };
                     parts.push(fmt_mod_operand(base, s0_neg, s0_abs, s0_sext));
-                    suffix_mods = fmt_sdwa_mods(sdwa, true);
+                    suffix_mods = fmt_sdwa_mods(sdwa, true, false);
                 } else {
                     let (ns, txt) = decode_vsrc9(bytes, off, src0, o.dwords, false, size)?;
                     size = ns;
@@ -243,7 +243,7 @@ pub(super) fn decode_vop2(
                         fmt_reg('v', vsrc0, o.dwords)
                     };
                     parts.push(fmt_mod_operand(base, s0_neg, s0_abs, s0_sext));
-                    suffix_mods = fmt_sdwa_mods(sdwa, false);
+                    suffix_mods = fmt_sdwa_mods(sdwa, false, false);
                 } else {
                     if src0 == 255 {
                         saved_lit = Some(read_u32(bytes, off + size)?);
@@ -275,7 +275,12 @@ pub(super) fn decode_vop2(
             size += 4;
             v
         };
-        parts.push(format!("{lit:#x}"));
+        if matches!(entry.mnem.as_str(), "v_fmamk_f32" | "v_madmk_f16") && parts.len() == 3 {
+            // Canonical AMDGCN order: `vdst, src0, K, vsrc1`.
+            parts.insert(2, format!("{lit:#x}"));
+        } else {
+            parts.push(format!("{lit:#x}"));
+        }
     }
     if entry.mnem == "v_cndmask_b32" {
         parts.push("vcc".to_owned());
@@ -344,13 +349,15 @@ pub(super) fn decode_vop3(
                     _ => (2, src2),
                 };
                 let base = fmt_vop3_src(code, o.dwords, o.kind == "OPR_SRC_ACCVGPR");
-                if is_sd || is_bitop3 {
+                let is_div_scale =
+                    matches!(entry.mnem.as_str(), "v_div_scale_f32" | "v_div_scale_f64");
+                if is_bitop3 || (is_sd && !is_div_scale) {
                     parts.push(base);
                 } else {
                     parts.push(fmt_mod_operand(
                         base,
                         (neg_bits & (1 << idx)) != 0,
-                        (abs_bits & (1 << idx)) != 0,
+                        !is_sd && (abs_bits & (1 << idx)) != 0,
                         false,
                     ));
                 }
@@ -358,6 +365,7 @@ pub(super) fn decode_vop3(
             _ => {}
         }
     }
+    let is_div_scale = matches!(entry.mnem.as_str(), "v_div_scale_f32" | "v_div_scale_f64");
     let mut text = join_mnem(&mnem, &parts);
     if is_bitop3 {
         let imm8 = (neg_bits & 7) | ((abs_bits & 7) << 3) | ((omod & 3) << 6);
@@ -366,24 +374,49 @@ pub(super) fn decode_vop3(
         if (op_sel & 2) != 0 {
             text.push_str(" bound_ctrl:1");
         }
-        let rest = op_sel & !2;
+        if (op_sel & 1) != 0 {
+            text.push_str(" fi:1");
+        }
+        let rest = op_sel & !3;
         if rest != 0 {
             text.push_str(&format!(
-                " op_sel:[{},{},{}]",
-                rest & 1,
-                (rest >> 1) & 1,
+                " op_sel:[0,0,{},{}]",
+                (rest >> 2) & 1,
                 (rest >> 3) & 1
             ));
         }
     } else if !is_sd && op_sel != 0 {
-        if entry.mnem == "v_cvt_scalef32_pk_bf16_fp8"
-            || matches!(entry.mnem.as_str(), "v_cvt_pk_fp8_f32" | "v_cvt_pk_bf8_f32")
-        {
+        if matches!(
+            entry.mnem.as_str(),
+            "v_cvt_scalef32_pk_bf16_fp8"
+                | "v_cvt_scalef32_pk_fp8_f16"
+                | "v_cvt_scalef32_pk_fp8_bf16"
+                | "v_cvt_scalef32_pk_bf8_f16"
+                | "v_cvt_scalef32_pk_bf8_bf16"
+                | "v_cvt_pk_fp8_f32"
+                | "v_cvt_pk_bf8_f32"
+        ) {
             text.push_str(&format!(
                 " op_sel:[{},{},{}]",
                 op_sel & 1,
                 (op_sel >> 1) & 1,
                 (op_sel >> 3) & 1
+            ));
+        } else if matches!(
+            entry.mnem.as_str(),
+            "v_cvt_sr_fp8_f32"
+                | "v_cvt_sr_bf8_f32"
+                | "v_cvt_scalef32_sr_fp8_f32"
+                | "v_cvt_scalef32_sr_bf8_f32"
+                | "v_cvt_scalef32_pk_fp4_bf16"
+                | "v_cvt_scalef32_pk_fp4_f16"
+        ) && (op_sel & 8) == 0
+        {
+            text.push_str(&format!(
+                " op_sel:[{},{},{}]",
+                op_sel & 1,
+                (op_sel >> 1) & 1,
+                (op_sel >> 2) & 1
             ));
         } else {
             text.push_str(&format!(
@@ -398,7 +431,7 @@ pub(super) fn decode_vop3(
     if clamp {
         text.push_str(" clamp");
     }
-    if !is_sd && !is_bitop3 {
+    if (!is_sd || is_div_scale) && !is_bitop3 {
         match omod {
             1 => text.push_str(" mul:2"),
             2 => text.push_str(" mul:4"),
@@ -609,6 +642,9 @@ pub(super) fn decode_vop3p(
                 (neg_hi >> 1) & 1,
                 (neg_hi >> 2) & 1
             ));
+        }
+        if acc_cd {
+            text.push_str(" clamp");
         }
     }
     Ok((8, text))

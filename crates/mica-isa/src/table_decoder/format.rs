@@ -69,7 +69,7 @@ fn sdwa_unused_name(code: u32) -> &'static str {
     }
 }
 
-pub(super) fn fmt_sdwa_mods(sdwa: u32, is_vopc: bool) -> String {
+pub(super) fn fmt_sdwa_mods(sdwa: u32, is_vopc: bool, is_vop1: bool) -> String {
     let mut s = String::new();
     if !is_vopc {
         let clamp = ((sdwa >> 13) & 1) != 0;
@@ -89,11 +89,15 @@ pub(super) fn fmt_sdwa_mods(sdwa: u32, is_vopc: bool) -> String {
             sdwa_unused_name((sdwa >> 11) & 3)
         ));
     }
-    s.push_str(&format!(
-        " src0_sel:{} src1_sel:{}",
-        sdwa_sel_name((sdwa >> 16) & 7),
-        sdwa_sel_name((sdwa >> 24) & 7)
-    ));
+    if is_vop1 {
+        s.push_str(&format!(" src0_sel:{}", sdwa_sel_name((sdwa >> 16) & 7)));
+    } else {
+        s.push_str(&format!(
+            " src0_sel:{} src1_sel:{}",
+            sdwa_sel_name((sdwa >> 16) & 7),
+            sdwa_sel_name((sdwa >> 24) & 7)
+        ));
+    }
     s
 }
 
@@ -105,7 +109,7 @@ pub(super) fn join_mnem(mnem: &str, operands: &[String]) -> String {
     }
 }
 
-pub(super) fn fmt_reg(file: char, start: u32, count: u32) -> String {
+pub(super) fn fmt_reg(file: impl std::fmt::Display, start: u32, count: u32) -> String {
     if count <= 1 {
         format!("{file}{start}")
     } else {
@@ -140,7 +144,7 @@ pub(super) fn fmt_sdst(code: u8, dwords: u32) -> String {
             }
         }
         107 => "vcc_hi".to_owned(),
-        108..=123 => fmt_reg('s', u32::from(code), dwords),
+        108..=123 => fmt_reg("ttmp", u32::from(code - 108), dwords),
         124 => "m0".to_owned(),
         125 => "null".to_owned(),
         126 => {
@@ -170,7 +174,10 @@ pub(super) fn fmt_inline_ssrc(code: u8, dwords: u32) -> String {
         247 => "-4.0".to_owned(),
         248 => "0.15915494".to_owned(),
         235 => "shared_base".to_owned(),
+        236 => "src_shared_limit".to_owned(),
         237 => "private_base".to_owned(),
+        238 => "src_private_limit".to_owned(),
+        239 => "src_pops_exiting_wave_id".to_owned(),
         251 => "vccz".to_owned(),
         252 => "execz".to_owned(),
         253 => "scc".to_owned(),

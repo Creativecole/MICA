@@ -4,6 +4,7 @@ use super::operands::*;
 use crate::asm::{ParsedInstruction, ParsedMod, ParsedOperand, RegFile};
 use crate::encoding::CodecError;
 use crate::table::RawOpEntry;
+use crate::target::Target;
 
 pub(super) fn encode_ds(
     entry: &RawOpEntry,
@@ -13,16 +14,15 @@ pub(super) fn encode_ds(
     let is_two_offset = entry.mnem.contains("read2")
         || entry.mnem.contains("write2")
         || entry.mnem.contains("wrxchg2");
-    let gds = has_flag(ins, "gds");
     for m in &ins.mods {
         match m {
-            ParsedMod::Flag(f) if f == "gds" => {}
             ParsedMod::KeyValue { key, .. }
                 if (!is_two_offset && key == "offset")
                     || (is_two_offset && (key == "offset0" || key == "offset1")) => {}
             _ => return Err(CodecError::new(None, "unsupported DS modifier")),
         }
     }
+    let gds = false;
     let (offset0, offset1) = if is_two_offset {
         (
             checked_offset_key(ins, "offset0", 0, 255)? as u32,
@@ -48,7 +48,7 @@ pub(super) fn encode_ds(
                 file: RegFile::A,
                 start,
                 count,
-            } if u32::from(*count) == dw => {
+            } if u32::from(*count) == dw && vec_tuple_aligned(*start, dw) => {
                 if acc == Some(false) {
                     return Err(CodecError::new(None, "cannot mix VGPR and AGPR in DS"));
                 }
@@ -59,7 +59,7 @@ pub(super) fn encode_ds(
                 file: RegFile::V,
                 start,
                 count,
-            } if u32::from(*count) == dw => {
+            } if u32::from(*count) == dw && vec_tuple_aligned(*start, dw) => {
                 if acc == Some(true) {
                     return Err(CodecError::new(None, "cannot mix VGPR and AGPR in DS"));
                 }
@@ -68,7 +68,7 @@ pub(super) fn encode_ds(
             }
             _ => Err(CodecError::new(
                 None,
-                "expected matching VGPR/AGPR data operand",
+                "expected aligned matching VGPR/AGPR data operand",
             )),
         }
     };
@@ -100,23 +100,50 @@ pub(super) fn encode_ds(
 pub(super) fn encode_mubuf(
     entry: &RawOpEntry,
     ins: &ParsedInstruction,
+    target: Target,
 ) -> Result<Vec<u8>, CodecError> {
     check_no_operand_mods(ins)?;
-    let lds = ins.has_lds_mod();
-    let offen = has_flag(ins, "offen");
-    let idxen = has_flag(ins, "idxen");
-    let sc0 = has_flag(ins, "glc") || has_flag(ins, "sc0");
-    let sc1 = has_flag(ins, "sc1");
-    let nt = has_flag(ins, "slc") || has_flag(ins, "nt");
+    let mut lds = false;
+    let mut offen = false;
+    let mut idxen = false;
+    let mut sc0 = false;
+    let mut sc1 = false;
+    let mut nt = false;
     for m in &ins.mods {
         match m {
             ParsedMod::KeyValue { key, .. } if key == "offset" => {}
-            ParsedMod::Flag(f)
-                if matches!(
-                    f.as_str(),
-                    "offen" | "idxen" | "lds" | "glc" | "sc0" | "sc1" | "slc" | "nt"
-                ) => {}
+            ParsedMod::Flag(f) => match f.as_str() {
+                "offen" => offen = true,
+                "idxen" => idxen = true,
+                "lds" => lds = true,
+                "glc" | "sc0" => sc0 = true,
+                "sc1" => sc1 = true,
+                "slc" | "nt" => nt = true,
+                _ => return Err(CodecError::new(None, "unsupported MUBUF modifier")),
+            },
             _ => return Err(CodecError::new(None, "unsupported MUBUF modifier")),
+        }
+    }
+    if lds {
+        let ok = match entry.mnem.as_str() {
+            "buffer_load_ubyte"
+            | "buffer_load_sbyte"
+            | "buffer_load_ushort"
+            | "buffer_load_sshort"
+            | "buffer_load_dword"
+            | "buffer_load_format_x" => true,
+            "buffer_load_dwordx3" | "buffer_load_dwordx4" => target == Target::Gfx950,
+            _ => false,
+        };
+        if !ok {
+            return Err(CodecError::new(
+                None,
+                format!(
+                    "lds modifier not supported on '{}' for {}",
+                    entry.mnem,
+                    target.name()
+                ),
+            ));
         }
     }
     let offset = checked_offset_key(ins, "offset", 0, 0x0FFF)? as u32;
@@ -149,7 +176,7 @@ pub(super) fn encode_mubuf(
                     file: RegFile::A,
                     start,
                     count,
-                } if u32::from(*count) == o.dwords => {
+                } if u32::from(*count) == o.dwords && vec_tuple_aligned(*start, o.dwords) => {
                     vdata = *start as u8;
                     acc = 1;
                 }
@@ -157,7 +184,7 @@ pub(super) fn encode_mubuf(
                     file: RegFile::V,
                     start,
                     count,
-                } if u32::from(*count) == o.dwords => {
+                } if u32::from(*count) == o.dwords && vec_tuple_aligned(*start, o.dwords) => {
                     vdata = *start as u8;
                     acc = 0;
                 }
@@ -176,7 +203,7 @@ pub(super) fn encode_mubuf(
                     file: RegFile::S,
                     start,
                     count: 4,
-                } if *start % 4 == 0 => srsrc = (*start / 4) as u8,
+                } if *start % 4 == 0 && u32::from(*start) + 4 <= 102 => srsrc = (*start / 4) as u8,
                 _ => {
                     return Err(CodecError::new(
                         None,
@@ -303,7 +330,7 @@ pub(super) fn encode_mtbuf(
                     file: RegFile::A,
                     start,
                     count,
-                } if u32::from(*count) == o.dwords => {
+                } if u32::from(*count) == o.dwords && vec_tuple_aligned(*start, o.dwords) => {
                     vdata = *start as u8;
                     acc = 1;
                 }
@@ -311,7 +338,7 @@ pub(super) fn encode_mtbuf(
                     file: RegFile::V,
                     start,
                     count,
-                } if u32::from(*count) == o.dwords => {
+                } if u32::from(*count) == o.dwords && vec_tuple_aligned(*start, o.dwords) => {
                     vdata = *start as u8;
                     acc = 0;
                 }
@@ -330,7 +357,7 @@ pub(super) fn encode_mtbuf(
                     file: RegFile::S,
                     start,
                     count: 4,
-                } if *start % 4 == 0 => srsrc = (*start / 4) as u8,
+                } if *start % 4 == 0 && u32::from(*start) + 4 <= 102 => srsrc = (*start / 4) as u8,
                 _ => {
                     return Err(CodecError::new(
                         None,
@@ -428,7 +455,7 @@ pub(super) fn encode_flat_global_scratch(
                 file: RegFile::A,
                 start,
                 count,
-            } if u32::from(*count) == dw => {
+            } if u32::from(*count) == dw && vec_tuple_aligned(*start, dw) => {
                 if acc == Some(false) {
                     return Err(CodecError::new(None, "cannot mix VGPR and AGPR"));
                 }
@@ -439,7 +466,7 @@ pub(super) fn encode_flat_global_scratch(
                 file: RegFile::V,
                 start,
                 count,
-            } if u32::from(*count) == dw => {
+            } if u32::from(*count) == dw && vec_tuple_aligned(*start, dw) => {
                 if acc == Some(true) {
                     return Err(CodecError::new(None, "cannot mix VGPR and AGPR"));
                 }

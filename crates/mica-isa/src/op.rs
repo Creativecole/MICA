@@ -542,10 +542,7 @@ pub fn lookup_op(raw_mnemonic: &str, has_lds_mod: bool) -> Option<&'static OpSpe
         if norm == "buffer_load_dword" || norm == "buffer_load_ushort" {
             return table.get("buffer_load_dword_lds").copied();
         }
-        if norm == "buffer_load_dwordx4"
-            || norm == "buffer_load_dwordx2"
-            || norm == "buffer_load_dwordx3"
-        {
+        if norm == "buffer_load_dwordx4" || norm == "buffer_load_dwordx3" {
             return table.get("buffer_load_dwordx4_lds").copied();
         }
         if norm == "global_load_dword" || norm == "global_load_lds_dword" {
@@ -600,9 +597,25 @@ fn classify_xml_mnemonic(norm: &str, has_lds_mod: bool) -> &'static OpSpec {
     static FALLBACK_VALU: OpSpec = valu("<valu>", false, false);
     static FALLBACK_VALU_TRUNC: OpSpec = valu("<valu_trunc>", false, true);
 
+    static FALLBACK_DS_WRITE_M0: OpSpec = OpSpec {
+        reads_m0: true,
+        ..ds_op("<ds_write_m0>", OpClass::DsWrite, false)
+    };
+    static FALLBACK_SENDMSG: OpSpec = OpSpec {
+        reads_m0: true,
+        ..base_op("<sendmsg>", OpClass::Salu, WaitQueue::Lgkmcnt)
+    };
+    static FALLBACK_MFMA_16: OpSpec = mfma("<mfma_16p>", 16, 19, 19, 17, false);
+    static FALLBACK_MFMA_16_950: OpSpec = mfma("<mfma_16p_950>", 16, 20, 20, 18, true);
+
     let is_950_only = crate::table::is_gfx950_only_mnemonic(norm);
 
     if norm.starts_with("ds_") {
+        if norm.starts_with("ds_gws_")
+            || matches!(norm, "ds_append" | "ds_consume" | "ds_ordered_count")
+        {
+            return &FALLBACK_DS_WRITE_M0;
+        }
         let is_read_only = norm.starts_with("ds_read")
             || matches!(
                 norm,
@@ -656,13 +669,22 @@ fn classify_xml_mnemonic(norm: &str, has_lds_mod: bool) -> &'static OpSpec {
         return &FALLBACK_SMEM;
     }
     if norm.starts_with("v_mfma_") || norm.starts_with("v_smfmac_") {
-        let is_8pass = norm.contains("_32x32x") || norm.contains("_16x16x4_f64");
-        return match (is_8pass, is_950_only) {
-            (true, true) => &FALLBACK_MFMA_8_950,
-            (true, false) => &FALLBACK_MFMA_8,
-            (false, true) => &FALLBACK_MFMA_4_950,
-            (false, false) => &FALLBACK_MFMA_4,
+        let is_16pass = norm.contains("_32x32x1_2b_")
+            || norm.contains("_32x32x4_2b_")
+            || norm.contains("_32x32x2_f32")
+            || norm.contains("_32x32x1_f32");
+        let is_8pass = !is_16pass && norm.contains("_32x32x");
+        return match (is_16pass, is_8pass, is_950_only) {
+            (true, _, true) => &FALLBACK_MFMA_16_950,
+            (true, _, false) => &FALLBACK_MFMA_16,
+            (false, true, true) => &FALLBACK_MFMA_8_950,
+            (false, true, false) => &FALLBACK_MFMA_8,
+            (false, false, true) => &FALLBACK_MFMA_4_950,
+            (false, false, false) => &FALLBACK_MFMA_4,
         };
+    }
+    if norm.starts_with("s_sendmsg") {
+        return &FALLBACK_SENDMSG;
     }
     if norm.starts_with("s_cbranch_")
         || norm == "s_branch"

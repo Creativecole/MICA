@@ -135,6 +135,8 @@ pub(super) fn decode_sopk(
                     parts.push(format!(".L{target:x}"));
                 } else if o.kind == "OPR_HWREG" {
                     parts.push(format!("hwreg({simm:#x})"));
+                } else if entry.mnem.starts_with("s_cmpk_") && entry.mnem.ends_with("_u32") {
+                    parts.push(format!("{simm:#x}"));
                 } else {
                     parts.push(format!("{}", simm as i16));
                 }
@@ -250,7 +252,7 @@ pub(super) fn decode_smem(
         }
     }
     let mut text = join_mnem(&entry.mnem, &parts);
-    if imm && soffset_en && offset21 != 0 {
+    if imm && soffset_en {
         text.push_str(&format!(" offset:{}", fmt_smem_off(offset21)));
     }
     if glc {

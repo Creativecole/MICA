@@ -125,68 +125,68 @@ pub fn reads_implicit_vcc(mnem: &str, operand_count: usize) -> bool {
 
 /// Returns true for SALU instructions that implicitly write `SCC`.
 pub fn writes_implicit_scc(mnem: &str) -> bool {
-    const EXACT: &[&str] = &[
-        "s_add_u32",
-        "s_add_i32",
-        "s_addk_i32",
-        "s_addc_u32",
-        "s_sub_u32",
-        "s_sub_i32",
-        "s_subb_u32",
-        "s_and_b32",
-        "s_and_b64",
-        "s_andn2_b32",
-        "s_andn2_b64",
-        "s_or_b32",
-        "s_or_b64",
-        "s_orn2_b32",
-        "s_orn2_b64",
-        "s_xor_b32",
-        "s_xor_b64",
-        "s_lshl_b32",
-        "s_lshl_b64",
-        "s_lshr_b32",
-        "s_lshr_b64",
-        "s_ashr_i32",
-        "s_ashr_i64",
-        "s_min_i32",
-        "s_min_u32",
-        "s_max_i32",
-        "s_max_u32",
-        "s_lshl1_add_u32",
-        "s_lshl2_add_u32",
-        "s_lshl3_add_u32",
-        "s_lshl4_add_u32",
-        "s_abs_i32",
-        "s_absdiff_i32",
-        "s_bfe_u32",
-        "s_bfe_i32",
-        "s_bfe_u64",
-        "s_bfe_i64",
-        "s_not_b32",
-        "s_not_b64",
-        "s_wqm_b32",
-        "s_wqm_b64",
-        "s_quadmask_b32",
-        "s_quadmask_b64",
-        "s_bcnt0_i32_b32",
-        "s_bcnt0_i32_b64",
-        "s_bcnt1_i32_b32",
-        "s_bcnt1_i32_b64",
-        "s_bitreplicate_b64_b32",
-        "s_nand_b32",
-        "s_nand_b64",
-        "s_nor_b32",
-        "s_nor_b64",
-        "s_xnor_b32",
-        "s_xnor_b64",
-    ];
     mnem.starts_with("s_cmp_")
         || mnem.starts_with("s_cmpk_")
         || mnem.starts_with("s_bitcmp")
         || is_saveexec(mnem)
         || is_wrexec(mnem)
-        || EXACT.contains(&mnem)
+        || matches!(
+            mnem,
+            "s_add_u32"
+                | "s_add_i32"
+                | "s_addk_i32"
+                | "s_addc_u32"
+                | "s_sub_u32"
+                | "s_sub_i32"
+                | "s_subb_u32"
+                | "s_and_b32"
+                | "s_and_b64"
+                | "s_andn2_b32"
+                | "s_andn2_b64"
+                | "s_or_b32"
+                | "s_or_b64"
+                | "s_orn2_b32"
+                | "s_orn2_b64"
+                | "s_xor_b32"
+                | "s_xor_b64"
+                | "s_lshl_b32"
+                | "s_lshl_b64"
+                | "s_lshr_b32"
+                | "s_lshr_b64"
+                | "s_ashr_i32"
+                | "s_ashr_i64"
+                | "s_min_i32"
+                | "s_min_u32"
+                | "s_max_i32"
+                | "s_max_u32"
+                | "s_lshl1_add_u32"
+                | "s_lshl2_add_u32"
+                | "s_lshl3_add_u32"
+                | "s_lshl4_add_u32"
+                | "s_abs_i32"
+                | "s_absdiff_i32"
+                | "s_bfe_u32"
+                | "s_bfe_i32"
+                | "s_bfe_u64"
+                | "s_bfe_i64"
+                | "s_not_b32"
+                | "s_not_b64"
+                | "s_wqm_b32"
+                | "s_wqm_b64"
+                | "s_quadmask_b32"
+                | "s_quadmask_b64"
+                | "s_bcnt0_i32_b32"
+                | "s_bcnt0_i32_b64"
+                | "s_bcnt1_i32_b32"
+                | "s_bcnt1_i32_b64"
+                | "s_bitreplicate_b64_b32"
+                | "s_nand_b32"
+                | "s_nand_b64"
+                | "s_nor_b32"
+                | "s_nor_b64"
+                | "s_xnor_b32"
+                | "s_xnor_b64"
+        )
 }
 
 /// Returns true for SALU/branch instructions that implicitly read `SCC`.
@@ -200,10 +200,10 @@ pub fn reads_implicit_scc(mnem: &str) -> bool {
 }
 
 /// Returns true for VMEM/DS/scratch store-class atomics or queue ops that write operand 0.
-pub fn is_returning_mem_atomic(mnem: &str, has_glc: bool) -> bool {
+pub fn is_returning_mem_atomic(mnem: &str, has_glc_or_sc0: bool) -> bool {
     mnem.contains("_rtn")
-        || matches!(mnem, "ds_append" | "ds_consume")
-        || (mnem.contains("_atomic_") && has_glc)
+        || matches!(mnem, "ds_append" | "ds_consume" | "ds_ordered_count")
+        || (mnem.contains("_atomic_") && has_glc_or_sc0)
 }
 
 /// Buffer and scalar atomics use VDATA or SDATA for both input and result.
