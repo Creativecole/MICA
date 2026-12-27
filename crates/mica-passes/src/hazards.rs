@@ -81,9 +81,19 @@ pub(super) fn step_backward_node(
     }
 }
 
+// Each consumer index is used once per walk. A generation tag avoids clearing
+// the whole CFG for each bounded producer search.
+#[derive(Clone, Default)]
+struct Visit {
+    generation: Option<usize>,
+    best: [u32; 17],
+    elapsed: u32,
+}
+
 // Follow actual incoming edges with exact (elapsed, gap_to_next_mfma) Pareto tracking.
 // Only the shortest separation from each producer matters, including loop backedges.
 fn history(
+    seen: &mut [Visit],
     sites: &[Site],
     preds: &[Vec<usize>],
     reachable: &[bool],
@@ -91,18 +101,25 @@ fn history(
 ) -> Vec<ProducerEvent> {
     let mut result = Vec::new();
     let mut work = vec![(i, 0u32, NO_MFMA_GAP)];
-    let mut best_table: std::collections::HashMap<usize, ([u32; 17], u32)> =
-        std::collections::HashMap::new();
+    let mut touched = Vec::new();
     while let Some((at, elapsed, gap)) = work.pop() {
         for &p in &preds[at] {
             if !reachable[p] {
                 continue;
             }
-            let entry = best_table.entry(p).or_insert(([u32::MAX; 17], u32::MAX));
-            if entry.0[usize::from(gap)] <= elapsed {
+            let entry = &mut seen[p];
+            if entry.generation != Some(i) {
+                *entry = Visit {
+                    generation: Some(i),
+                    best: [u32::MAX; 17],
+                    elapsed: u32::MAX,
+                };
+                touched.push(p);
+            }
+            if entry.best[usize::from(gap)] <= elapsed {
                 continue;
             }
-            for cell in &mut entry.0[..=usize::from(gap)] {
+            for cell in &mut entry.best[..=usize::from(gap)] {
                 *cell = (*cell).min(elapsed);
             }
             let (p_elapsed, next_elapsed, next_gap) = step_backward_node(
@@ -112,15 +129,15 @@ fn history(
                 sites[p].mfma_passes,
                 sites[p].padding,
             );
-            entry.1 = entry.1.min(p_elapsed);
+            entry.elapsed = entry.elapsed.min(p_elapsed);
             if next_elapsed <= MAX_HAZARD_WINDOW {
                 work.push((p, next_elapsed, next_gap));
             }
         }
     }
-    let mut rows: Vec<_> = best_table.into_iter().map(|(p, (_, pe))| (p, pe)).collect();
-    rows.sort_unstable_by_key(|&(p, _)| p);
-    for (p, p_elapsed) in rows {
+    touched.sort_unstable();
+    for p in touched {
+        let p_elapsed = seen[p].elapsed;
         for event in &sites[p].events {
             let mut event = event.clone();
             event.states_elapsed = p_elapsed;
@@ -158,6 +175,7 @@ fn ir_needs(snap: &Snapshot, insert: bool) -> Vec<(usize, u32, &'static str, Str
             }
         })
         .collect();
+    let mut seen = vec![Visit::default(); sites.len()];
     let mut needs = Vec::new();
     for (i, ins) in prog.instrs.iter().enumerate() {
         if ins.is_label() || !snap.reachable[i] {
@@ -167,7 +185,7 @@ fn ir_needs(snap: &Snapshot, insert: bool) -> Vec<(usize, u32, &'static str, Str
         let (reads, writes, ab, c) = ir_reg_sets(ins, spec);
         let lane_sel = ir_lane_select_mask(ins);
         if let Some((need, rule, prod)) = check_consumer_need(
-            &history(&sites, &snap.preds, &snap.reachable, i),
+            &history(&mut seen, &sites, &snap.preds, &snap.reachable, i),
             &ins.mnemonic,
             spec,
             prog.target,
@@ -407,11 +425,12 @@ pub(crate) fn audit_flow_hazards(flow: &crate::flow::Flow, target: Target) -> Ve
         })
         .collect();
     let mut diags = Vec::new();
+    let mut seen = vec![Visit::default(); sites.len()];
     for (instr_idx, ins) in flow.instrs.iter().enumerate() {
         if !flow.reachable[instr_idx] {
             continue;
         }
-        let history = history(&sites, &flow.preds, &flow.reachable, instr_idx);
+        let history = history(&mut seen, &sites, &flow.preds, &flow.reachable, instr_idx);
         let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
         let (reads, writes, is_mfma_ab, is_mfma_c) = asm_reg_sets(ins, spec);
         let lane_sel = asm_lane_select_mask(ins);

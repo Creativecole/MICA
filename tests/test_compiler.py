@@ -89,12 +89,16 @@ def test_compiler_refuses_cross_wavefront_lds_race_without_barrier() -> None:
         out = b.v("out", dwords=4, align=4)
         b.ds_read(out, voff, reg, bytes_width=16)
         b.wait(out)
+        # A second search must still reach the same producer.
+        other = b.v("other", dwords=4, align=4)
+        b.ds_read(other, voff, reg, bytes_width=16)
+        b.wait(other)
         b.endpgm()
 
     kdef = KernelDef("racing_lds", Args(), racing_body, wgsize=256, target="gfx942")
     with pytest.raises(CompileError) as exc_info:
         compile(kdef)
-    assert any(d["kind"] == "LdsRace" for d in exc_info.value.diagnostics)
+    assert sum(d["kind"] == "LdsRace" for d in exc_info.value.diagnostics) == 2
 
 
 def test_inference_dispatcher_switches_decode_vs_prefill_and_batch_invariant() -> None:

@@ -98,6 +98,8 @@ pub fn audit_program(snap: &Snapshot, opts: StaticAuditOptions) -> Vec<Diag> {
 }
 
 fn check_ir_lds_races(snap: &Snapshot, diags: &mut Vec<Diag>) {
+    let mut touched = vec![usize::MAX; snap.program.instrs.len()];
+    let mut work = Vec::new();
     let prog = &snap.program;
     for (idx, ins) in prog.instrs.iter().enumerate() {
         let Some(acc) = &ins.lds_access else {
@@ -108,16 +110,15 @@ fn check_ir_lds_races(snap: &Snapshot, diags: &mut Vec<Diag>) {
         }
         // Stop each path at its own barrier. A backedge may bring a
         // previous iteration's write to the same static instruction.
-        let mut work = snap.preds[idx].clone();
-        let mut visited = HashSet::new();
+        work.clear();
+        work.extend(snap.preds[idx].iter().copied());
         while let Some(prev_idx) = work.pop() {
             let prev = &prog.instrs[prev_idx];
-            if !snap.reachable[prev_idx]
-                || !visited.insert(prev_idx)
-                || prev.mnemonic == "s_barrier"
+            if !snap.reachable[prev_idx] || touched[prev_idx] == idx || prev.mnemonic == "s_barrier"
             {
                 continue;
             }
+            touched[prev_idx] = idx;
             if let Some(other) = &prev.lds_access {
                 let overlap = match (acc.abs_range, other.abs_range) {
                     (Some((a0, a1)), Some((b0, b1))) => a0 < b1 && b0 < a1,
