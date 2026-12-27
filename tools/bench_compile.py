@@ -1,4 +1,4 @@
-"""Compile-time latency benchmark and SLO checker for all 13 native CDNA kernels."""
+"""Compile-time latency benchmark and SLO checker for native CDNA kernels and large attention variants."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Callable
 
 from kernels.decode_gemv import build_decode_gemv
-from kernels.flash_attention import build_flash_attention
+from kernels.flash_attention import FlashAttnMfmaConfig, build_flash_attention, build_flash_attention_mfma
 from kernels.gemm_v1_naive import build_gemm_v1_naive
 from kernels.gemm_v2_lds_mfma import build_gemm_v2_lds_mfma
 from kernels.gemm_v3_swizzle_db import build_gemm_v3_swizzle_db
@@ -40,6 +40,10 @@ def _cases(target: str) -> list[tuple[str, str, Callable[[], KernelDef]]]:
         ("decode_gemv", "medium_ms", lambda: build_decode_gemv(target=target)),
         ("flash_attention", "medium_ms", lambda: build_flash_attention(target=target)),
         ("paged_attention", "medium_ms", lambda: build_paged_attention(target=target)),
+        ("flash_mfma_128", "large_ms", lambda: build_flash_attention_mfma(
+            FlashAttnMfmaConfig(head_dim=128, causal=True, target=target))),
+        ("paged_split_128", "medium_ms", lambda: build_paged_attention(
+            head_dim=128, split_kv=8, dtype="bf16", target=target)),
         ("gemm_v2", "medium_ms", lambda: build_gemm_v2_lds_mfma(target=target)),
         ("moe_topk_router", "medium_ms", lambda: build_moe_topk_router(target=target)),
         ("gemm_v4", "medium_ms", lambda: build_gemm_fp8_splitk(target=target)),

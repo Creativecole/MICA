@@ -45,6 +45,8 @@ jobs:
         run: |
           uv run --no-sync python -m tools.bench_compile --ci --check --target gfx942
           uv run --no-sync python -m tools.bench_compile --ci --check --target gfx950
+          uv run --no-sync python -m tools.bench_cpu --ci --check --target gfx942
+          uv run --no-sync python -m tools.bench_cpu --ci --check --target gfx950
       - name: Check the installed wheel
         run: |
           uv run --no-sync maturin build --locked --release -o dist

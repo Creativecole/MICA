@@ -1,0 +1,78 @@
+"""Warm CPU emulation and verified binary rewrite medians on locally emitted kernels."""
+
+import argparse
+import json
+import resource
+import statistics
+import sys
+import time
+import tomllib
+
+import numpy as np
+
+from kernels.vadd import build_vadd
+from mica import compile
+from mica.emu import emulate_co
+from tools.bench_compile import BUDGETS_PATH
+from tools.bench_rewrite import measure
+from tools.run_emu_diff import GUARD, compare, make_case
+
+
+def _time_launch(kernel, grid, args, expected, samples):
+    image = kernel.emit_co()
+    out = args[2]
+    times = []
+    for _ in range(samples + 1):
+        out[:-GUARD].fill(np.nan)
+        start = time.perf_counter_ns()
+        emulate_co(image, symbol=kernel.name, grid=grid, args=args)
+        times.append((time.perf_counter_ns() - start) / 1e6)
+        if not compare(out, expected)["passed"]:
+            raise RuntimeError(f"{kernel.name} failed CPU reference comparison")
+    return statistics.median(times[1:]), image
+
+
+def benchmark(target, samples):
+    times = {}
+    vadd = compile(build_vadd(target=target))
+    for groups in (1, 4096):
+        n = 256 * groups
+        x = np.arange(n, dtype="f")
+        y = np.ones_like(x)
+        args = (x, y, np.full(n + GUARD, -99999, dtype="f"), n)
+        times[f"vadd_{groups}_ms"], _ = _time_launch(vadd, (groups, 1, 1), args, x + y, samples)
+    case = make_case("gemm_v3", target, 7)
+    args = (*case.inputs, case.output(), *case.scalars)
+    times["gemm_v3_ms"], image = _time_launch(
+        compile(case.kernel), case.grid, args, case.expected, samples
+    )
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    measure(image, 1)
+    row = measure(image, samples)
+    times["rewrite_ms"] = row["optimize_ms"]
+    times["verify_ms"] = row["verify_ms"]
+    return dict(target=target, samples=samples, median_ms=times,
+                process_peak_before_rewrite_mib=peak / (2**20 if sys.platform == "darwin" else 1024),
+                hazard_slots_filled=row["stats"]["hazard_slots_filled"])
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", choices=("gfx942", "gfx950"), default="gfx942")
+    parser.add_argument("--samples", type=int, default=5)
+    parser.add_argument("--ci", action="store_true")
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args(argv)
+    if args.samples < 1:
+        parser.error("--samples must be positive")
+    limits = tomllib.loads(BUDGETS_PATH.read_text())["cpu_slo"]
+    factor = limits["ci_multiplier"] if args.ci else 1
+    report = benchmark(args.target, args.samples)
+    report["over_budget"] = [key for key, ms in report["median_ms"].items()
+                             if ms > limits[key] * factor]
+    print(json.dumps(report, indent=2))
+    return int(args.check and bool(report["over_budget"]))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

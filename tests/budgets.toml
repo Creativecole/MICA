@@ -30,3 +30,12 @@ python_mica_default = 900
 [file_lines.ratchet]
 "crates/mica-emu/src/wave/alu_cdna.rs" = 1625
 "crates/mica-emu/src/wave/vector.rs" = 1363
+
+[cpu_slo]
+# Warm CPU medians. The process RSS high-water mark is diagnostic only.
+ci_multiplier = 5.0
+vadd_1_ms = 3.0
+vadd_4096_ms = 250.0
+gemm_v3_ms = 25.0
+rewrite_ms = 500.0
+verify_ms = 40.0

@@ -131,4 +131,13 @@ def test_mi300x_counters_multi_dispatch_and_roofline_fp32_and_bench_compile(tmp_
     doc = json.loads(out_json.read_text(encoding="utf-8"))
     cmd = doc["provenance"]["command"]
     assert "--ci" in cmd and "--check" in cmd
-    assert len(doc["results"]) == 13 and doc["passed"] is True
+    assert len(doc["results"]) == 15 and doc["passed"] is True
+    assert {"flash_mfma_128", "paged_split_128"} <= {r["kernel"] for r in doc["results"]}
+
+
+def test_cpu_budget_gate(monkeypatch):
+    from tools import bench_cpu
+
+    monkeypatch.setattr(bench_cpu, "benchmark", lambda *_: {"median_ms": {"rewrite_ms": 1e6}})
+    assert bench_cpu.main([]) == 0
+    assert bench_cpu.main(["--check", "--ci"]) == 1
