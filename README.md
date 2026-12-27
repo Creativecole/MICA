@@ -1,6 +1,6 @@
 # MICA
 
-Write a CDNA kernel in Python, run its machine code on the CPU, and inspect the binary.
+**Machine Instruction Compiler & Analyzer** for AMD CDNA GPUs.
 
 MICA compiles an instruction-level Python DSL to AMDGPU ELF code objects. The Rust
 backend lowers waits, assigns registers and pads hardware hazards. The default
@@ -77,7 +77,7 @@ those checks from CPU replay, the reference comparison and GPU execution.
 ## Development
 
 [AGENTS.md][agents] lists the build commands, test suites and crate boundaries.
-The [documentation index][docs] links to kernel contracts, [CPU execution][emu],
+The [documentation][docs] covers kernel contracts, [CPU execution][emu],
 [formal verification][formal] and hardware measurement instructions.
 
 ## Acknowledgments
