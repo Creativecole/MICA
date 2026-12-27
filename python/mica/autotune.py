@@ -356,6 +356,27 @@ def _tile_cost(image: bytes, double_buffer: bool, waves: int) -> tuple[dict, flo
     return first, cycles - slope * tiles, slope
 
 
+@dataclass(frozen=True)
+class GemmCalibration:
+    """Device-specific rates measured outside the static simulator."""
+
+    target: str
+    clock_mhz: float
+    bandwidth_gbs: float
+    launch_us: float
+
+    def __post_init__(self):
+        if self.target not in ("gfx942", "gfx950"):
+            raise ValueError("unsupported calibration target")
+        for value in (self.clock_mhz, self.bandwidth_gbs, self.launch_us):
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                raise ValueError("calibration values must be finite and positive")
+
+    def stage_cycles(self, compute_cycles: float, traffic_bytes: int) -> float:
+        memory_us = traffic_bytes / (1000 * self.bandwidth_gbs)
+        return self.launch_us * self.clock_mhz + max(compute_cycles, memory_us * self.clock_mhz)
+
+
 def build_gemm_dispatch_table(
     shapes: list[tuple[int, int, int]],
     *,
@@ -363,6 +384,7 @@ def build_gemm_dispatch_table(
     optimize: bool = True,
     epilogue: str = "none",
     out_dtype: str = "fp32",
+    calibration: GemmCalibration | None = None,
 ) -> dict[str, Any]:
     """Generate a static shape-keyed GEMM v5 dispatch table (tagged `hardware: NOT_RUN`)."""
     from dataclasses import replace
@@ -387,6 +409,8 @@ def build_gemm_dispatch_table(
             "build_gemm_dispatch_table requires a MICA repository checkout containing `kernels/`"
         ) from exc
 
+    if calibration is not None and calibration.target != target:
+        raise ValueError("calibration target mismatch")
     cus = 256 if target == "gfx950" else 304
     table: dict[str, Any] = {}
     reducer = build_gemm_v5_splitk_reduce(epilogue=epilogue, out_dtype=out_dtype, target=target)
@@ -472,6 +496,18 @@ def build_gemm_dispatch_table(
                 if sk > 1:
                     reduce_grid = gemm_v5_reduce_grid(m, n, split_k=sk, wgsize=reducer.wgsize)
                     reduction = ((reduce_grid[0] + cus - 1) // cus) * reduce_cost(sk)
+                # Cold traffic lower bound. The second launch reads each
+                # partial exactly once and owns the fused output and bias.
+                workspace = 4 * m * n * sk if sk > 1 else 0
+                output = m * n * (2 if out_dtype == "bf16" else 4)
+                if epilogue != "none":
+                    output += 4 * n
+                main_bytes = 2 * (m + n) * k + (workspace or output)
+                reduce_bytes = workspace + output if sk > 1 else 0
+                if calibration is not None:
+                    main_cycles = calibration.stage_cycles(main_cycles, main_bytes)
+                    if sk > 1:
+                        reduction = calibration.stage_cycles(reduction, reduce_bytes)
                 total = main_cycles + reduction
                 score = 2 * m * n * k / total
                 if score > best_score:
@@ -486,8 +522,12 @@ def build_gemm_dispatch_table(
                         "estimated_main_cycles": main_cycles,
                         "estimated_reduce_cycles": reduction,
                         "estimated_total_cycles": total,
-                        "workspace_bytes": 4 * m * n * sk if sk > 1 else 0,
+                        "workspace_bytes": workspace,
+                        "main_bytes": main_bytes,
+                        "reduce_bytes": reduce_bytes,
                     }
+                    if calibration is not None:
+                        best_entry["estimated_us"] = total / calibration.clock_mhz
                     if reduce_grid is not None:
                         best_entry["reduce_kernel"] = reducer.name
                         best_entry["reduce_grid"] = list(reduce_grid)
@@ -499,11 +539,14 @@ def build_gemm_dispatch_table(
         "epilogue": epilogue,
         "out_dtype": out_dtype,
         "hardware": "NOT_RUN",
+        "calibration": asdict(calibration) if calibration else None,
+        "optimized": optimize,
         "shapes": table,
     }
 
 
 __all__ = [
+    "GemmCalibration",
     "TuneCandidate",
     "TuneReport",
     "autotune_kernel",
