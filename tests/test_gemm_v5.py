@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 from itertools import product
 from pathlib import Path
@@ -283,8 +284,16 @@ def test_autotuner_v2_lds_aware_pareto_and_dispatch_table():
     assert "128x256" in disp.select(2048, 4096, 4096).kernel.name
 
 
-def test_bench_dry_run_and_hipblaslt_harness_structure():
-    assert bench_mi300x.main(["--dry-run"]) == 0
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_bench_dry_run_reports_small_dispatch_shapes(target, capsys):
+    assert bench_mi300x.main(["--dry-run", "--target", target]) == 0
+    report = capsys.readouterr().out
+    assert "hardware=NOT_RUN" in report and "Est. reduce cycles" in report
+    assert "32x4096x4096" in report and "64x4096x256" in report
+    assert "decode_gemv_stream_bf16" in report
+
+
+def test_hipblaslt_harness_structure():
     cpp = Path("inference_bench/hipblaslt.cpp").read_text(encoding="utf-8")
     for symbol in (
         "hipblasLtMatmulAlgoGetHeuristic",
@@ -493,3 +502,30 @@ def test_cdna4_dispatch_uses_small_tiles_before_padding(monkeypatch):
         assert decision.grid == (1, 1, 1)
         assert f"{rows}x{cols}" in decision.kernel.name
     assert len(set(compiled)) == len(compiled) == 3
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_dispatch_cost_includes_k_and_reduction(target):
+    shapes = [(m, 4096, k) for m in (32, 64) for k in (64, 256, 4096, 8192)]
+    table = build_gemm_dispatch_table(shapes, target=target)
+    assert table["hardware"] == "NOT_RUN"
+    assert len(table["shapes"]) == len(shapes)
+    for m, n, k in shapes:
+        entry = table["shapes"][f"{m}x{n}x{k}"]
+        sk = entry["split_k"]
+        assert GEMM_V5_PRESETS[entry["preset"]].target == target
+        assert entry["sim_waves_per_simd"] == (math.prod(entry["waves"]) + 3) // 4
+        assert entry["k_tiles_per_split"] * entry["tile"][2] * sk == k
+        total = entry["estimated_main_cycles"] + entry["estimated_reduce_cycles"]
+        assert entry["estimated_total_cycles"] == total
+        assert entry["score"] == round(2 * m * n * k / total, 4)
+        if sk > 1:
+            assert entry["estimated_reduce_cycles"] > 0
+            assert entry["workspace_bytes"] == m * n * sk * 4
+            assert tuple(entry["reduce_grid"]) == gemm_v5_reduce_grid(m, n, split_k=sk)
+        else:
+            assert entry["estimated_reduce_cycles"] == entry["workspace_bytes"] == 0
+            assert "reduce_kernel" not in entry and "reduce_grid" not in entry
+    rows = table["shapes"]
+    assert rows["64x4096x256"]["split_k"] < rows["64x4096x4096"]["split_k"]
+    assert rows["32x4096x8192"]["estimated_total_cycles"] > rows["32x4096x4096"]["estimated_total_cycles"]

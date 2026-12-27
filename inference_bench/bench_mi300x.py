@@ -41,6 +41,7 @@ def main(argv: list[str] | None = None) -> int:
         build_gemm_v2_lds_mfma(target=args.target),
         build_gemm_v3_swizzle_db(target=args.target),
         build_decode_gemv(target=args.target),
+        build_decode_gemv(target=args.target, dtype="bf16"),
     ]
 
     audit_reports = []
@@ -81,17 +82,17 @@ def main(argv: list[str] | None = None) -> int:
             f"{m0['pressure']['estimated_waves_per_simd']} | {lc['max_way_conflict']}-way |"
         )
 
-    llm_shapes = [(32, 4096, 4096), (64, 4096, 4096), (256, 4096, 4096), (1024, 4096, 4096), (4096, 4096, 4096)]
-    if args.target == "gfx950":
-        llm_shapes = [(128, 4096, 4096), (1024, 4096, 4096), (4096, 4096, 4096)]
+    llm_shapes = [(64, 4096, 256)]
+    llm_shapes.extend((m, 4096, 4096) for m in (32, 64, 128, 256, 1024, 4096))
     dtab = build_gemm_dispatch_table(llm_shapes, target=args.target, optimize=True)
     print(f"\n=== GEMM v5 Static Dispatch Table ({args.target}, hardware={dtab['hardware']}) ===")
-    print("| Shape | Selected Preset | Split-K | Grid | Waves/SIMD | LDS Max-Way |")
-    print("|---|---|---|---|---|---|")
+    print("| Shape | Selected Preset | Split-K | Grid | K tiles/split | Est. main cycles | Est. reduce cycles | Workspace (B) |")
+    print("|---|---|---|---|---|---|---|---|")
     for skey, info in dtab["shapes"].items():
         print(
             f"| {skey} | `{info['preset']}` | {info['split_k']} | {tuple(info['grid'])} | "
-            f"{info['waves_per_simd']} | {info['lds_max_way_conflict']}-way |"
+            f"{info['k_tiles_per_split']} | {info['estimated_main_cycles']:.0f} | "
+            f"{info['estimated_reduce_cycles']} | {info['workspace_bytes']} |"
         )
 
     return 0

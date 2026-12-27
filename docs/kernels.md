@@ -158,6 +158,12 @@ image = compile(build_gemm_v5_tiled(cfg)).emit_co()
 assert roundtrip_co(image).rebuilt == image
 ```
 
+On `gfx950`, `GemmV5Dispatcher` uses `cdna4_32x128_k64` and `cdna4_64x128_k64` for prefill batches through 32 and 64 rows respectively. It pads to the selected tile and compiles each kernel on first use.
+
+Run `uv run --no-sync python -m inference_bench.bench_mi300x --dry-run --target gfx950` to compare exact-tile candidates. The offline `build_gemm_dispatch_table` fits a fixed cost and a cost per K tile from two short simulations. It ranks candidates by `2*M*N*K / estimated_total_cycles`. The estimate includes batches of workgroups and the reduction grid for Split-K. The FP32 partials need `4*M*N*split_k` bytes when `split_k > 1`.
+
+`sim_total_cycles` describes the first simulation only. The full-shape estimate assumes one workgroup per CU at a time and omits launch latency and memory contention. Confirm the ranking on hardware before deploying a table.
+
 ## Bit-for-Bit Round Trip
 
 ```sh

@@ -343,6 +343,19 @@ def main(argv: list[str] | None = None) -> int:
     return 0 if any(c.status == "ok" for c in report.candidates) else 1
 
 
+def _tile_cost(image: bytes, double_buffer: bool, waves: int) -> tuple[dict, float, float]:
+    """Fit fixed and per-K-tile costs from two bounded scoreboard runs."""
+    first = simulate_perf(image, loop_iters=1, waves=waves)
+    second = simulate_perf(image, loop_iters=2, waves=waves)
+    # The simulator falls through forward conditional branches. The double
+    # buffer therefore computes two stages per backedge visit plus one drain.
+    stages = 2 if double_buffer else 1
+    tiles = stages + int(double_buffer)
+    cycles = first["total_cycles"]
+    slope = min(cycles / tiles, max(1, second["total_cycles"] - cycles) / stages)
+    return first, cycles - slope * tiles, slope
+
+
 def build_gemm_dispatch_table(
     shapes: list[tuple[int, int, int]],
     *,
@@ -353,6 +366,7 @@ def build_gemm_dispatch_table(
 ) -> dict[str, Any]:
     """Generate a static shape-keyed GEMM v5 dispatch table (tagged `hardware: NOT_RUN`)."""
     from dataclasses import replace
+    from functools import cache
 
     target = target.strip().lower()
     if target not in ("gfx942", "gfx950"):
@@ -362,9 +376,11 @@ def build_gemm_dispatch_table(
     try:
         from kernels.gemm_v5_tiled import (
             GEMM_V5_PRESETS,
+            GemmV5Config,
             build_gemm_v5_splitk_reduce,
             build_gemm_v5_tiled,
             gemm_v5_grid,
+            gemm_v5_reduce_grid,
         )
     except ModuleNotFoundError as exc:
         raise RuntimeError(
@@ -373,8 +389,54 @@ def build_gemm_dispatch_table(
 
     cus = 256 if target == "gfx950" else 304
     table: dict[str, Any] = {}
-    cache: dict[tuple[str, int], dict[str, Any]] = {}
-    reduce_name = build_gemm_v5_splitk_reduce(epilogue=epilogue, out_dtype=out_dtype, target=target).name
+    reducer = build_gemm_v5_splitk_reduce(epilogue=epilogue, out_dtype=out_dtype, target=target)
+
+    @cache
+    def reduce_image() -> bytes:
+        return compile(reducer, verify_waits=True).emit_co()
+
+    @cache
+    def reduce_cost(split_k: int) -> int:
+        return simulate_perf(reduce_image(), loop_iters=split_k, waves=1)["total_cycles"]
+
+    @cache
+    def profile(cfg: GemmV5Config) -> dict[str, Any] | None:
+        kdef = build_gemm_v5_tiled(cfg)
+        comp = compile(kdef, verify_waits=True)
+        img = comp.emit_co()
+        eq_ok: bool | None = None
+        if optimize:
+            opt, eq = _optimize_verified(img, waits_only=False)
+            eq_ok = bool(eq["verified"])
+            if not eq_ok:
+                return None
+            img = opt.rebuilt
+        metrics = analyze_binary(img)["metrics"]
+        pressure = metrics["pressure"]
+        lds_cf = metrics.get("lds_conflicts") or {}
+        # Four SIMDs per CU. Model one resident workgroup and
+        # charge further groups in batches across the available CUs.
+        waves = (cfg.waves_m * cfg.waves_n + 3) // 4
+        perf, fixed, per_tile = _tile_cost(img, cfg.double_buffer, waves)
+        return {
+            "kernel": kdef.name,
+            "tile": [cfg.tile_m, cfg.tile_n, cfg.tile_k],
+            "waves": [cfg.waves_m, cfg.waves_n],
+            "pingpong": cfg.pingpong,
+            "instructions": int(metrics["instructions"]),
+            "waves_per_simd": int(pressure["estimated_waves_per_simd"]),
+            "estimated_stall_cycles": int(metrics["estimated_stall_cycles"]),
+            "sim_waves_per_simd": waves,
+            "sim_loop_iters": perf["loop_iters"],
+            "sim_total_cycles": int(perf["total_cycles"]),
+            "fixed_cycles": fixed,
+            "cycles_per_k_tile": per_tile,
+            "sim_stall_cycles": int(perf["stall_cycles"]),
+            "sim_ipc": round(float(perf["ipc_per_simd"]), 4),
+            "lds_bytes": int(pressure.get("lds_bytes", 0)),
+            "lds_max_way_conflict": int(lds_cf.get("max_way_conflict", 0)),
+            "equivalence_verified": eq_ok,
+        }
 
     for m, n, k in shapes:
         key = f"{m}x{n}x{k}"
@@ -399,54 +461,36 @@ def build_gemm_dispatch_table(
                     grid = gemm_v5_grid(m, n, k, cfg)
                 except ValueError:
                     continue
-                ckey = (preset_name, sk)
-                if ckey not in cache:
-                    kdef = build_gemm_v5_tiled(cfg)
-                    comp = compile(kdef, verify_waits=True)
-                    img = comp.emit_co()
-                    eq_ok: bool | None = None
-                    if optimize:
-                        opt, eq = _optimize_verified(img, waits_only=False)
-                        eq_ok = bool(eq["verified"])
-                        if not eq_ok:
-                            continue
-                        img = opt.rebuilt
-                    metrics = analyze_binary(img)["metrics"]
-                    pressure = metrics["pressure"]
-                    lds_cf = metrics.get("lds_conflicts") or {}
-                    perf = simulate_perf(img)
-                    entry_info: dict[str, Any] = {
-                        "kernel": kdef.name,
-                        "preset": preset_name,
-                        "split_k": sk,
-                        "tile": [cfg.tile_m, cfg.tile_n, cfg.tile_k],
-                        "waves": [cfg.waves_m, cfg.waves_n],
-                        "pingpong": cfg.pingpong,
-                        "instructions": int(metrics["instructions"]),
-                        "waves_per_simd": int(pressure["estimated_waves_per_simd"]),
-                        "estimated_stall_cycles": int(metrics["estimated_stall_cycles"]),
-                        "sim_total_cycles": int(perf["total_cycles"]),
-                        "sim_stall_cycles": int(perf["stall_cycles"]),
-                        "sim_ipc": round(float(perf["ipc_per_simd"]), 4),
-                        "lds_bytes": int(pressure.get("lds_bytes", 0)),
-                        "lds_max_way_conflict": int(lds_cf.get("max_way_conflict", 0)),
-                        "equivalence_verified": eq_ok,
-                    }
-                    if sk > 1:
-                        entry_info["reduce_kernel"] = reduce_name
-                    cache[ckey] = entry_info
-                info = cache[ckey]
-                # Cycle-model score: CU utilization * simulated tile throughput / split-K overhead.
-                total_wgs = grid[0] * grid[1] * grid[2]
-                cu_util = min(total_wgs, cus * info["waves_per_simd"]) / cus
-                tile_flops = 2.0 * cfg.tile_m * cfg.tile_n * cfg.tile_k
-                sim_cyc = max(1, int(info["sim_total_cycles"]))
-                # Simulated issue and wait times already include LDS arbitration.
-                split_penalty = 1.0 if sk == 1 else (0.90 if sk == 2 else 0.80)
-                score = cu_util * (tile_flops / sim_cyc) * split_penalty
+                info = profile(cfg)
+                if info is None:
+                    continue
+                tiles = k // (cfg.tile_k * sk)
+                batches = (math.prod(grid) + cus - 1) // cus
+                main_cycles = batches * (info["fixed_cycles"] + tiles * info["cycles_per_k_tile"])
+                reduction = 0
+                reduce_grid = None
+                if sk > 1:
+                    reduce_grid = gemm_v5_reduce_grid(m, n, split_k=sk, wgsize=reducer.wgsize)
+                    reduction = ((reduce_grid[0] + cus - 1) // cus) * reduce_cost(sk)
+                total = main_cycles + reduction
+                score = 2 * m * n * k / total
                 if score > best_score:
                     best_score = score
-                    best_entry = {**info, "grid": list(grid), "score": round(score, 4)}
+                    best_entry = {
+                        **info,
+                        "preset": preset_name,
+                        "split_k": sk,
+                        "grid": list(grid),
+                        "score": round(score, 4),
+                        "k_tiles_per_split": tiles,
+                        "estimated_main_cycles": main_cycles,
+                        "estimated_reduce_cycles": reduction,
+                        "estimated_total_cycles": total,
+                        "workspace_bytes": 4 * m * n * sk if sk > 1 else 0,
+                    }
+                    if reduce_grid is not None:
+                        best_entry["reduce_kernel"] = reducer.name
+                        best_entry["reduce_grid"] = list(reduce_grid)
         if best_entry is not None:
             table[key] = best_entry
 
