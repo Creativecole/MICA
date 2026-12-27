@@ -191,14 +191,7 @@ pub(crate) fn region_peak_within(
     let mut live_out = live_out_after;
     for &orig_idx in order.iter().rev() {
         let rw = &rws[orig_idx];
-        let mut def = RegBits::default();
-        let mut use_ = RegBits::default();
-        for r in &rw.writes {
-            def.set(r.file, r.idx);
-        }
-        for r in &rw.reads {
-            use_.set(r.file, r.idx);
-        }
+        let (def, use_) = reg_sets(rw);
         let live_in = RegBits::transfer(&def, &use_, &live_out);
         let mut live_at = live_in;
         live_at.union_with(&def);
@@ -354,4 +347,26 @@ pub fn enrich_occupancy(
     let (waves, limiter) = estimate_occupancy(target, unified_vgprs, sgprs, lds_bytes, wgsize);
     report.estimated_waves_per_simd = waves;
     report.occupancy_limiter = limiter;
+}
+
+fn reg_sets(rw: &dep::FullRw) -> (RegBits, RegBits) {
+    let mut def = RegBits::default();
+    let mut use_ = RegBits::default();
+    for r in &rw.writes {
+        def.set(r.file, r.idx);
+    }
+    for r in &rw.reads {
+        use_.set(r.file, r.idx);
+    }
+    (def, use_)
+}
+
+// A legal permutation preserves live-in and live-out at the region boundaries.
+pub(super) fn refresh_region(live: &mut [RegBits], rws: &[dep::FullRw], order: &[usize]) {
+    let mut out = live[live.len() - 1];
+    for (slot, &idx) in live.iter_mut().zip(order).rev() {
+        *slot = out;
+        let (def, uses) = reg_sets(&rws[idx]);
+        out = RegBits::transfer(&def, &uses, &out);
+    }
 }

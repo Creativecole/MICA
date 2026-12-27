@@ -580,17 +580,18 @@ pub(super) fn fill_nop_slots(
         return Ok(false);
     }
 
-    let mut flow = items_to_flow(items)?;
-    let mut bcfg = flow.block_cfg();
+    let flow = items_to_flow(items)?;
+    let bcfg = flow.block_cfg();
     let mut liveness = pressure::analyze_flow_liveness(&flow, target);
     let max_v = liveness.report.peak_live_vgprs;
     let max_s = liveness.report.peak_live_sgprs;
     let mut fast_meta = precompute_fast_wait_meta(&flow);
     let mut haz_model = HazardModel::new(&flow);
-    let mut item_to_instr = build_item_to_instr(items);
+    let item_to_instr = build_item_to_instr(items);
     let mut protected = clause_protected(items);
-    let mut blocks = collect_blocks(items);
+    let blocks = collect_blocks(items);
     let mut changed = false;
+    let mut removed = vec![false; items.len()];
 
     let mut cached_block: Option<std::ops::Range<usize>> = None;
     let mut block_rws: Vec<dep::FullRw> = Vec::new();
@@ -779,21 +780,27 @@ pub(super) fn fill_nop_slots(
                 break;
             };
 
-            // Commit the accepted move + NOP removal/shrink to `items`.
+            pressure::refresh_region(
+                &mut liveness.instr_live_out[lo_i..=hi_i],
+                &block_rws[lo_local..=hi_local],
+                &span_order,
+            );
             if gq > nop_pos {
-                let cand = items.remove(gq);
-                items.insert(nop_pos, cand);
+                items[nop_pos..=gq].rotate_right(1);
             } else {
-                let cand = items.remove(gq);
-                items.insert(nop_pos - 1, cand);
+                items[gq..nop_pos].rotate_left(1);
             }
             match outcome {
                 None => {
-                    items.remove(new_nop_pos);
+                    // Keep a zero-cycle slot until the end so CFG and instruction
+                    // indices stay valid. Later moves cannot cross the slot.
+                    removed[new_nop_pos] = true;
+                    protected.insert(new_nop_pos);
                     stats.nops_removed += 1;
                     stats.nop_wait_states_saved += usize::from(orig_imm) + 1;
                 }
                 Some(new_imm) => {
+                    haz_model.set_step(new_nop_i, u32::from(new_imm) + 1);
                     items[new_nop_pos] = Item::Instr(make_nop_instr(new_imm));
                     stats.nops_shrunk += 1;
                     stats.nop_wait_states_saved += usize::from(orig_imm - new_imm);
@@ -804,15 +811,6 @@ pub(super) fn fill_nop_slots(
             stats.scheduled_ops_moved += 1;
             changed = true;
 
-            // Refresh derived analyses only on an accepted mutation.
-            flow = items_to_flow(items)?;
-            bcfg = flow.block_cfg();
-            liveness = pressure::analyze_flow_liveness(&flow, target);
-            fast_meta = precompute_fast_wait_meta(&flow);
-            haz_model = HazardModel::new(&flow);
-            item_to_instr = build_item_to_instr(items);
-            protected = clause_protected(items);
-            blocks = collect_blocks(items);
             cached_block = None;
 
             if outcome.is_none() {
@@ -822,5 +820,7 @@ pub(super) fn fill_nop_slots(
         }
     }
 
+    let mut flags = removed.into_iter();
+    items.retain(|_| !flags.next().unwrap());
     Ok(changed)
 }
