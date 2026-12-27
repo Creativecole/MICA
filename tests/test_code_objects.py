@@ -344,7 +344,7 @@ def test_scalar_buffer_load_wait_and_bounds(llvm, tmp_path):
     with pytest.raises(ValueError, match="unsupported launch ABI"):
         emulate_co(bytes(image), **launch)
     image[8] = 4
-    with pytest.raises(ValueError, match="incomplete V4 argument layout"):
+    with pytest.raises(ValueError, match="incomplete COV4/COV6 argument layout"):
         emulate_co(bytes(image), **launch)
 
 

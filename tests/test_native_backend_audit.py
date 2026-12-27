@@ -41,6 +41,9 @@ def _native_encode(target: str, asm: str) -> bytes:
         "v_mov_b32_sdwa v0, v1 dst_sel:DWORD src0_sel:WORD_0",
         "v_madmk_f16 v0, v1, 0.5, v2",
         "v_madak_f16 v0, v1, v2, 1.5",
+        "v_ceil_f16_e32 v0, 1.5",
+        "v_add_f16_e32 v0, 1.5, v1",
+        "v_cmp_lt_f16_e32 vcc, 1.5, v1",
         "v_add_co_u32_e32 v0, vcc, v1, v2",
         "v_addc_co_u32_e32 v0, vcc, v1, v2, vcc",
         "v_pk_add_f16 v0, v1, v2 clamp",
@@ -105,12 +108,23 @@ def test_native_elf_passes_llvm_readobj_dynamic_and_notes(target, tmp_path):
 
 
 def test_audit_code_object_unbundles_without_target_hint():
+    from array import array
+    from mica.emu import emulate_co
+
     payload = compile(build_vadd(target="gfx942")).emit_co()
     name = b"hipv4-amdgcn-amd-amdhsa--gfx942:xnack-"
     header = b"__CLANG_OFFLOAD_BUNDLE__" + struct.pack(
         "<QQQQ", 1, 56 + len(name), len(payload), len(name)
     )
-    reports = audit_code_object(header + name + payload)
+    bundle = header + name + payload
+    reports = audit_code_object(bundle)
     assert len(reports) == 1
     assert reports[0]["decoded_ok"]
     assert reports[0]["target"].lower() == "gfx942"
+
+    # emulate_co also auto-unbundles single-target offload bundles.
+    x = array("f", [1.0, 2.0, 3.0, 4.0])
+    y = array("f", [10.0, 20.0, 30.0, 40.0])
+    z = array("f", [0.0, 0.0, 0.0, 0.0])
+    emulate_co(bundle, symbol="vadd_f32", grid=(1, 1, 1), args=(x, y, z, 4))
+    assert list(z) == [11.0, 22.0, 33.0, 44.0]

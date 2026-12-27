@@ -492,11 +492,16 @@ pub struct KernelTextSlice {
 }
 
 fn parse_raw_symbols(img: &[u8], sections: &[RawSection]) -> Result<Vec<RawSym>, ElfError> {
-    let has_symtab = sections.iter().any(|s| s.kind == SHT_SYMTAB);
-    let target_kind = if has_symtab { SHT_SYMTAB } else { SHT_DYNSYM };
-    let mut syms = Vec::new();
-    for sec in sections {
-        if sec.kind == target_kind {
+    let mut syms: Vec<RawSym> = Vec::new();
+    let mut seen: std::collections::HashMap<(String, u8, u16, u64), usize> =
+        std::collections::HashMap::new();
+    // Prefer `.symtab` entries, then merge any `.dynsym`-only entries without duplicating
+    // identical `(name, kind, section, value)` records.
+    for target_kind in [SHT_SYMTAB, SHT_DYNSYM] {
+        for sec in sections {
+            if sec.kind != target_kind {
+                continue;
+            }
             let strtab = sections
                 .get(sec.link as usize)
                 .filter(|s| s.kind == 3)
@@ -523,9 +528,16 @@ fn parse_raw_symbols(img: &[u8], sections: &[RawSection]) -> Result<Vec<RawSym>,
                     .and_then(|bytes| std::ffi::CStr::from_bytes_until_nul(bytes).ok())
                     .ok_or_else(|| ElfError(format!("invalid symbol string at index {st_name}")))?;
                 if !name.is_empty() {
+                    let name_str = name.to_string_lossy().into_owned();
+                    let kind = st_info & 0x0F;
+                    let key = (name_str.clone(), kind, st_shndx, st_value);
+                    if seen.contains_key(&key) {
+                        continue;
+                    }
+                    seen.insert(key, syms.len());
                     syms.push(RawSym {
-                        name: name.to_string_lossy().into_owned(),
-                        kind: st_info & 0x0F,
+                        name: name_str,
+                        kind,
                         local: st_info >> 4 == 0,
                         section: st_shndx,
                         value: st_value,

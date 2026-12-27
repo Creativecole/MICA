@@ -5,11 +5,12 @@ use std::sync::{
     Arc, Barrier, Mutex,
 };
 
-use mica_audit::{read_code_object, KernelEntry, MpValue};
+use mica_audit::{read_code_object, select_bundle_slice, KernelEntry, MpValue};
 
 use crate::bytecode::FastOp;
 use crate::mem::{
-    commit_writes, commit_writes_to_mem, has_inter_wg_raw_conflict, MemSpace, WgMem, WgMemResult,
+    commit_writes, has_inter_wg_raw_conflict, has_intra_wg_barrier_global_conflict,
+    merge_wave_mem_results, MemSpace, WgMem, WgMemResult,
 };
 use crate::program::{decode, Instruction, Program};
 use crate::{
@@ -42,7 +43,6 @@ fn launch(
     // Some COV4 (EI_ABIVERSION=2) and COV6 (EI_ABIVERSION=4) assembly objects leave
     // KERNARG_SIZE zero in the KD; metadata still describes every argument and fills the segment.
     let metadata_size = matches!(abi, 2 | 4) && kd[8..12] == [0; 4] && size != 0;
-    let rsrc1 = u32::from_le_bytes(kd[48..52].try_into().unwrap());
     let rsrc2 = u32::from_le_bytes(kd[52..56].try_into().unwrap());
     let props = u16::from_le_bytes(kd[56..58].try_into().unwrap());
     let props_hi = u16::from_le_bytes(kd[58..60].try_into().unwrap());
@@ -74,7 +74,6 @@ fn launch(
         || desc.float_round_mode & 12 != 0
         || desc.float_denorm_mode & 12 != 12
     {
-        let _ = rsrc1;
         return Err(
             "unsupported launch ABI (expected MICA Wave64, kernarg pointer and X, XY or XYZ workgroup IDs)"
                 .into(),
@@ -185,7 +184,7 @@ fn launch(
         arg_index += 1;
     }
     if metadata_size && end != size {
-        return Err("incomplete V4 argument layout".into());
+        return Err("incomplete COV4/COV6 argument layout".into());
     }
     Ok((wg, data))
 }
@@ -393,7 +392,13 @@ fn run_workgroup_parallel_waves(
                     if !finished {
                         loop {
                             let idx = w.index;
-                            let ins = &instrs[idx];
+                            let Some(ins) = instrs.get(idx) else {
+                                local_err = Some(format!(
+                                    "{} w{id}: execution fell off end of kernel .text without s_endpgm",
+                                    ctx.format_group(coord)
+                                ));
+                                break;
+                            };
                             local_report.pc = ins.pc;
                             local_report.pc_idx = idx;
                             local_report.recording = false;
@@ -499,7 +504,11 @@ fn run_workgroup_parallel_waves(
         combined_report.merge_hot(&wr);
         wave_mems.push(wm);
     }
-    let raw_conflict = has_inter_wg_raw_conflict(&wave_mems, base_global.len());
+    let raw_conflict = if st.barriers > 0 {
+        has_intra_wg_barrier_global_conflict(&wave_mems, base_global.len())
+    } else {
+        has_inter_wg_raw_conflict(&wave_mems, base_global.len())
+    };
     Ok((raw_conflict, combined_report, wave_mems))
 }
 
@@ -528,7 +537,12 @@ fn run_workgroup(
                 trace_cfg.filter(|c| c.group == (x, y) && c.group_z == z && c.wave == id);
             loop {
                 let idx = w.index;
-                let ins = &instrs[idx];
+                let Some(ins) = instrs.get(idx) else {
+                    return Err(format!(
+                        "{} w{id}: execution fell off end of kernel .text without s_endpgm",
+                        ctx.format_group(coord)
+                    ));
+                };
                 report.pc = ins.pc;
                 report.pc_idx = idx;
                 report.recording = false;
@@ -640,7 +654,12 @@ fn run_workgroup_interleaved(
         let w = &mut waves[pick];
         for _ in 0..quantum {
             let idx = w.index;
-            let ins = &instrs[idx];
+            let Some(ins) = instrs.get(idx) else {
+                return Err(format!(
+                    "{} w{pick}: execution fell off end of kernel .text without s_endpgm",
+                    ctx.format_group(coord)
+                ));
+            };
             report.pc = ins.pc;
             report.pc_idx = idx;
             report.recording = false;
@@ -680,6 +699,7 @@ pub(crate) fn execute(
     if groups.0 == 0 || groups.1 == 0 || groups.2 == 0 {
         return Err("empty grid".into());
     }
+    let (image, _) = select_bundle_slice(image, None).map_err(|e| e.to_string())?;
     let obj = read_code_object(image).map_err(|e| e.to_string())?;
     let k = obj
         .kernels
@@ -830,12 +850,7 @@ pub(crate) fn execute(
                                     if raw_conflict {
                                         ctx_ref.run_isolated_wg(coords_ref[idx], base_ref)
                                     } else {
-                                        let mut mem = MemSpace::Parallel(WgMem::new(base_ref));
-                                        commit_writes_to_mem(&mut mem, &wave_mems);
-                                        let MemSpace::Parallel(wg_mem) = mem else {
-                                            unreachable!()
-                                        };
-                                        Ok((wr, wg_mem.finish()))
+                                        Ok((wr, merge_wave_mem_results(wave_mems, base_ref.len())))
                                     }
                                 })
                         } else {
@@ -915,6 +930,25 @@ mod tests {
         assert!(wa.write_bytes(0, 0, &7u32.to_le_bytes()));
         assert_eq!(wb.read_u32(0, 0), Some(22));
         assert!(has_inter_wg_raw_conflict(&[wa.finish(), wb.finish()], 1));
+
+        // Intra-WG barrier global conflict catches reverse-order RAW (wave 1 writes, wave 0 reads)
+        // and overlapping WAW between distinct waves.
+        let mut wave0 = WgMem::new(&base);
+        let mut wave1 = WgMem::new(&base);
+        assert_eq!(wave0.read_u32(0, 0), Some(22));
+        assert!(wave1.write_bytes(0, 0, &33u32.to_le_bytes()));
+        let r_rev = vec![wave0.finish(), wave1.finish()];
+        assert!(!has_inter_wg_raw_conflict(&r_rev, 1));
+        assert!(has_intra_wg_barrier_global_conflict(&r_rev, 1));
+
+        // Merging parallel wave results preserves read_bounds for inter-WG conflict detection.
+        let mut wg0 = WgMem::new(&base);
+        assert!(wg0.write_bytes(0, 8, &44u32.to_le_bytes()));
+        let mut wg1_w0 = WgMem::new(&base);
+        let wg1_w1 = WgMem::new(&base);
+        assert_eq!(wg1_w0.read_u32(0, 8), Some(0));
+        let merged_wg1 = merge_wave_mem_results(vec![wg1_w0.finish(), wg1_w1.finish()], 1);
+        assert!(has_inter_wg_raw_conflict(&[wg0.finish(), merged_wg1], 1));
     }
 
     #[test]

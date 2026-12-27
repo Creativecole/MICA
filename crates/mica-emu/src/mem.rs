@@ -276,6 +276,37 @@ pub(crate) fn has_inter_wg_raw_conflict(results: &[WgMemResult], num_buffers: us
     false
 }
 
+/// Returns true if any two distinct waves in a barrier-synchronized workgroup have
+/// overlapping global write-read or write-write ranges (regardless of wave order).
+pub(crate) fn has_intra_wg_barrier_global_conflict(
+    results: &[WgMemResult],
+    num_buffers: usize,
+) -> bool {
+    for buf in 0..num_buffers {
+        for (i, ri) in results.iter().enumerate() {
+            let Some((wlo, whi)) = ri.write_bounds[buf] else {
+                continue;
+            };
+            for (j, rj) in results.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                if let Some((rlo, rhi)) = rj.read_bounds[buf] {
+                    if wlo < rhi && rlo < whi {
+                        return true;
+                    }
+                }
+                if let Some((w2lo, w2hi)) = rj.write_bounds[buf] {
+                    if wlo < w2hi && w2lo < whi {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Commits recorded parallel workgroup writes in exact grid order.
 pub(crate) fn commit_writes(buffers: &mut [Vec<u8>], results: &[WgMemResult]) {
     for res in results {
@@ -287,13 +318,30 @@ pub(crate) fn commit_writes(buffers: &mut [Vec<u8>], results: &[WgMemResult]) {
     }
 }
 
-/// Commits recorded wave writes in exact wave order into a parent `MemSpace`.
-pub(crate) fn commit_writes_to_mem(target: &mut MemSpace<'_>, results: &[WgMemResult]) {
-    for res in results {
-        for w in &res.writes {
-            let start = w.offset as usize;
-            let len = w.len as usize;
-            let _ = target.write_bytes(w.buf as usize, start, &w.data[..len]);
+/// Merges wave memory results in wave order, preserving both read and write bounds.
+pub(crate) fn merge_wave_mem_results(results: Vec<WgMemResult>, num_buffers: usize) -> WgMemResult {
+    let total_writes: usize = results.iter().map(|r| r.writes.len()).sum();
+    let mut writes = Vec::with_capacity(total_writes);
+    let mut read_bounds = vec![None; num_buffers];
+    let mut write_bounds = vec![None; num_buffers];
+    let union_bound = |dst: &mut Option<(usize, usize)>, src: Option<(usize, usize)>| {
+        if let Some((slo, shi)) = src {
+            *dst = Some(match *dst {
+                Some((dlo, dhi)) => (dlo.min(slo), dhi.max(shi)),
+                None => (slo, shi),
+            });
         }
+    };
+    for mut res in results {
+        writes.append(&mut res.writes);
+        for buf in 0..num_buffers {
+            union_bound(&mut read_bounds[buf], res.read_bounds[buf]);
+            union_bound(&mut write_bounds[buf], res.write_bounds[buf]);
+        }
+    }
+    WgMemResult {
+        writes,
+        read_bounds,
+        write_bounds,
     }
 }

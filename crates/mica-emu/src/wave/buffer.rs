@@ -44,7 +44,6 @@ impl Wave {
             _ => return Err("unsupported MUBUF instruction".into()),
         };
         let keep_hi16 = keep_d16;
-        let _ = write_hi16;
         let dma = i.has_lds_mod();
         if dma && !matches!(op, "buffer_load_dword" | "buffer_load_dwordx4") {
             return Err("unsupported VM-to-LDS instruction".into());
