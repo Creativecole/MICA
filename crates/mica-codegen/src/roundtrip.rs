@@ -289,6 +289,8 @@ pub struct WaitOptArtifact {
     pub image: Vec<u8>,
     /// Static counts recorded during wait optimization.
     pub stats: mica_passes::rewrite::WaitOptStats,
+    /// Independent validation of the final encoded slices and surrounding layout.
+    pub equivalence: mica_passes::rewrite::equiv::EquivalenceReport,
 }
 
 /// Optimize explicit waits in all isolated kernel slices and verify wait/hazard safety.
@@ -351,6 +353,7 @@ fn rewrite_image(
     let mut result = image.to_vec();
     let mut total_stats = mica_passes::rewrite::WaitOptStats::default();
 
+    let mut reports = Vec::with_capacity(slices.len());
     for slice in &slices {
         let slice_bytes = &image[slice.file_offset..slice.file_offset + slice.len];
         let original = verify(slice_bytes, slice.target, slice.file_offset)?;
@@ -365,15 +368,16 @@ fn rewrite_image(
             code.extend(0xbf9f0000u32.to_le_bytes());
         }
         let checked = verify(&code, original.target, original.offset)?;
-        mica_passes::rewrite::equiv::verify_asm_equivalence(
+        reports.push(mica_passes::rewrite::equiv::verify_asm_equivalence(
             &original.assembly,
             &checked.assembly,
             original.target,
-        )?;
+        )?);
         result[slice.file_offset..slice.file_offset + slice.len].copy_from_slice(&code);
         total_stats += &rewritten.stats;
     }
     Ok(WaitOptArtifact {
+        equivalence: check_layout_and_sum(image, &result, &slices, |i, _| Ok(reports[i].clone()))?,
         image: result,
         stats: total_stats,
     })
@@ -498,9 +502,32 @@ pub fn verify_binary_equivalence(
         return Err("ELF metadata or section layout changed".into());
     }
     let slices = mica_audit::elf::rewritable_kernel_slices(original).map_err(|e| e.0)?;
+    check_layout_and_sum(original, candidate, &slices, |_, s| {
+        let obytes = &original[s.file_offset..s.file_offset + s.len];
+        let cbytes = &candidate[s.file_offset..s.file_offset + s.len];
+
+        let before = verify(obytes, s.target, s.file_offset)?;
+        let after = verify(cbytes, s.target, s.file_offset)?;
+        mica_passes::rewrite::equiv::verify_asm_equivalence(
+            &before.assembly,
+            &after.assembly,
+            s.target,
+        )
+    })
+}
+
+fn check_layout_and_sum(
+    original: &[u8],
+    candidate: &[u8],
+    slices: &[mica_audit::elf::KernelTextSlice],
+    mut report: impl FnMut(
+        usize,
+        &mica_audit::elf::KernelTextSlice,
+    ) -> Result<mica_passes::rewrite::equiv::EquivalenceReport, String>,
+) -> Result<mica_passes::rewrite::equiv::EquivalenceReport, String> {
     // Verify every non-kernel byte across the ELF/bundle is byte-identical.
     let mut cursor = 0usize;
-    for s in &slices {
+    for s in slices {
         if original[cursor..s.file_offset] != candidate[cursor..s.file_offset] {
             return Err("ELF metadata or section layout changed".into());
         }
@@ -531,17 +558,8 @@ pub fn verify_binary_equivalence(
         nops_before: 0,
         nops_after: 0,
     };
-    for s in &slices {
-        let obytes = &original[s.file_offset..s.file_offset + s.len];
-        let cbytes = &candidate[s.file_offset..s.file_offset + s.len];
-
-        let before = verify(obytes, s.target, s.file_offset)?;
-        let after = verify(cbytes, s.target, s.file_offset)?;
-        let rep = mica_passes::rewrite::equiv::verify_asm_equivalence(
-            &before.assembly,
-            &after.assembly,
-            s.target,
-        )?;
+    for (i, slice) in slices.iter().enumerate() {
+        let rep = report(i, slice)?;
         agg.blocks_checked += rep.blocks_checked;
         agg.ops_checked += rep.ops_checked;
         agg.dep_edges_checked += rep.dep_edges_checked;

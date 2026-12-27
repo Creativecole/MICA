@@ -14,11 +14,21 @@ from mica.emu import _prepare_launch
 from mica.roundtrip import (
     DEFAULT_PERF_LOOP_ITERS,
     analyze_binary,
-    optimize_binary,
-    optimize_waits,
+    _optimize_verified,
     simulate_perf,
     simulate_perf_timeline,
 )
+
+
+def _add_evidence(report: dict, orig_bytes: bytes, cand_bytes: bytes) -> None:
+    report["original_sha256"] = hashlib.sha256(orig_bytes).hexdigest()
+    report["candidate_sha256"] = hashlib.sha256(cand_bytes).hexdigest()
+    report["checks"] = {
+        "static_equivalence": "PASS",
+        "cpu_differential": "NOT_RUN",
+        "reference": "NOT_RUN",
+        "hardware": "NOT_RUN",
+    }
 
 
 def verify_equivalence(
@@ -39,14 +49,8 @@ def verify_equivalence(
     orig_bytes = bytes(original)
     cand_bytes = bytes(candidate)
     report = json.loads(_native.verify_binary_equivalence(orig_bytes, cand_bytes))
-    report["original_sha256"] = hashlib.sha256(orig_bytes).hexdigest()
-    report["candidate_sha256"] = hashlib.sha256(cand_bytes).hexdigest()
-    checks = report["checks"] = {
-        "static_equivalence": "PASS",
-        "cpu_differential": "NOT_RUN",
-        "reference": "NOT_RUN",
-        "hardware": "NOT_RUN",
-    }
+    _add_evidence(report, orig_bytes, cand_bytes)
+    checks = report["checks"]
     if case is not None:
         if emulate is not None:
             raise ValueError("supply either case or emulate")
@@ -368,8 +372,8 @@ def _cmd_optimize(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     try:
         image = args.original.read_bytes()
-        opt = optimize_waits(image) if args.waits_only else optimize_binary(image)
-        equiv = verify_equivalence(image, opt.rebuilt)
+        opt, equiv = _optimize_verified(image, waits_only=args.waits_only)
+        _add_evidence(equiv, image, opt.rebuilt)
         with args.output.open("xb") as stream:
             stream.write(opt.rebuilt)
         report = {

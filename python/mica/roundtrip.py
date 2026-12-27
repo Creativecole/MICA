@@ -6,7 +6,7 @@ import argparse
 import hashlib
 import json
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 
 from mica import _native
@@ -135,18 +135,7 @@ class WaitOptResult:
 
 def optimize_waits(image: bytes) -> WaitOptResult:
     """Eliminate redundant waits, sink waits inside basic blocks, and merge adjacent waits."""
-    rebuilt, stats_json = _native.optimize_waits(bytes(image))
-    stats = json.loads(stats_json)
-    return WaitOptResult(
-        rebuilt=rebuilt,
-        before_instrs=stats["before_instrs"],
-        after_instrs=stats["after_instrs"],
-        before_waits=stats["before_waits"],
-        after_waits=stats["after_waits"],
-        waits_eliminated=stats["waits_eliminated"],
-        waits_merged=stats["waits_merged"],
-        instructions_sunk=stats["instructions_sunk"],
-    )
+    return _optimize_verified(image, waits_only=True)[0]
 
 
 @dataclass(frozen=True)
@@ -167,8 +156,20 @@ class BinaryOptResult(WaitOptResult):
 
 def optimize_binary(image: bytes) -> BinaryOptResult:
     """Schedule loads and optimize waits and NOPs in isolated ELF or bundle kernels."""
-    rebuilt, stats = _native.optimize_binary(bytes(image))
-    return BinaryOptResult(rebuilt=rebuilt, **json.loads(stats))
+    return _optimize_verified(image, waits_only=False)[0]
+
+
+def _optimize_verified(image: bytes, *, waits_only: bool):
+    rewrite = _native.optimize_waits if waits_only else _native.optimize_binary
+    rebuilt, stats, equivalence = rewrite(bytes(image))
+    counts = json.loads(stats)
+    if waits_only:
+        result = WaitOptResult(rebuilt=rebuilt, **{
+            f.name: counts[f.name] for f in fields(WaitOptResult) if f.name != "rebuilt"
+        })
+    else:
+        result = BinaryOptResult(rebuilt=rebuilt, **counts)
+    return result, json.loads(equivalence)
 
 
 def analyze_binary(image: bytes) -> dict:

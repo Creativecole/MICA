@@ -18,9 +18,8 @@ def _ensure_repo_root_on_path() -> None:
         if root_str not in sys.path:
             sys.path.insert(0, root_str)
 
-from mica.binary import verify_equivalence
 from mica.compiler import CompileError, CompiledKernel, compile
-from mica.roundtrip import analyze_binary, optimize_binary, simulate_perf
+from mica.roundtrip import _optimize_verified, analyze_binary, simulate_perf
 
 
 @dataclass(frozen=True)
@@ -139,8 +138,7 @@ def autotune_kernel(
         did_opt = False
         if optimize or cfg.get("optimize_binary", False):
             try:
-                opt = optimize_binary(image)
-                eq = verify_equivalence(image, opt.rebuilt)
+                opt, eq = _optimize_verified(image, waits_only=False)
                 eq_ok = bool(eq["verified"])
                 if not eq_ok:
                     results.append(
@@ -408,8 +406,8 @@ def build_gemm_dispatch_table(
                     img = comp.emit_co()
                     eq_ok: bool | None = None
                     if optimize:
-                        opt = optimize_binary(img)
-                        eq_ok = bool(verify_equivalence(img, opt.rebuilt)["verified"])
+                        opt, eq = _optimize_verified(img, waits_only=False)
+                        eq_ok = bool(eq["verified"])
                         if not eq_ok:
                             continue
                         img = opt.rebuilt

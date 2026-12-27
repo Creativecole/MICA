@@ -112,9 +112,16 @@ fn compact_waits<'py>(py: Python<'py>, image: &[u8]) -> PyResult<Bound<'py, PyBy
 }
 
 #[pyfunction]
-fn optimize_waits<'py>(py: Python<'py>, image: &[u8]) -> PyResult<(Bound<'py, PyBytes>, String)> {
+fn optimize_waits<'py>(
+    py: Python<'py>,
+    image: &[u8],
+) -> PyResult<(Bound<'py, PyBytes>, String, String)> {
     let art = mica_codegen::roundtrip::optimize_waits(image).map_err(to_py_err)?;
-    Ok((PyBytes::new(py, &art.image), to_json(&art.stats)?))
+    Ok((
+        PyBytes::new(py, &art.image),
+        to_json(&art.stats)?,
+        to_json(&art.equivalence)?,
+    ))
 }
 
 #[pyfunction]
@@ -124,9 +131,16 @@ fn repair_waits<'py>(py: Python<'py>, image: &[u8]) -> PyResult<Bound<'py, PyByt
 }
 
 #[pyfunction]
-fn optimize_binary<'py>(py: Python<'py>, image: &[u8]) -> PyResult<(Bound<'py, PyBytes>, String)> {
+fn optimize_binary<'py>(
+    py: Python<'py>,
+    image: &[u8],
+) -> PyResult<(Bound<'py, PyBytes>, String, String)> {
     let art = mica_codegen::roundtrip::optimize_binary(image).map_err(to_py_err)?;
-    Ok((PyBytes::new(py, &art.image), to_json(&art.stats)?))
+    Ok((
+        PyBytes::new(py, &art.image),
+        to_json(&art.stats)?,
+        to_json(&art.equivalence)?,
+    ))
 }
 
 #[pyfunction]

@@ -369,6 +369,8 @@ def test_binary_schedule_and_replay(target, tmp_path, capsys):
     assert main(command) == 0
     import json
     report = json.loads(capsys.readouterr().out)
+    from mica import verify_equivalence
+    assert report["equivalence"] == verify_equivalence(original.read_bytes(), result.read_bytes())
     assert report["load_slots_hoisted"] == report["branch_waits_moved"] == report["nops_removed"] == 1
     asm = roundtrip_co(result.read_bytes()).assembly
     assert asm.index("buffer_load") < asm.index("v_add") < asm.index("s_branch")
@@ -813,3 +815,25 @@ def test_differential_uses_private_snapshots_of_every_distinct_span(target, monk
         verify_equivalence(image, image, emulate=spec)
     assert not any(out)
     np.testing.assert_array_equal(a, original)
+
+
+@pytest.mark.parametrize("waits_only", [False, True])
+def test_cli_reports_final_bytes_without_rechecking(tmp_path, capsys, monkeypatch, waits_only):
+    import json
+    from kernels.gemm_v3_swizzle_db import build_gemm_v3_swizzle_db
+    from mica import _native, verify_equivalence
+    from mica.audit import main
+
+    original = compile(build_gemm_v3_swizzle_db()).emit_co()
+    src, dst = tmp_path / "in.co", tmp_path / "out.co"
+    src.write_bytes(original)
+    args = ["optimize", str(src), "-o", str(dst), "--json"]
+    if waits_only:
+        args.append("--waits-only")
+    with monkeypatch.context() as patch:
+        patch.setattr(_native, "verify_binary_equivalence", lambda *_: pytest.fail("duplicate check"))
+        assert main(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    if not waits_only:
+        assert result["hazard_slots_filled"] > 1
+    assert result["equivalence"] == verify_equivalence(original, dst.read_bytes())
