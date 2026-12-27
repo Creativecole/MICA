@@ -2,9 +2,10 @@
 
 **Machine Instruction Compiler & Analyzer** for AMD CDNA GPUs.
 
-MICA compiles an instruction-level Python DSL to AMDGPU ELF code objects. The Rust
-backend lowers waits, assigns registers and pads hardware hazards. The default
-compiler preserves the order of your instructions.
+MICA compiles an instruction-level Python DSL to AMDGPU ELF code objects, runs
+emitted machine code on a Wave64 CPU emulator, and audits or rewrites binaries.
+The Rust backend lowers waits, assigns registers, and pads hardware hazards while
+preserving your instruction order by default.
 
 Targets are CDNA 3 (`gfx942`) and CDNA 4 (`gfx950`). CPU and LLVM checks cover
 both targets. Correctness and performance on physical GPUs remain unverified.
