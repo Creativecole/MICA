@@ -9,6 +9,10 @@ use mica_ir::{
 use mica_isa::{lookup_op, op::normalize_mnemonic, OpClass, TargetSpec, WaitQueue};
 
 use super::{file_limit, hw_tuple_align, ranges_overlap};
+use crate::waitcnt::{
+    can_order_queue_pair, decode_ir_waitcnt_simm, is_returning_vmem_op, is_unordered_lgkm_op,
+    PhysRegMask,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SaveKey {
@@ -297,45 +301,46 @@ pub(super) fn validate_program_values_and_operands(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum AsyncTarget {
+    Virt(ValId),
+    Phys(RegFile, u16, u16),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingLoad {
     younger: usize,
     unordered: bool,
     is_flat: bool,
+    returns_vm: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct AsyncState {
-    vm: BTreeMap<(usize, ValId), PendingLoad>,
-    lgkm: BTreeMap<(usize, ValId), PendingLoad>,
+    vm: BTreeMap<(usize, AsyncTarget), PendingLoad>,
+    lgkm: BTreeMap<(usize, AsyncTarget), PendingLoad>,
 }
 
 fn merge_async(
-    dst: &mut BTreeMap<(usize, ValId), PendingLoad>,
-    src: &BTreeMap<(usize, ValId), PendingLoad>,
+    dst: &mut BTreeMap<(usize, AsyncTarget), PendingLoad>,
+    src: &BTreeMap<(usize, AsyncTarget), PendingLoad>,
 ) {
     for (&k, v) in src {
         if let Some(old) = dst.get_mut(&k) {
             old.younger = old.younger.min(v.younger);
             old.unordered |= v.unordered;
             old.is_flat |= v.is_flat;
+            old.returns_vm |= v.returns_vm;
         } else {
             dst.insert(k, v.clone());
         }
     }
 }
 
-fn decode_waitcnt_simm(imm: i64) -> (u8, u8) {
-    let bits = imm as u16;
-    let vmcnt = ((bits & 0x000F) as u8) | ((((bits >> 14) & 0x0003) as u8) << 4);
-    let lgkmcnt = ((bits >> 8) & 0x000F) as u8;
-    (vmcnt, lgkmcnt)
-}
-
 pub(super) fn compute_in_flight_async_loads(
     snap: &Snapshot,
     spec: &TargetSpec,
-) -> Result<Vec<Vec<ValId>>, Diag> {
+) -> Result<(Vec<Vec<ValId>>, Vec<PhysRegMask>), Diag> {
     let prog = &snap.program;
     let n = prog.instrs.len();
     let max_vm = usize::from(spec.max_vmcnt);
@@ -378,15 +383,25 @@ pub(super) fn compute_in_flight_async_loads(
         ));
     }
 
-    let mut result = vec![Vec::new(); n];
+    let mut virt_result = vec![Vec::new(); n];
+    let mut phys_result = vec![PhysRegMask::default(); n];
     for i in 0..n {
         let mut vals = BTreeSet::new();
-        for &(_, vid) in in_st[i].vm.keys().chain(in_st[i].lgkm.keys()) {
-            vals.insert(vid);
+        for &(_, target) in in_st[i].vm.keys().chain(in_st[i].lgkm.keys()) {
+            match target {
+                AsyncTarget::Virt(vid) => {
+                    vals.insert(vid);
+                }
+                AsyncTarget::Phys(file, start, count) => {
+                    for r in start..start.saturating_add(count) {
+                        phys_result[i].insert_ir(file, r);
+                    }
+                }
+            }
         }
-        result[i] = vals.into_iter().collect();
+        virt_result[i] = vals.into_iter().collect();
     }
-    Ok(result)
+    Ok((virt_result, phys_result))
 }
 
 fn step_async_regalloc(
@@ -417,7 +432,9 @@ fn step_async_regalloc(
                 for (q, cap) in [(&mut st.vm, max_vm), (&mut st.lgkm, max_lgkm)] {
                     let keep = q
                         .iter()
-                        .filter(|((_, vid), _)| set.contains(vid))
+                        .filter(|((_, target), _)| {
+                            matches!(target, AsyncTarget::Virt(vid) if set.contains(vid))
+                        })
                         .map(|(_, p)| p.younger)
                         .min();
                     if let Some(k) = keep {
@@ -448,16 +465,14 @@ fn step_async_regalloc(
         }
         if !saw_mod {
             if let Some(Operand::Int(imm)) = ins.srcs.first() {
-                let (vm, lgkm) = decode_waitcnt_simm(*imm);
-                if usize::from(vm) < max_vm {
-                    st.vm.retain(|_, p| p.younger < usize::from(vm));
+                if let Some((vm, lgkm)) = decode_ir_waitcnt_simm(*imm) {
+                    if usize::from(vm) < max_vm {
+                        st.vm.retain(|_, p| p.younger < usize::from(vm));
+                    }
+                    if usize::from(lgkm) < max_lgkm {
+                        st.lgkm.retain(|_, p| p.younger < usize::from(lgkm));
+                    }
                 }
-                if usize::from(lgkm) < max_lgkm {
-                    st.lgkm.retain(|_, p| p.younger < usize::from(lgkm));
-                }
-            } else {
-                st.vm.clear();
-                st.lgkm.clear();
             }
         }
         return;
@@ -468,31 +483,51 @@ fn step_async_regalloc(
     };
     let lower_mnem = ins.mnemonic.trim().to_ascii_lowercase();
     let is_flat = lower_mnem.starts_with("flat_");
-    let unordered = matches!(op_spec.class, OpClass::Smem | OpClass::Clock);
-    let is_store = matches!(op_spec.class, OpClass::VmemStore | OpClass::ScratchStore);
+    let unordered = is_unordered_lgkm_op(op_spec.class);
+    let has_glc = crate::operands::has_glc(ins);
+    let is_non_returning_store =
+        matches!(op_spec.class, OpClass::VmemStore | OpClass::ScratchStore)
+            && !is_returning_vmem_op(&lower_mnem, op_spec.class, has_glc);
+    let returns_vm = is_returning_vmem_op(&lower_mnem, op_spec.class, has_glc);
     let is_load = matches!(
         op_spec.class,
         OpClass::VmemLoad | OpClass::DsRead | OpClass::Smem | OpClass::ScratchLoad | OpClass::Clock
     );
-    let returns_data =
-        mica_isa::facts::is_returning_mem_atomic(&lower_mnem, crate::operands::has_glc(ins));
-    let push_to = |q: &mut BTreeMap<(usize, ValId), PendingLoad>, cap: usize| {
+    let returns_data = mica_isa::facts::is_returning_mem_atomic(&lower_mnem, has_glc);
+    let push_to = |q: &mut BTreeMap<(usize, AsyncTarget), PendingLoad>, cap: usize| {
         // Never evict an unwaited in-flight entry merely because `cap` younger ops were issued;
         // saturate at `cap` so only an explicit `s_waitcnt` with `keep < cap` can drain it.
         for p in q.values_mut() {
-            if !p.unordered && !unordered && p.is_flat == is_flat && !is_store {
+            if can_order_queue_pair(
+                p.unordered,
+                p.is_flat,
+                p.returns_vm,
+                unordered,
+                is_flat,
+                is_non_returning_store,
+            ) {
                 p.younger = p.younger.saturating_add(1).min(cap);
             }
         }
         if is_load || returns_data {
             for op in crate::operands::ir_writes(ins) {
-                if let Some(vid) = op.virt_id() {
+                let target = match op {
+                    Operand::Virt(vid) | Operand::VirtSlice { id: vid, .. } => {
+                        Some(AsyncTarget::Virt(*vid))
+                    }
+                    Operand::Phys { file, start, count } => {
+                        Some(AsyncTarget::Phys(*file, *start, *count))
+                    }
+                    _ => None,
+                };
+                if let Some(target) = target {
                     q.insert(
-                        (idx, vid),
+                        (idx, target),
                         PendingLoad {
                             younger: 0,
                             unordered,
                             is_flat,
+                            returns_vm,
                         },
                     );
                 }

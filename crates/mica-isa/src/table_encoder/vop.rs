@@ -190,6 +190,41 @@ fn encode_sdwa_word(
         | (s1_flag << 31))
 }
 
+fn parse_vop_float_lit(mnem: &str, f: &str) -> Result<u32, CodecError> {
+    if mnem.ends_with("_f64") {
+        let v = f
+            .parse::<f64>()
+            .map_err(|_| CodecError::new(None, "invalid VOP f64 float literal"))?;
+        // CDNA 32-bit literal for 64-bit FP operands populates the high 32 bits (low 32 bits = 0).
+        return Ok((v.to_bits() >> 32) as u32);
+    }
+    let v = f
+        .parse::<f32>()
+        .map_err(|_| CodecError::new(None, "invalid VOP float literal"))?;
+    if mnem.ends_with("_f16") {
+        Ok(u32::from(f32_to_f16_bits(v)))
+    } else {
+        Ok(v.to_bits())
+    }
+}
+
+fn encode_vop_src0(
+    mnem: &str,
+    op: &ParsedOperand,
+    dwords: u32,
+    is_acc: bool,
+) -> Result<(u16, Option<u32>), CodecError> {
+    if !is_acc {
+        if let ParsedOperand::Float(f) = op {
+            if let Some(code) = encode_inline_float(f) {
+                return Ok((u16::from(code), None));
+            }
+            return Ok((255u16, Some(parse_vop_float_lit(mnem, f)?)));
+        }
+    }
+    encode_vsrc9_dw(Some(op), dwords, is_acc)
+}
+
 pub(super) fn encode_vop1(
     entry: &RawOpEntry,
     ins: &ParsedInstruction,
@@ -214,7 +249,7 @@ pub(super) fn encode_vop1(
             }
             "src0" => {
                 let is_acc = o.kind == "OPR_SRC_ACCVGPR";
-                let (s, l) = encode_vsrc9_dw(Some(op), o.dwords, is_acc)?;
+                let (s, l) = encode_vop_src0(&entry.mnem, op, o.dwords, is_acc)?;
                 src0 = s;
                 lit = l;
             }
@@ -298,7 +333,7 @@ pub(super) fn encode_vopc(
     for (o, op) in entry.ops.iter().zip(&ins.operands[1..]) {
         match o.field.as_str() {
             "src0" => {
-                let (s, l) = encode_vsrc9_dw(Some(op), o.dwords, false)?;
+                let (s, l) = encode_vop_src0(&entry.mnem, op, o.dwords, false)?;
                 src0 = s;
                 lit = l;
             }
@@ -390,17 +425,6 @@ fn strip_vop2_implicit_vcc<'a>(
     None
 }
 
-fn parse_vop2_float_lit(mnem: &str, f: &str) -> Result<u32, CodecError> {
-    let v = f
-        .parse::<f32>()
-        .map_err(|_| CodecError::new(None, "invalid VOP2 float literal"))?;
-    if mnem.ends_with("_f16") {
-        Ok(u32::from(f32_to_f16_bits(v)))
-    } else {
-        Ok(v.to_bits())
-    }
-}
-
 pub(super) fn encode_vop2(
     entry: &RawOpEntry,
     ins: &ParsedInstruction,
@@ -442,15 +466,7 @@ pub(super) fn encode_vop2(
             "vdst" => vdst = encode_vgpr_dw(Some(op), o.dwords)?,
             "vsrc1" => vsrc1 = encode_vgpr_dw(Some(op), o.dwords)?,
             "src0" => {
-                let (s, l) = if let ParsedOperand::Float(f) = op {
-                    if let Some(code) = encode_inline_float(f) {
-                        (u16::from(code), None)
-                    } else {
-                        (255u16, Some(parse_vop2_float_lit(&entry.mnem, f)?))
-                    }
-                } else {
-                    encode_vsrc9_dw(Some(op), o.dwords, false)?
-                };
+                let (s, l) = encode_vop_src0(&entry.mnem, op, o.dwords, false)?;
                 src0 = s;
                 if let Some(v) = l {
                     if lit.is_some_and(|prev| prev != v) {
@@ -466,7 +482,7 @@ pub(super) fn encode_vop2(
                     {
                         *n as u32
                     }
-                    ParsedOperand::Float(f) => parse_vop2_float_lit(&entry.mnem, f)?,
+                    ParsedOperand::Float(f) => parse_vop_float_lit(&entry.mnem, f)?,
                     _ => return Err(CodecError::new(None, "expected simm32 literal")),
                 };
                 if lit.is_some_and(|prev| prev != v) {
@@ -489,7 +505,7 @@ pub(super) fn encode_vop2(
             {
                 *n as u32
             }
-            Some(ParsedOperand::Float(f)) => parse_vop2_float_lit(&entry.mnem, f)?,
+            Some(ParsedOperand::Float(f)) => parse_vop_float_lit(&entry.mnem, f)?,
             _ => return Err(CodecError::new(None, "missing VOP2 literal")),
         };
         if lit.is_some_and(|prev| prev != v) {

@@ -514,3 +514,177 @@ fn rejects_overlap_across_exec_narrowed_vgpr_write() {
         rep.violations
     );
 }
+
+#[test]
+fn accepts_labeled_inserted_nop_and_rejects_partial_mfma_c_overlap_and_flat_ordering() {
+    // 1. Label transferred from consumer to leading inserted `s_nop` must verify cleanly.
+    let mut labeled_use = Instr::op(
+        "v_add_u32",
+        vec![Operand::Virt(ValId(1))],
+        vec![Operand::Virt(ValId(0)), Operand::Int(1)],
+        vec![],
+    );
+    labeled_use.label = Some(".Ltarget".into());
+    let vprog = Program {
+        name: "labeled_nop_transfer".into(),
+        target: Target::Gfx942,
+        wgsize: 64,
+        lds_bytes: 0,
+        args: vec![],
+        values: vec![
+            val(0, "x", RegFile::V, 1, 1, Some(0), true),
+            val(1, "y", RegFile::V, 1, 1, None, false),
+        ],
+        instrs: vec![labeled_use, Instr::op("s_endpgm", vec![], vec![], vec![])],
+        user_sgpr_count: 2,
+        workgroup_ids: [false, false, false],
+    };
+    let assign = BTreeMap::from([(0, 0), (1, 1)]);
+    let mut pprog = rewrite_program(&vprog, &assign);
+    // Transfer `.Ltarget` from instr 0 onto a leading inserted `s_nop 0`.
+    let lbl = pprog.instrs[0].label.take();
+    let mut nop = Instr::op("s_nop", vec![], vec![Operand::Int(0)], vec![]);
+    nop.label = lbl;
+    pprog.instrs.insert(0, nop);
+    let claim = RegAllocClaim {
+        assignments: assign,
+        vgpr_allocated: 2,
+        sgpr_allocated: 0,
+        agpr_allocated: 0,
+        vgpr_peak_live: None,
+        sgpr_peak_live: None,
+        agpr_peak_live: None,
+    };
+    let rep = validate_regalloc(&vprog, &pprog, &claim, true);
+    assert_eq!(
+        rep.status, "CHECKED",
+        "label transferred onto inserted s_nop must pass correspondence: {:?}",
+        rep.violations
+    );
+
+    // 2. Partial overlap between MFMA dst and accumulator C must fail MATRIX_INPUT_OVERLAP.
+    let mfma_partial = Program {
+        name: "mfma_partial_c".into(),
+        target: Target::Gfx942,
+        wgsize: 64,
+        lds_bytes: 0,
+        args: vec![],
+        values: vec![
+            val(0, "a", RegFile::V, 2, 2, Some(0), true),
+            val(1, "b", RegFile::V, 2, 2, Some(2), true),
+            val(2, "c", RegFile::A, 4, 2, Some(0), true),
+            val(3, "d", RegFile::A, 4, 2, None, false),
+        ],
+        instrs: vec![
+            Instr::op(
+                "v_mfma_f32_16x16x16_f16",
+                vec![Operand::Virt(ValId(3))],
+                vec![
+                    Operand::Virt(ValId(0)),
+                    Operand::Virt(ValId(1)),
+                    Operand::Virt(ValId(2)),
+                ],
+                vec![],
+            ),
+            Instr::op("s_endpgm", vec![], vec![], vec![]),
+        ],
+        user_sgpr_count: 2,
+        workgroup_ids: [false, false, false],
+    };
+    let bad_c_assign = BTreeMap::from([(0, 0), (1, 2), (2, 0), (3, 2)]);
+    let bad_c_pprog = rewrite_program(&mfma_partial, &bad_c_assign);
+    let bad_c_claim = RegAllocClaim {
+        assignments: bad_c_assign,
+        vgpr_allocated: 4,
+        sgpr_allocated: 0,
+        agpr_allocated: 6,
+        vgpr_peak_live: None,
+        sgpr_peak_live: None,
+        agpr_peak_live: None,
+    };
+    let rep_c = validate_regalloc(&mfma_partial, &bad_c_pprog, &bad_c_claim, false);
+    assert_eq!(rep_c.status, "FAILED");
+    assert!(
+        rep_c
+            .violations
+            .iter()
+            .any(|v| v.code == "MATRIX_INPUT_OVERLAP"),
+        "partial D/C overlap must fail MATRIX_INPUT_OVERLAP: {:?}",
+        rep_c.violations
+    );
+
+    // 3. Two flat_load_dword ops cannot order each other via vmcnt(1)/lgkmcnt(1).
+    let flat_vprog = Program {
+        name: "flat_unordered_pair".into(),
+        target: Target::Gfx942,
+        wgsize: 64,
+        lds_bytes: 0,
+        args: vec![],
+        values: vec![
+            val(0, "p0", RegFile::V, 2, 2, Some(0), true),
+            val(1, "p1", RegFile::V, 2, 2, Some(2), true),
+            val(2, "x0", RegFile::V, 1, 1, None, false),
+            val(3, "x1", RegFile::V, 1, 1, None, false),
+            val(4, "out", RegFile::V, 1, 1, None, false),
+        ],
+        instrs: vec![
+            Instr::op(
+                "flat_load_dword",
+                vec![Operand::Virt(ValId(2))],
+                vec![Operand::Virt(ValId(0))],
+                vec![],
+            ),
+            Instr::op(
+                "flat_load_dword",
+                vec![Operand::Virt(ValId(3))],
+                vec![Operand::Virt(ValId(1))],
+                vec![],
+            ),
+            Instr::op(
+                "s_waitcnt",
+                vec![],
+                vec![],
+                vec![
+                    InstrMod::WaitCnt {
+                        counter: "vmcnt".into(),
+                        value: 1,
+                    },
+                    InstrMod::WaitCnt {
+                        counter: "lgkmcnt".into(),
+                        value: 1,
+                    },
+                ],
+            ),
+            Instr::op(
+                "v_add_u32",
+                vec![Operand::Virt(ValId(4))],
+                vec![Operand::Virt(ValId(2)), Operand::Int(1)],
+                vec![],
+            ),
+            Instr::op("s_endpgm", vec![], vec![], vec![]),
+        ],
+        user_sgpr_count: 2,
+        workgroup_ids: [false, false, false],
+    };
+    let flat_assign = BTreeMap::from([(0, 0), (1, 2), (2, 4), (3, 5), (4, 6)]);
+    let flat_pprog = rewrite_program(&flat_vprog, &flat_assign);
+    let flat_claim = RegAllocClaim {
+        assignments: flat_assign,
+        vgpr_allocated: 7,
+        sgpr_allocated: 0,
+        agpr_allocated: 0,
+        vgpr_peak_live: None,
+        sgpr_peak_live: None,
+        agpr_peak_live: None,
+    };
+    let rep_f = validate_regalloc(&flat_vprog, &flat_pprog, &flat_claim, false);
+    assert_eq!(rep_f.status, "FAILED");
+    assert!(
+        rep_f
+            .violations
+            .iter()
+            .any(|v| v.code == "ASYNC_LOAD_UNWAITED_READ"),
+        "flat_load pair must not drain under vmcnt(1) lgkmcnt(1): {:?}",
+        rep_f.violations
+    );
+}

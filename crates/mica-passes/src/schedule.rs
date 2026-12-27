@@ -2,7 +2,7 @@
 //! order relative to another memory operation or a control-flow boundary.
 use std::collections::HashSet;
 
-use mica_ir::{Instr, Operand, Program, Snapshot, ValId, WaitTarget};
+use mica_ir::{Instr, InstrMod, Operand, Program, Snapshot, ValId, WaitTarget};
 use mica_isa::{lookup_op, WaitQueue};
 
 fn math(i: &Instr) -> bool {
@@ -24,11 +24,27 @@ fn touches(i: &Instr, id: ValId) -> bool {
         .any(|x| x.virt_id() == Some(id))
 }
 
-fn touches_any(i: &Instr, ids: &HashSet<ValId>) -> bool {
-    i.srcs
-        .iter()
-        .chain(&i.dsts)
-        .any(|x| x.virt_id().is_some_and(|v| ids.contains(&v)))
+fn waitcnt_zero_queues(ins: &Instr) -> (bool, bool) {
+    let mut vm_zero = false;
+    let mut lgkm_zero = false;
+    for m in &ins.mods {
+        if let InstrMod::WaitCnt { counter, value } = m {
+            match counter.trim().to_ascii_lowercase().as_str() {
+                "vmcnt" if *value == 0 => vm_zero = true,
+                "lgkmcnt" if *value == 0 => lgkm_zero = true,
+                _ => {}
+            }
+        }
+    }
+    if ins.mods.is_empty() {
+        if let Some(Operand::Int(imm)) = ins.srcs.first() {
+            if let Some((vm, lgkm)) = crate::waitcnt::decode_ir_waitcnt_simm(*imm) {
+                vm_zero = vm == 0;
+                lgkm_zero = lgkm == 0;
+            }
+        }
+    }
+    (vm_zero, lgkm_zero)
 }
 
 fn independent(load: &Instr, op: &Instr) -> bool {
@@ -42,46 +58,121 @@ fn independent(load: &Instr, op: &Instr) -> bool {
         })
 }
 
-/// Advance independent loads into a compute tail. Split value waits at the
-/// first actual use or overwrite, retaining any remainder before the next fence.
-pub fn schedule(snap: &Snapshot) -> Program {
-    let mut p = snap.program.clone();
-    let rows = &mut p.instrs;
-    let mut output = Vec::with_capacity(rows.len());
-    let mut unwaited: HashSet<ValId> = HashSet::new();
-    let mut it = std::mem::take(rows).into_iter().peekable();
-    while let Some(mut row) = it.next() {
-        if row.label.is_some() {
-            unwaited.clear();
-        }
-        let Some(WaitTarget::Values(ref mut pending)) = row.wait_directive else {
-            if !row.is_label() && row.wait_directive.is_none() {
-                if row.mnemonic.trim().eq_ignore_ascii_case("s_waitcnt") {
-                    unwaited.clear();
-                } else if let Some(spec) = lookup_op(&row.mnemonic, row.has_lds_mod()) {
-                    if !matches!(spec.queue, WaitQueue::None) {
-                        for w in crate::operands::ir_writes(&row) {
-                            if let Some(vid) = w.virt_id() {
-                                unwaited.insert(vid);
+/// Forward CFG fixpoint computing which virtual values may have an unwaited async load
+/// in flight on entry to each instruction (conservative over partial waits and loops).
+fn compute_in_unwaited(snap: &Snapshot) -> Vec<HashSet<ValId>> {
+    let prog = &snap.program;
+    let n = prog.instrs.len();
+    let mut in_vm: Vec<HashSet<ValId>> = vec![HashSet::new(); n];
+    let mut in_lgkm: Vec<HashSet<ValId>> = vec![HashSet::new(); n];
+    let mut out_vm: Vec<HashSet<ValId>> = vec![HashSet::new(); n];
+    let mut out_lgkm: Vec<HashSet<ValId>> = vec![HashSet::new(); n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (i, ins) in prog.instrs.iter().enumerate() {
+            if !snap.reachable[i] {
+                continue;
+            }
+            let mut vm = HashSet::new();
+            let mut lgkm = HashSet::new();
+            for &p in &snap.preds[i] {
+                if snap.reachable[p] {
+                    vm.extend(&out_vm[p]);
+                    lgkm.extend(&out_lgkm[p]);
+                }
+            }
+            in_vm[i] = vm.clone();
+            in_lgkm[i] = lgkm.clone();
+            if let Some(target) = &ins.wait_directive {
+                match target {
+                    WaitTarget::Values(vs) => {
+                        for v in vs {
+                            vm.remove(v);
+                            lgkm.remove(v);
+                        }
+                    }
+                    WaitTarget::Queue { counter, count: 0 } => {
+                        match counter.trim().to_ascii_lowercase().as_str() {
+                            "vmcnt" => vm.clear(),
+                            "lgkmcnt" => lgkm.clear(),
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            } else if !ins.is_label() {
+                if ins.mnemonic.trim().eq_ignore_ascii_case("s_waitcnt") {
+                    let (vm_z, lgkm_z) = waitcnt_zero_queues(ins);
+                    if vm_z {
+                        vm.clear();
+                    }
+                    if lgkm_z {
+                        lgkm.clear();
+                    }
+                } else if let Some(spec) = lookup_op(&ins.mnemonic, ins.has_lds_mod()) {
+                    let is_flat = ins
+                        .mnemonic
+                        .trim()
+                        .get(..5)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("flat_"));
+                    for w in crate::operands::ir_writes(ins) {
+                        if let Some(vid) = w.virt_id() {
+                            match spec.queue {
+                                WaitQueue::Vmcnt => {
+                                    vm.insert(vid);
+                                    if is_flat {
+                                        lgkm.insert(vid);
+                                    }
+                                }
+                                WaitQueue::Lgkmcnt => {
+                                    lgkm.insert(vid);
+                                }
+                                _ => {}
                             }
                         }
                     }
                 }
             }
+            if vm != out_vm[i] || lgkm != out_lgkm[i] {
+                out_vm[i] = vm;
+                out_lgkm[i] = lgkm;
+                changed = true;
+            }
+        }
+    }
+    in_vm
+        .into_iter()
+        .zip(in_lgkm)
+        .map(|(mut a, b)| {
+            a.extend(b);
+            a
+        })
+        .collect()
+}
+
+/// Advance independent loads into a compute tail. Split value waits at the
+/// first actual use or overwrite, retaining any remainder before the next fence.
+pub fn schedule(snap: &Snapshot) -> Program {
+    let in_unwaited = compute_in_unwaited(snap);
+    let mut p = snap.program.clone();
+    let rows = &mut p.instrs;
+    let mut output = Vec::with_capacity(rows.len());
+    let mut it = std::mem::take(rows).into_iter().enumerate().peekable();
+    while let Some((row_idx, mut row)) = it.next() {
+        let Some(WaitTarget::Values(ref mut pending)) = row.wait_directive else {
             output.push(row);
             continue;
         };
         if pending.len() < 2 || row.label.is_some() {
-            for v in pending.iter() {
-                unwaited.remove(v);
-            }
             output.push(row);
             continue;
         }
+        let mut unwaited = in_unwaited[row_idx].clone();
         // Only hoist a math op past the remaining wait if it does not depend on any
         // unwaited async load that is NOT covered by `pending` (e.g., an older load
-        // on the same queue implicitly drained by this wait).
-        while let Some(op) = it.peek() {
+        // on the same queue implicitly drained by this wait, including across labels/loops).
+        while let Some((_, op)) = it.peek() {
             if !math(op) {
                 break;
             }
@@ -94,7 +185,7 @@ pub fn schedule(snap: &Snapshot) -> Program {
             if implicit_dep {
                 break;
             }
-            let op = it.next().expect("peeked");
+            let (_, op) = it.next().expect("peeked");
             let ready: Vec<_> = pending
                 .iter()
                 .copied()
@@ -113,14 +204,8 @@ pub fn schedule(snap: &Snapshot) -> Program {
             }
         }
         if !pending.is_empty() {
-            for v in pending.iter() {
-                unwaited.remove(v);
-            }
             output.push(row);
         }
-        // Conservative: after a full wait directive, drop any remaining implicit tracking
-        // only when no unwaited dependency could leak across later waits.
-        let _ = touches_any;
     }
     // Move at most one read per compute tail to bound live-range growth.
     for i in 1..output.len() {

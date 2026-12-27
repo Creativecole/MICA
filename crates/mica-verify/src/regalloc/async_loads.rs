@@ -15,6 +15,7 @@ struct AsyncLoadEntry {
     younger: usize,
     unordered: bool,
     is_flat: bool,
+    returns_vm: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -32,6 +33,7 @@ fn merge_async_map(
             old.younger = old.younger.min(item.younger);
             old.unordered |= item.unordered;
             old.is_flat |= item.is_flat;
+            old.returns_vm |= item.returns_vm;
         } else {
             dst.insert(key, item.clone());
         }
@@ -42,13 +44,13 @@ fn drain_queue(map: &mut BTreeMap<(usize, PhysRange), AsyncLoadEntry>, keep: usi
     map.retain(|_, entry| entry.younger < keep);
 }
 
-fn decode_waitcnt_simm(imm: i64) -> (u8, u8) {
-    let bits = imm as u16;
+fn decode_waitcnt_simm(imm: i64) -> Option<(u8, u8)> {
+    let bits = u16::try_from(imm).ok()?;
     let vm_lo = (bits & 0x000F) as u8;
     let vm_hi = ((bits >> 14) & 0x0003) as u8;
     let vmcnt = vm_lo | (vm_hi << 4);
     let lgkmcnt = ((bits >> 8) & 0x000F) as u8;
-    (vmcnt, lgkmcnt)
+    Some((vmcnt, lgkmcnt))
 }
 
 fn step_async_state(
@@ -116,16 +118,14 @@ fn step_async_state(
         }
         if !saw_mod {
             if let Some(Operand::Int(imm)) = ins.srcs.first() {
-                let (vm, lgkm) = decode_waitcnt_simm(*imm);
-                if usize::from(vm) < max_vm {
-                    drain_queue(&mut st.vm, usize::from(vm));
+                if let Some((vm, lgkm)) = decode_waitcnt_simm(*imm) {
+                    if usize::from(vm) < max_vm {
+                        drain_queue(&mut st.vm, usize::from(vm));
+                    }
+                    if usize::from(lgkm) < max_lgkm {
+                        drain_queue(&mut st.lgkm, usize::from(lgkm));
+                    }
                 }
-                if usize::from(lgkm) < max_lgkm {
-                    drain_queue(&mut st.lgkm, usize::from(lgkm));
-                }
-            } else {
-                drain_queue(&mut st.vm, 0);
-                drain_queue(&mut st.lgkm, 0);
             }
         }
         return;
@@ -136,14 +136,24 @@ fn step_async_state(
     };
     let lower_mnem = ins.mnemonic.trim().to_ascii_lowercase();
     let is_flat = lower_mnem.starts_with("flat_");
-    let op_unordered = matches!(spec.class, OpClass::Smem | OpClass::Clock);
-    let is_store = matches!(spec.class, OpClass::VmemStore | OpClass::ScratchStore);
+    let op_unordered = matches!(spec.class, OpClass::Smem | OpClass::Clock | OpClass::Salu);
     let is_result = effects::async_result(ins, spec.class);
+    let is_non_returning_store =
+        matches!(spec.class, OpClass::VmemStore | OpClass::ScratchStore) && !is_result;
+    let returns_vm = matches!(spec.class, OpClass::VmemLoad | OpClass::ScratchLoad)
+        || (spec.queue == WaitQueue::Vmcnt && is_result);
     let push_to = |queue_map: &mut BTreeMap<(usize, PhysRange), AsyncLoadEntry>, cap: usize| {
         // Never evict an unwaited in-flight entry merely because `cap` younger ops were issued;
         // saturate at `cap` so only an explicit `s_waitcnt` with `keep < cap` can drain it.
+        // FLAT ops are unordered relative to both non-FLAT and other FLAT ops (different apertures),
+        // and non-returning stores do not order behind returning loads/atomics on VM_CNT.
         for entry in queue_map.values_mut() {
-            if !entry.unordered && !op_unordered && entry.is_flat == is_flat && !is_store {
+            if !entry.unordered
+                && !op_unordered
+                && !entry.is_flat
+                && !is_flat
+                && !(is_non_returning_store && entry.returns_vm)
+            {
                 entry.younger = entry.younger.saturating_add(1).min(cap);
             }
         }
@@ -157,6 +167,7 @@ fn step_async_state(
                             younger: 0,
                             unordered: op_unordered,
                             is_flat,
+                            returns_vm,
                         },
                     );
                 }
@@ -255,8 +266,8 @@ pub(super) fn check_async_load_protection(
         let op_spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
         let is_load = op_spec.is_some_and(|s| effects::async_result(ins, s.class));
         let op_queue = op_spec.map(|s| s.queue);
-        let op_unordered =
-            op_spec.is_some_and(|s| matches!(s.class, OpClass::Smem | OpClass::Clock));
+        let op_unordered = op_spec
+            .is_some_and(|s| matches!(s.class, OpClass::Smem | OpClass::Clock | OpClass::Salu));
         let rmw = effects::reads_dst(ins);
 
         let writes: Vec<(Option<u32>, PhysRange)> = effects::writes(ins, virtual_prog.target)
@@ -338,7 +349,8 @@ pub(super) fn check_async_load_protection(
                     {
                         continue;
                     }
-                    // CDNA 3/4 ISA §4.4 orders VM_CNT returns within the same flat/non-flat class.
+                    // CDNA 3/4 ISA §4.4 orders non-FLAT VM_CNT / DS returns, but FLAT ops may target
+                    // different apertures (global vs LDS vs scratch) and can return out of order.
                     let cur_is_flat = ins
                         .mnemonic
                         .trim()
@@ -349,7 +361,8 @@ pub(super) fn check_async_load_protection(
                         && op_queue == Some(*q_kind)
                         && !entry.unordered
                         && !op_unordered
-                        && entry.is_flat == cur_is_flat
+                        && !entry.is_flat
+                        && !cur_is_flat
                         && entry.val_id.is_some()
                         && w_vid == entry.val_id;
                     if !same_ordered_load_same_val && waw_reported.insert((prod_idx, p_range)) {

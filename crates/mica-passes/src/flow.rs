@@ -178,16 +178,21 @@ pub(crate) fn flow_from_instructions(
             }
             .filter(|&v| v < n)
             .ok_or_else(|| format!("line {}: unresolved branch {}", ins.line, ins.text))?;
-            succs[i].push(dest);
+            if !succs[i].contains(&dest) {
+                succs[i].push(dest);
+            }
         }
         if class != Some(OpClass::Endpgm)
             && !matches!(ins.mnemonic.as_str(), "s_branch" | "s_setpc_b64")
             && i + 1 < n
+            && !succs[i].contains(&(i + 1))
         {
             succs[i].push(i + 1);
         }
         for &dst in &succs[i] {
-            preds[dst].push(i);
+            if !preds[dst].contains(&i) {
+                preds[dst].push(i);
+            }
         }
     }
     let mut reachable = vec![false; n];
@@ -287,9 +292,7 @@ fn pc_targets(
         .byte_offset?
         .checked_add(4)?
         .checked_add_signed(*offset)?;
-    Some(vec![code
-        .iter()
-        .position(|s| s.byte_offset == Some(target))?])
+    Some(vec![find_by_byte_offset(code, target)?])
 }
 
 fn find_by_byte_offset(code: &[ParsedInstruction], target: u64) -> Option<usize> {
@@ -317,7 +320,7 @@ fn numeric(code: &[ParsedInstruction], i: usize, d: i64) -> Option<usize> {
         if backwards {
             j = j.checked_sub(1)?;
         }
-        let len = encode_instruction(code.get(j)?, None).ok()?.len() as i64;
+        let len = encode_instruction(code.get(j)?, Some(0)).ok()?.len() as i64;
         if backwards {
             delta += len;
         } else {

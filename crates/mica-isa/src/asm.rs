@@ -149,9 +149,9 @@ impl ParsedInstruction {
         for m in &self.mods {
             if let ParsedMod::WaitCount { counter, value } = m {
                 match counter.as_str() {
-                    "vmcnt" => vm = Some(*value),
-                    "lgkmcnt" => lgkm = Some(*value),
-                    "expcnt" => exp = Some(*value),
+                    "vmcnt" => vm = Some(vm.map_or(*value, |old: u8| old.min(*value))),
+                    "lgkmcnt" => lgkm = Some(lgkm.map_or(*value, |old: u8| old.min(*value))),
+                    "expcnt" => exp = Some(exp.map_or(*value, |old: u8| old.min(*value))),
                     _ => {}
                 }
             }

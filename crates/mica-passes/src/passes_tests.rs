@@ -536,4 +536,196 @@ fn mfma_scale_inputs_and_exec_ifelse_regalloc_are_sound() {
         !(sa >= dst && sa < dst + 4) && !(sb >= dst && sb < dst + 4),
         "scaleA ({sa}) and scaleB ({sb}) must not overlap dst v[{dst}:+4]"
     );
+
+    // Self-aliasing a non-accumulator matrix input (dst == A) must fail with MATRIX_INPUT_OVERLAP.
+    let bad_alias = Program {
+        name: "mfma_self_alias".into(),
+        target: Target::Gfx942,
+        wgsize: 64,
+        lds_bytes: 0,
+        args: vec![],
+        values: vec![
+            ValueDef {
+                id: ValId(0),
+                name: "ab".into(),
+                file: RegFile::V,
+                dwords: 4,
+                align: 2,
+                pinned: None,
+                entry_live: true,
+            },
+            ValueDef {
+                id: ValId(1),
+                name: "b".into(),
+                file: RegFile::V,
+                dwords: 2,
+                align: 2,
+                pinned: None,
+                entry_live: true,
+            },
+        ],
+        instrs: vec![
+            Instr::op(
+                "v_mfma_f32_16x16x16_f16",
+                vec![Operand::Virt(ValId(0))],
+                vec![
+                    Operand::VirtSlice {
+                        id: ValId(0),
+                        offset: 0,
+                        dwords: 2,
+                    },
+                    Operand::Virt(ValId(1)),
+                    Operand::Int(0),
+                ],
+                vec![],
+            ),
+            Instr::op("s_endpgm", vec![], vec![], vec![]),
+        ],
+        user_sgpr_count: 2,
+        workgroup_ids: [false, false, false],
+    };
+    let bad_snap = Snapshot::build(bad_alias).unwrap();
+    let err = crate::allocate_registers(&bad_snap).unwrap_err();
+    assert!(err.message.contains("MATRIX_INPUT_OVERLAP"), "{err:?}");
+}
+
+#[test]
+fn review_fixes_waitcnt_flat_store_sendmsg_and_hazards() {
+    // 1. Two FLAT loads on different apertures can return out of order: vmcnt(1) is unsafe.
+    let flat_pair = r#"
+        flat_load_dword v4, v[0:1]
+        flat_load_dword v6, v[2:3]
+        s_waitcnt vmcnt(1) lgkmcnt(1)
+        v_add_u32 v5, v4, 1
+        s_endpgm
+    "#;
+    assert!(
+        !verify_asm_waits(flat_pair, Target::Gfx942).is_empty(),
+        "two flat_loads must not order each other on vmcnt(1)/lgkmcnt(1)"
+    );
+
+    // 2. Returning atomic + non-returning store: store must not order behind returning atomic.
+    let atomic_store = r#"
+        buffer_atomic_add v4, v0, s[4:7], 0 offen glc
+        buffer_store_dword v1, v0, s[4:7], 0 offen
+        s_waitcnt vmcnt(1)
+        v_add_u32 v5, v4, 1
+        s_endpgm
+    "#;
+    assert!(
+        !verify_asm_waits(atomic_store, Target::Gfx942).is_empty(),
+        "non-returning buffer_store must not increment younger count of returning atomic"
+    );
+
+    // 3. s_sendmsg is unordered on LGKM: ds_read after s_sendmsg cannot drain s_sendmsg via lgkmcnt(1)
+    // and s_sendmsg after ds_read cannot drain ds_read via lgkmcnt(1).
+    let ds_sendmsg = r#"
+        ds_read_b32 v4, v0
+        s_sendmsg sendmsg(MSG_DEALLOC_VGPRS)
+        s_waitcnt lgkmcnt(1)
+        v_add_u32 v5, v4, 1
+        s_endpgm
+    "#;
+    assert!(
+        !verify_asm_waits(ds_sendmsg, Target::Gfx942).is_empty(),
+        "s_sendmsg must not order ds_read on lgkmcnt"
+    );
+
+    // 4. Exact MFMA XDL stall timing: MFMA_4(a0); MFMA_8(a4); v_accvgpr_read(a0) has elapsed=4 (deficit=3),
+    // NOT 8 (which would falsely pass)! Same for MFMA_4(a0); 3x v_mov; MFMA_4(a4); v_accvgpr_read(a0).
+    let mfma_4_8 = r#"
+        v_mfma_f32_16x16x16_f16 a[0:3], v[0:1], v[2:3], a[0:3]
+        v_mfma_f32_32x32x8_f16 a[16:31], v[0:1], v[2:3], a[16:31]
+        v_accvgpr_read_b32 v8, a0
+        s_endpgm
+    "#;
+    let d48 = audit_asm_hazards_for_target(mfma_4_8, Target::Gfx942);
+    assert!(
+        d48.iter()
+            .any(|d| d.message.contains("MFMA_RAW_TO_VALU") && d.message.contains("3 more wait")),
+        "MFMA_4 -> MFMA_8 -> read must need 3 more wait states, got: {d48:?}"
+    );
+    let mfma_gap = r#"
+        v_mfma_f32_16x16x16_f16 a[0:3], v[0:1], v[2:3], a[0:3]
+        v_mov_b32 v10, 0
+        v_mov_b32 v11, 0
+        v_mov_b32 v12, 0
+        v_mfma_f32_16x16x16_f16 a[4:7], v[0:1], v[2:3], a[4:7]
+        v_accvgpr_read_b32 v8, a0
+        s_endpgm
+    "#;
+    let dgap = audit_asm_hazards_for_target(mfma_gap, Target::Gfx942);
+    assert!(
+        dgap.iter()
+            .any(|d| d.message.contains("MFMA_RAW_TO_VALU") && d.message.contains("3 more wait")),
+        "MFMA_4 + 3x v_mov + MFMA_4 -> read must need 3 more wait states, got: {dgap:?}"
+    );
+    // DynamicHazards must match static audit on the same sequence.
+    let parsed = mica_isa::parse_asm(mfma_4_8).unwrap();
+    let mut dyn_h = crate::hazards::DynamicHazards::default();
+    let mut dyn_hits = Vec::new();
+    for item in parsed {
+        if let mica_isa::AsmItem::Instruction(ins) = item {
+            if let Some(hit) = dyn_h.issue(Target::Gfx942, &ins) {
+                dyn_hits.push(hit);
+            }
+        }
+    }
+    assert_eq!(dyn_hits, vec![("MFMA_RAW_TO_VALU", 3)]);
+
+    // 5. v_mfma_f32 -> v_smfmac on same accumulator is NOT a valid C-chain; partial-overlap MFMA WAW is flagged;
+    // s_barrier does NOT clear pending MFMA pipeline hazards.
+    let cross_chain = r#"
+        v_mfma_f32_16x16x16_bf16 v[20:23], v[0:1], v[2:3], v[20:23]
+        v_smfmac_f32_16x16x64_bf16 v[20:23], v[4:7], v[8:15], v17
+        s_endpgm
+    "#;
+    assert!(
+        audit_asm_hazards_for_target(cross_chain, Target::Gfx950)
+            .iter()
+            .any(|d| d.message.contains("MFMA_RAW_TO_MFMA_C")
+                || d.message.contains("MFMA_WAW_TO_MFMA")),
+        "v_mfma -> v_smfmac must not bypass C-chain/WAW check"
+    );
+    let bar_mfma = r#"
+        v_mfma_f32_16x16x16_f16 a[0:3], v[0:1], v[2:3], a[0:3]
+        s_barrier
+        v_accvgpr_read_b32 v8, a0
+        s_endpgm
+    "#;
+    assert!(
+        audit_asm_hazards_for_target(bar_mfma, Target::Gfx942)
+            .iter()
+            .any(|d| d.message.contains("MFMA_RAW_TO_VALU")),
+        "s_barrier must not clear in-flight MFMA pipeline hazard"
+    );
+
+    // 6. VALU write AGPR -> non-MFMA AGPR consumer, VALU write VCC -> VMEM, back-to-back s_setreg.
+    let agpr_read = "v_accvgpr_write_b32 a0, v0\nv_accvgpr_read_b32 v1, a0\ns_endpgm\n";
+    assert!(audit_asm_hazards_for_target(agpr_read, Target::Gfx942)
+        .iter()
+        .any(|d| d.message.contains("VALU_WRITE_AGPR_TO_USE")));
+    let setreg_pair =
+        "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 2), 0\ns_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 2), 1\ns_endpgm\n";
+    assert!(audit_asm_hazards_for_target(setreg_pair, Target::Gfx942)
+        .iter()
+        .any(|d| d.message.contains("SETREG_TO_USE")));
+
+    // 7. checks.rs paired() accepts s_mul_hi_u32 preceding s_mul_i32.
+    let hi_before_lo = r#"
+        s_mul_hi_u32 s62, s5, s72
+        s_mul_i32 s61, s5, s72
+        s_add_u32 s24, s61, s24
+        s_addc_u32 s25, s62, s25
+        s_endpgm
+    "#;
+    assert!(
+        crate::checks::audit_asm_static(
+            hi_before_lo,
+            Target::Gfx942,
+            crate::StaticAuditOptions::default()
+        )
+        .is_empty(),
+        "s_mul_hi_u32 before s_mul_i32 must be recognized as a valid 64-bit product pair"
+    );
 }

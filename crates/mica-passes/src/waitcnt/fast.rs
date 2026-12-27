@@ -2,7 +2,9 @@
 
 use mica_isa::{asm::RegFile as AsmRegFile, lookup_op, OpClass, Target, WaitQueue};
 
-use super::{physical_rw_sets, same_ordered_load_queue, PhysReg};
+use super::{
+    can_order_queue_pair, is_unordered_lgkm_op, physical_rw_sets, same_ordered_load_queue, PhysReg,
+};
 
 /// Fixed-size `Copy` physical register bitset for zero-allocation wait verification.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -107,6 +109,21 @@ impl PhysRegMask {
     }
 
     #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        (self.v[0]
+            | self.v[1]
+            | self.v[2]
+            | self.v[3]
+            | self.a[0]
+            | self.a[1]
+            | self.a[2]
+            | self.a[3]
+            | self.s[0]
+            | self.s[1])
+            == 0
+    }
+
+    #[inline]
     pub(crate) fn from_slice(regs: &[PhysReg]) -> Self {
         let mut m = Self::default();
         for &r in regs {
@@ -147,6 +164,7 @@ struct FastInFlightOp {
     younger: u16,
     class: OpClass,
     is_flat: bool,
+    returns_vm: bool,
     producer_idx: u32,
     writes: PhysRegMask,
 }
@@ -233,17 +251,22 @@ fn step_fast_queue(
     let Some(spec) = m.spec else {
         return;
     };
-    let op_unordered = matches!(spec.class, OpClass::Smem | OpClass::Clock);
-    let op_is_store = matches!(spec.class, OpClass::VmemStore | OpClass::ScratchStore);
+    let op_unordered = is_unordered_lgkm_op(spec.class);
+    let op_returns_vm =
+        matches!(spec.class, OpClass::VmemLoad | OpClass::ScratchLoad) || !m.writes.is_empty();
+    let op_is_non_returning_store =
+        matches!(spec.class, OpClass::VmemStore | OpClass::ScratchStore) && !op_returns_vm;
     let push_fast = |pending: &mut Vec<FastInFlightOp>, saturated: &mut bool, cap: u16| {
         pending.retain_mut(|old| {
-            let old_unordered = matches!(old.class, OpClass::Smem | OpClass::Clock);
-            let old_is_store = matches!(old.class, OpClass::VmemStore | OpClass::ScratchStore);
-            let ordered_pair = !old_unordered
-                && !op_unordered
-                && old.is_flat == m.is_flat
-                && !(op_is_store && !old_is_store);
-            if ordered_pair {
+            let old_unordered = is_unordered_lgkm_op(old.class);
+            if can_order_queue_pair(
+                old_unordered,
+                old.is_flat,
+                old.returns_vm,
+                op_unordered,
+                m.is_flat,
+                op_is_non_returning_store,
+            ) {
                 old.younger += 1;
             }
             if old.younger >= cap {
@@ -260,6 +283,7 @@ fn step_fast_queue(
             younger: 0,
             class: spec.class,
             is_flat: m.is_flat,
+            returns_vm: op_returns_vm,
             producer_idx,
             writes: m.writes,
         });

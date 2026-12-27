@@ -44,7 +44,7 @@ pub fn plan(assembly: &str, target: Target) -> Result<BTreeMap<usize, String>, S
                         matches!(
                             (vm, p.class),
                             (true, OpClass::VmemLdsDma) | (false, OpClass::DsWrite)
-                        )
+                        ) || (!vm && p.is_flat && p.class == OpClass::VmemStore)
                     } else {
                         p.writes.iter().any(|r| reads.contains(r))
                     }

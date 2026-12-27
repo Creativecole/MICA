@@ -236,6 +236,31 @@ fn reg(op: &ParsedOperand) -> Option<(AsmRegFile, u16)> {
     }
 }
 
+fn reg_writes_target(ins: &ParsedInstruction, target: (AsmRegFile, u16)) -> bool {
+    let class = lookup_op(&ins.mnemonic, ins.has_lds_mod()).map(|o| o.class);
+    let mut hits = false;
+    crate::operands::asm_accesses(ins, class, |_, op, _, write| {
+        if write {
+            if let ParsedOperand::Reg { file, start, count } = op {
+                if *file == target.0
+                    && target.1 >= *start
+                    && target.1 < start.saturating_add(*count)
+                {
+                    hits = true;
+                }
+            }
+        }
+    });
+    hits
+}
+
+fn is_matching_mul_hi(ins: &ParsedInstruction, low: &ParsedInstruction) -> bool {
+    mica_isa::op::normalize_mnemonic(&ins.mnemonic) == "s_mul_hi_u32"
+        && ins.operands.len() == 3
+        && (ins.operands[1..] == low.operands[1..]
+            || (ins.operands[1] == low.operands[2] && ins.operands[2] == low.operands[1]))
+}
+
 // A high half only protects the corresponding product when an unsigned `s_add_u32`
 // consumes that exact low product and feeds `s_addc_u32` with the matching `s_mul_hi_u32`.
 // Refuse to infer a pair across branches or through signed carry (`s_add_i32`) / signed high-half.
@@ -273,31 +298,64 @@ fn paired(code: &[ParsedInstruction], mul: usize, add: usize) -> bool {
     ) {
         return false;
     }
+    // Check if a matching `s_mul_hi_u32` preceded `s_mul_i32` in the same basic block
+    // without clobbering either its inputs or its high-half destination before `mul`.
     let mut high = None;
+    for prev in code[..mul].iter().rev() {
+        if lookup_op(&prev.mnemonic, prev.has_lds_mod())
+            .is_some_and(|op| op.class == OpClass::Branch)
+        {
+            break;
+        }
+        if is_matching_mul_hi(prev, low) {
+            if let Some(h) = prev.operands.first().and_then(reg) {
+                high = Some(h);
+            }
+            break;
+        }
+        if low.operands[1..]
+            .iter()
+            .filter_map(reg)
+            .any(|inp| reg_writes_target(prev, inp))
+        {
+            break;
+        }
+    }
+    if let Some(h) = high {
+        // Ensure `high` wasn't overwritten between the preceding `s_mul_hi_u32` and `mul`.
+        for prev in code[..mul].iter().rev() {
+            if is_matching_mul_hi(prev, low) {
+                break;
+            }
+            if reg_writes_target(prev, h) {
+                high = None;
+                break;
+            }
+        }
+    }
     let mut inputs_live = true;
     for (i, ins) in code[mul..=add].iter().enumerate() {
         if lookup_op(&ins.mnemonic, ins.has_lds_mod()).is_some_and(|op| op.class == OpClass::Branch)
         {
             return false;
         }
-        if let Some(dst) = ins.operands.first().and_then(reg) {
-            if high == Some(dst) {
+        if let Some(h) = high {
+            if reg_writes_target(ins, h) {
                 high = None;
             }
-            if inputs_live
-                && mica_isa::op::normalize_mnemonic(&ins.mnemonic) == "s_mul_hi_u32"
-                && ins.operands.len() == 3
-                && (ins.operands[1..] == low.operands[1..]
-                    || (ins.operands[1] == low.operands[2] && ins.operands[2] == low.operands[1]))
-            {
-                high = Some(dst);
-            }
-            if low.operands[1..].iter().any(|o| reg(o) == Some(dst)) {
-                inputs_live = false;
-            }
-            if i > 0 && i + mul < add && Some(dst) == Some(low_dst) {
-                return false;
-            }
+        }
+        if inputs_live && is_matching_mul_hi(ins, low) {
+            high = ins.operands.first().and_then(reg);
+        }
+        if low.operands[1..]
+            .iter()
+            .filter_map(reg)
+            .any(|inp| reg_writes_target(ins, inp))
+        {
+            inputs_live = false;
+        }
+        if i > 0 && i + mul < add && reg_writes_target(ins, low_dst) {
+            return false;
         }
     }
     high.is_some_and(|h| carry.operands.iter().skip(1).any(|o| reg(o) == Some(h)))
@@ -425,6 +483,9 @@ pub fn audit_asm_static(asm_text: &str, target: Target, opts: StaticAuditOptions
                 } else {
                     let skip = if matches!(spec.class, OpClass::VmemLdsDma) {
                         0
+                    } else if mica_isa::facts::has_vop_carry_sdst(&ins.mnemonic, ins.operands.len())
+                    {
+                        2
                     } else {
                         1
                     };

@@ -27,7 +27,9 @@ pub(super) fn encode_sopp(
             (None, [ParsedOperand::Int(v)]) => i16::try_from(*v)
                 .map_err(|_| CodecError::new(None, "branch offset out of range"))?
                 as u16,
-            (None, [_]) => 0,
+            (None, [ParsedOperand::Symbol(_)]) => {
+                return Err(CodecError::new(None, "unresolved SOPP branch label"))
+            }
             _ => return Err(CodecError::new(None, "expected branch target")),
         },
         "OPR_SENDMSG" => match ins.operands.as_slice() {

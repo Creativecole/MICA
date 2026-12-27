@@ -1,12 +1,13 @@
 //! CDNA 3 / CDNA 4 manually inserted wait-state hazard model (AMD ISA Section 4.5).
 //!
 //! Covers:
-//! 1. `SALU write M0 -> VMEM-to-LDS DMA`: requires 1 wait state (`s_nop 0`).
-//! 2. `VALU write VGPR -> *_dpp read same VGPR`: requires 2 wait states (`s_nop 1`).
-//! 3. `VALU write VGPR -> MFMA read VGPR`: requires 2 wait states (`s_nop 1`).
-//! 4. `MFMA write VGPR/AGPR -> dependent VALU/DS/VMEM or MFMA`: requires target MFMA pass wait states.
-//! 5. VALU write to a VGPR consumed by readlane or readfirstlane (1 wait state).
-//! 6. `VALU write VCC/EXEC -> VALU read VCCZ/EXECZ` (5 wait states; `s_cbranch_vcc*/exec*` is hardware-interlocked on CDNA3/4).
+//! 1. `SALU write M0 -> VMEM-to-LDS DMA / DS`: requires 1 wait state (`s_nop 0`).
+//! 2. `s_setreg_* -> VALU / MFMA / s_getreg_* / s_setreg_*`: requires 2 wait states (`s_nop 1`).
+//! 3. `VALU write VGPR -> *_dpp / MFMA` (2 states) or `readlane / readfirstlane` (1 state).
+//! 4. `VALU write AGPR -> any AGPR consumer`: requires 2 wait states (`s_nop 1`).
+//! 5. `VALU write SGPR/VCC -> VMEM/Scratch` (5 states) or `readlane/writelane` lane-select (4 states).
+//! 6. `VALU write VCC/EXEC -> VALU read VCCZ/EXECZ` / `EXEC -> DPP` (5 states) / `EXEC -> permlane/readfirstlane` (4 states).
+//! 7. `MFMA write VGPR/AGPR -> dependent VALU/DS/VMEM or MFMA`: requires target MFMA pass wait states.
 //!
 //! Insertion never reorders instructions; it inserts minimal `s_nop N` padding only where needed.
 
@@ -25,6 +26,7 @@ use mica_isa::{
 };
 
 const MAX_HAZARD_WINDOW: u32 = 24;
+pub(super) const NO_MFMA_GAP: u8 = 16;
 
 #[derive(Clone, Debug)]
 pub(super) struct ProducerEvent {
@@ -44,20 +46,43 @@ pub(super) enum ProducerKind {
     ValuSgpr,
     ValuVcc,
     ValuExec,
-    Mfma(OpSpec),
+    Mfma(OpSpec, u8),
 }
 
 #[derive(Default)]
 struct Site {
     events: Vec<ProducerEvent>,
     step: u32,
-    mfma_step: u32,
-    barrier: bool,
+    mfma_passes: u32,
     padding: u32,
 }
 
-// Follow actual incoming edges. Only the shortest separation from each
-// producer matters, including dependencies carried over a loop backedge.
+#[inline]
+pub(super) fn step_backward_node(
+    elapsed: u32,
+    gap: u8,
+    step: u32,
+    mfma_passes: u32,
+    padding: u32,
+) -> (u32, u32, u8) {
+    if mfma_passes > 0 {
+        let stall = mfma_passes.saturating_sub(1).saturating_sub(u32::from(gap));
+        let p_elapsed = elapsed.saturating_add(stall);
+        let next_elapsed = p_elapsed.saturating_add(1).saturating_add(padding);
+        let next_gap = padding.min(u32::from(NO_MFMA_GAP)) as u8;
+        (p_elapsed, next_elapsed, next_gap)
+    } else {
+        let adv = step.saturating_add(padding);
+        let next_elapsed = elapsed.saturating_add(adv);
+        let next_gap = u32::from(gap)
+            .saturating_add(adv)
+            .min(u32::from(NO_MFMA_GAP)) as u8;
+        (elapsed, next_elapsed, next_gap)
+    }
+}
+
+// Follow actual incoming edges with exact (elapsed, gap_to_next_mfma) Pareto tracking.
+// Only the shortest separation from each producer matters, including loop backedges.
 fn history(
     sites: &[Site],
     preds: &[Vec<usize>],
@@ -65,45 +90,40 @@ fn history(
     i: usize,
 ) -> Vec<ProducerEvent> {
     let mut result = Vec::new();
-    let mut work = vec![(i, 0u32, 0u32)];
-    let mut best: std::collections::HashMap<usize, (u32, u32)> = std::collections::HashMap::new();
-    while let Some((at, el_norm, el_mfma)) = work.pop() {
+    let mut work = vec![(i, 0u32, NO_MFMA_GAP)];
+    let mut best_table: std::collections::HashMap<usize, ([u32; 17], u32)> =
+        std::collections::HashMap::new();
+    while let Some((at, elapsed, gap)) = work.pop() {
         for &p in &preds[at] {
-            if !reachable[p] || sites[p].barrier {
+            if !reachable[p] {
                 continue;
             }
-            if let Some(&(bn, bm)) = best.get(&p) {
-                if bn <= el_norm && bm <= el_mfma {
-                    continue;
-                }
-                let nn = bn.min(el_norm);
-                let nm = bm.min(el_mfma);
-                best.insert(p, (nn, nm));
-                let next_norm = nn + sites[p].step + sites[p].padding;
-                let next_mfma = nm + sites[p].mfma_step + sites[p].padding;
-                if next_norm <= MAX_HAZARD_WINDOW || next_mfma <= MAX_HAZARD_WINDOW {
-                    work.push((p, next_norm, next_mfma));
-                }
-            } else {
-                best.insert(p, (el_norm, el_mfma));
-                let next_norm = el_norm + sites[p].step + sites[p].padding;
-                let next_mfma = el_mfma + sites[p].mfma_step + sites[p].padding;
-                if next_norm <= MAX_HAZARD_WINDOW || next_mfma <= MAX_HAZARD_WINDOW {
-                    work.push((p, next_norm, next_mfma));
-                }
+            let entry = best_table.entry(p).or_insert(([u32::MAX; 17], u32::MAX));
+            if entry.0[usize::from(gap)] <= elapsed {
+                continue;
+            }
+            for cell in &mut entry.0[..=usize::from(gap)] {
+                *cell = (*cell).min(elapsed);
+            }
+            let (p_elapsed, next_elapsed, next_gap) = step_backward_node(
+                elapsed,
+                gap,
+                sites[p].step,
+                sites[p].mfma_passes,
+                sites[p].padding,
+            );
+            entry.1 = entry.1.min(p_elapsed);
+            if next_elapsed <= MAX_HAZARD_WINDOW {
+                work.push((p, next_elapsed, next_gap));
             }
         }
     }
-    let mut rows: Vec<_> = best.into_iter().collect();
+    let mut rows: Vec<_> = best_table.into_iter().map(|(p, (_, pe))| (p, pe)).collect();
     rows.sort_unstable_by_key(|&(p, _)| p);
-    for (p, (el_norm, el_mfma)) in rows {
+    for (p, p_elapsed) in rows {
         for event in &sites[p].events {
             let mut event = event.clone();
-            event.states_elapsed = if matches!(event.kind, ProducerKind::Mfma(_)) {
-                el_mfma
-            } else {
-                el_norm
-            };
+            event.states_elapsed = p_elapsed;
             result.push(event);
         }
     }
@@ -112,7 +132,6 @@ fn history(
 
 fn ir_needs(snap: &Snapshot, insert: bool) -> Vec<(usize, u32, &'static str, String)> {
     let prog = &snap.program;
-    let multi_wave = prog.wgsize > prog.target.spec().wave_size;
     let mut sites: Vec<_> = prog
         .instrs
         .iter()
@@ -130,12 +149,11 @@ fn ir_needs(snap: &Snapshot, insert: bool) -> Vec<(usize, u32, &'static str, Str
                 &ir_reg_sets(ins, spec).1,
                 ins.render(&prog.values).trim(),
             );
-            let (step, mfma_step) = instruction_wait_states(ins, spec);
+            let (step, mfma_passes) = instruction_wait_states(ins, spec);
             Site {
                 events,
                 step,
-                mfma_step,
-                barrier: multi_wave && spec.is_some_and(|s| s.class == OpClass::Barrier),
+                mfma_passes,
                 padding: 0,
             }
         })
@@ -266,8 +284,7 @@ pub(crate) fn audit_flow_hazards_clean(flow: &crate::flow::Flow, target: Target)
     let n = flow.instrs.len();
     let mut events_at: Vec<Vec<(ProducerKind, RegMask)>> = Vec::with_capacity(n);
     let mut steps: Vec<u32> = Vec::with_capacity(n);
-    let mut mfma_steps: Vec<u32> = Vec::with_capacity(n);
-    let mut barriers: Vec<bool> = Vec::with_capacity(n);
+    let mut mfma_passes: Vec<u32> = Vec::with_capacity(n);
     let mut consumers: Vec<ConsumerInfo> = Vec::with_capacity(n);
 
     for ins in &flow.instrs {
@@ -277,10 +294,9 @@ pub(crate) fn audit_flow_hazards_clean(flow: &crate::flow::Flow, target: Target)
         let mut ev = Vec::new();
         record_producer_compact(&mut ev, &ins.mnemonic, spec, writes);
         events_at.push(ev);
-        let (step, mstep) = asm_wait_states(ins, spec);
+        let (step, mpasses) = asm_wait_states(ins, spec);
         steps.push(step);
-        mfma_steps.push(mstep);
-        barriers.push(spec.is_some_and(|s| s.class == OpClass::Barrier));
+        mfma_passes.push(mpasses);
         consumers.push(ConsumerInfo {
             reads,
             writes,
@@ -291,15 +307,15 @@ pub(crate) fn audit_flow_hazards_clean(flow: &crate::flow::Flow, target: Target)
         });
     }
 
-    let mut work: Vec<(usize, u32, u32)> = Vec::with_capacity(32);
-    let mut best_norm = vec![u32::MAX; n];
-    let mut best_mfma = vec![u32::MAX; n];
+    let mut work: Vec<(usize, u32, u8)> = Vec::with_capacity(32);
+    let mut best_slot = vec![0usize; n];
     let mut best_gen = vec![0u32; n];
     let mut gen = 0u32;
-    let mut touched: Vec<usize> = Vec::with_capacity(32);
+    let mut touched: Vec<(usize, u32)> = Vec::with_capacity(32);
+    let mut node_tables: Vec<[u32; 17]> = Vec::with_capacity(32);
 
     for i in 0..n {
-        if !flow.reachable[i] || barriers[i] {
+        if !flow.reachable[i] {
             continue;
         }
         let ConsumerInfo {
@@ -318,45 +334,42 @@ pub(crate) fn audit_flow_hazards_clean(flow: &crate::flow::Flow, target: Target)
         }
         work.clear();
         touched.clear();
-        work.push((i, 0u32, 0u32));
-        while let Some((at, el_norm, el_mfma)) = work.pop() {
+        node_tables.clear();
+        work.push((i, 0u32, NO_MFMA_GAP));
+        while let Some((at, elapsed, gap)) = work.pop() {
             for &p in &flow.preds[at] {
-                if !flow.reachable[p] || barriers[p] {
+                if !flow.reachable[p] {
                     continue;
                 }
-                let (nn, nm) = if best_gen[p] == gen {
-                    if best_norm[p] <= el_norm && best_mfma[p] <= el_mfma {
-                        continue;
-                    }
-                    best_norm[p] = best_norm[p].min(el_norm);
-                    best_mfma[p] = best_mfma[p].min(el_mfma);
-                    (best_norm[p], best_mfma[p])
+                let slot = if best_gen[p] == gen {
+                    best_slot[p]
                 } else {
+                    let s = touched.len();
                     best_gen[p] = gen;
-                    best_norm[p] = el_norm;
-                    best_mfma[p] = el_mfma;
-                    touched.push(p);
-                    (el_norm, el_mfma)
+                    best_slot[p] = s;
+                    touched.push((p, u32::MAX));
+                    node_tables.push([u32::MAX; 17]);
+                    s
                 };
-                let next_norm = nn + steps[p];
-                let next_mfma = nm + mfma_steps[p];
-                if next_norm <= MAX_HAZARD_WINDOW || next_mfma <= MAX_HAZARD_WINDOW {
-                    work.push((p, next_norm, next_mfma));
+                if node_tables[slot][usize::from(gap)] <= elapsed {
+                    continue;
+                }
+                for cell in &mut node_tables[slot][..=usize::from(gap)] {
+                    *cell = (*cell).min(elapsed);
+                }
+                let (p_elapsed, next_elapsed, next_gap) =
+                    step_backward_node(elapsed, gap, steps[p], mfma_passes[p], 0);
+                touched[slot].1 = touched[slot].1.min(p_elapsed);
+                if next_elapsed <= MAX_HAZARD_WINDOW {
+                    work.push((p, next_elapsed, next_gap));
                 }
             }
         }
-        for &p in &touched {
-            let el_norm = best_norm[p];
-            let el_mfma = best_mfma[p];
+        for &(p, p_elapsed) in &touched {
             for &(kind, written) in &events_at[p] {
-                let elapsed = if matches!(kind, ProducerKind::Mfma(_)) {
-                    el_mfma
-                } else {
-                    el_norm
-                };
                 if producer_deficits(
-                    kind, &written, elapsed, mnemonic, *spec, target, reads, writes, lane_sel, ab,
-                    c,
+                    kind, &written, p_elapsed, mnemonic, *spec, target, reads, writes, lane_sel,
+                    ab, c,
                 )
                 .is_some()
                 {
@@ -384,12 +397,11 @@ pub(crate) fn audit_flow_hazards(flow: &crate::flow::Flow, target: Target) -> Ve
                 &asm_reg_sets(ins, spec).1,
                 &ins.text,
             );
-            let (step, mfma_step) = asm_wait_states(ins, spec);
+            let (step, mfma_passes) = asm_wait_states(ins, spec);
             Site {
                 events,
                 step,
-                mfma_step,
-                barrier: spec.is_some_and(|s| s.class == OpClass::Barrier),
+                mfma_passes,
                 padding: 0,
             }
         })
@@ -431,14 +443,23 @@ pub(crate) fn audit_flow_hazards(flow: &crate::flow::Flow, target: Target) -> Ve
     diags
 }
 
+fn has_ascii_ci(hay: &str, needle: &[u8]) -> bool {
+    hay.as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 fn mfma_accum_kind(mnem: &str) -> u8 {
-    if mnem.starts_with("v_smfmac_") {
+    let m = mnem.trim();
+    if m.get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case("v_smfmac_"))
+    {
         return 4;
     }
-    if mnem.contains("_f64_") {
+    if has_ascii_ci(m, b"_f64_") {
         return 2;
     }
-    if mnem.contains("_i32_") {
+    if has_ascii_ci(m, b"_i32_") {
         return 3;
     }
     1
@@ -471,6 +492,7 @@ pub(super) fn producer_deficits(
         ProducerKind::SetReg => {
             if spec.is_some_and(|s| matches!(s.class, OpClass::Valu | OpClass::Mfma))
                 || norm.starts_with("s_getreg_")
+                || is_setreg_mnemonic(mnemonic)
             {
                 return check(2, "SETREG_TO_USE");
             }
@@ -498,8 +520,13 @@ pub(super) fn producer_deficits(
             return worst;
         }
         ProducerKind::ValuAgpr => {
-            if spec.is_some_and(|s| s.is_mfma()) && reads.intersects_a(written) {
-                return check(2, "VALU_WRITE_AGPR_TO_MFMA");
+            if reads.intersects_a(written) {
+                let rule = if spec.is_some_and(|s| s.is_mfma()) {
+                    "VALU_WRITE_AGPR_TO_MFMA"
+                } else {
+                    "VALU_WRITE_AGPR_TO_USE"
+                };
+                return check(2, rule);
             }
         }
         ProducerKind::ValuSgpr => {
@@ -524,19 +551,35 @@ pub(super) fn producer_deficits(
         }
         ProducerKind::ValuVcc => {
             let mut worst: Option<(u32, &'static str)> = None;
-            if spec.is_some_and(|s| s.class == OpClass::Valu)
-                && (reads.has_special(RegMask::VCCZ) || mnemonic.starts_with("v_div_fmas_"))
-            {
-                worst = check(5, "VALU_WRITE_VCC_TO_VCCZ");
-            }
-            if matches!(norm, "v_readlane_b32" | "v_writelane_b32")
-                && lane_sel.has_special(RegMask::VCC)
-            {
-                if let Some(c) = check(4, "VALU_WRITE_VCC_TO_READLANE") {
+            let mut upd = |cand: Option<(u32, &'static str)>| {
+                if let Some(c) = cand {
                     if worst.is_none_or(|w| c.0 > w.0) {
                         worst = Some(c);
                     }
                 }
+            };
+            if spec.is_some_and(|s| s.class == OpClass::Valu)
+                && (reads.has_special(RegMask::VCCZ) || mnemonic.starts_with("v_div_fmas_"))
+            {
+                upd(check(5, "VALU_WRITE_VCC_TO_VCCZ"));
+            }
+            if spec.is_some_and(|s| {
+                matches!(
+                    s.class,
+                    OpClass::VmemLoad
+                        | OpClass::VmemStore
+                        | OpClass::VmemLdsDma
+                        | OpClass::ScratchLoad
+                        | OpClass::ScratchStore
+                )
+            }) && reads.has_special(RegMask::VCC)
+            {
+                upd(check(5, "VALU_WRITE_VCC_TO_VMEM"));
+            }
+            if matches!(norm, "v_readlane_b32" | "v_writelane_b32")
+                && lane_sel.has_special(RegMask::VCC)
+            {
+                upd(check(4, "VALU_WRITE_VCC_TO_READLANE"));
             }
             return worst;
         }
@@ -555,14 +598,12 @@ pub(super) fn producer_deficits(
             if is_dpp_mnemonic(mnemonic) {
                 upd(check(5, "VALU_WRITE_EXEC_TO_DPP"));
             }
-            if norm.starts_with("v_permlane")
-                || matches!(norm, "v_readfirstlane_b32" | "v_readlane_b32")
-            {
+            if norm.starts_with("v_permlane") || norm == "v_readfirstlane_b32" {
                 upd(check(4, "VALU_WRITE_EXEC_TO_LANE"));
             }
             return worst;
         }
-        ProducerKind::Mfma(matrix) => {
+        ProducerKind::Mfma(matrix, prod_accum) => {
             let (valu, ab, c) = matrix.matrix_waits(target);
             if let Some(cspec) = spec.filter(|s| s.is_mfma()) {
                 let mut worst: Option<(u32, &'static str)> = None;
@@ -576,13 +617,18 @@ pub(super) fn producer_deficits(
                 if mfma_ab.intersects(written) {
                     upd(check(ab, "MFMA_RAW_TO_MFMA_AB"));
                 }
+                let cons_accum = mfma_accum_kind(mnemonic);
                 let same_c_chain = cspec.mfma_passes == matrix.mfma_passes
-                    && mfma_accum_kind(cspec.mnemonic) == mfma_accum_kind(matrix.mnemonic)
+                    && cons_accum == prod_accum
                     && mfma_c == written;
                 if !same_c_chain && mfma_c.intersects(written) {
                     upd(check(c, "MFMA_RAW_TO_MFMA_C"));
                 }
-                if matrix.mfma_passes > cspec.mfma_passes && writes.intersects(written) {
+                if writes.intersects(written)
+                    && (matrix.mfma_passes > cspec.mfma_passes
+                        || writes != written
+                        || prod_accum != cons_accum)
+                {
                     upd(check(c, "MFMA_WAW_TO_MFMA"));
                 }
                 return worst;
@@ -651,14 +697,14 @@ fn instruction_wait_states(ins: &Instr, spec: Option<&OpSpec>) -> (u32, u32) {
                 _ => None,
             })
             .unwrap_or(0);
-        return (imm + 1, imm + 1);
+        return (imm + 1, 0);
     }
     if let Some(s) = spec {
         if s.is_mfma() {
             return (1, u32::from(s.mfma_passes.max(1)));
         }
     }
-    (1, 1)
+    (1, 0)
 }
 
 pub(super) fn asm_wait_states(ins: &ParsedInstruction, spec: Option<&OpSpec>) -> (u32, u32) {
@@ -674,18 +720,20 @@ pub(super) fn asm_wait_states(ins: &ParsedInstruction, spec: Option<&OpSpec>) ->
                 _ => None,
             })
             .unwrap_or(0);
-        return (imm + 1, imm + 1);
+        return (imm + 1, 0);
     }
     if let Some(s) = spec {
         if s.is_mfma() {
             return (1, u32::from(s.mfma_passes.max(1)));
         }
     }
-    (1, 1)
+    (1, 0)
 }
 
 fn is_setreg_mnemonic(mnem: &str) -> bool {
-    mnem.trim().starts_with("s_setreg_")
+    mnem.trim()
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case("s_setreg_"))
 }
 
 fn ir_lane_select_mask(ins: &Instr) -> RegMask {
@@ -728,7 +776,7 @@ pub(super) fn record_producer_compact(
         OpClass::Salu if writes.has_special(RegMask::M0) => {
             out.push((ProducerKind::SaluM0, writes))
         }
-        OpClass::Mfma => out.push((ProducerKind::Mfma(*s), writes)),
+        OpClass::Mfma => out.push((ProducerKind::Mfma(*s, mfma_accum_kind(mnemonic)), writes)),
         OpClass::Valu => {
             if writes.has_special(RegMask::VCC) {
                 out.push((ProducerKind::ValuVcc, writes));
@@ -773,7 +821,7 @@ pub(super) fn record_producer(
     }
     match s.class {
         OpClass::Salu if writes.has_special(RegMask::M0) => push(ProducerKind::SaluM0),
-        OpClass::Mfma => push(ProducerKind::Mfma(*s)),
+        OpClass::Mfma => push(ProducerKind::Mfma(*s, mfma_accum_kind(mnemonic))),
         OpClass::Valu => {
             if writes.has_special(RegMask::VCC) {
                 push(ProducerKind::ValuVcc)

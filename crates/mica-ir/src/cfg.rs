@@ -85,7 +85,7 @@ impl Snapshot {
                         });
                     }
                     // Conditional branches also fall through to the next instruction.
-                    if ins.mnemonic != "s_branch" && i + 1 < n {
+                    if !ins.mnemonic.trim().eq_ignore_ascii_case("s_branch") && i + 1 < n {
                         add_edge(&mut succs, &mut preds, i, i + 1);
                     }
                 }

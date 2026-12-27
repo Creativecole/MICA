@@ -3,15 +3,29 @@
 use super::{push_violation, RegAllocClaim, RegAllocViolation, ValueIndex};
 use mica_ir::{Instr, Operand, Program};
 
-fn is_pure_inserted_nop(ins: &Instr) -> bool {
+fn is_inserted_nop_body(ins: &Instr) -> bool {
     ins.mnemonic == "s_nop"
-        && ins.label.is_none()
         && ins.wait_directive.is_none()
         && ins.dsts.is_empty()
         && ins.mods.is_empty()
         && ins.lds_access.is_none()
         && !ins.store_order
         && matches!(ins.srcs.as_slice(), [Operand::Int(v)] if (0..=15).contains(v))
+}
+
+fn is_pure_inserted_nop(ins: &Instr) -> bool {
+    ins.label.is_none() && is_inserted_nop_body(ins)
+}
+
+fn is_exact_matching_nop(v_ins: &Instr, p_ins: &Instr) -> bool {
+    v_ins.mnemonic == "s_nop"
+        && v_ins.label == p_ins.label
+        && v_ins.wait_directive == p_ins.wait_directive
+        && v_ins.dsts == p_ins.dsts
+        && v_ins.srcs == p_ins.srcs
+        && v_ins.mods == p_ins.mods
+        && v_ins.lds_access == p_ins.lds_access
+        && v_ins.store_order == p_ins.store_order
 }
 
 pub(super) fn check_ir_correspondence(
@@ -164,19 +178,49 @@ pub(super) fn check_ir_correspondence(
         let p_ins = &physical_prog.instrs[pi];
         if allow_inserted_nops
             && is_pure_inserted_nop(p_ins)
-            && !(v_ins.mnemonic == "s_nop"
-                && v_ins.label == p_ins.label
-                && v_ins.wait_directive == p_ins.wait_directive
-                && v_ins.dsts == p_ins.dsts
-                && v_ins.srcs == p_ins.srcs
-                && v_ins.mods == p_ins.mods
-                && v_ins.lds_access == p_ins.lds_access
-                && v_ins.store_order == p_ins.store_order)
+            && !is_exact_matching_nop(v_ins, p_ins)
         {
             pi += 1;
             continue;
         }
-        compare_instruction(vi, v_ins, p_ins, val_index, claim, violations);
+        // `insert_hazards` transfers a non-empty instruction's label onto the first inserted
+        // `s_nop` so incoming branches also execute the wait-state padding.
+        if allow_inserted_nops
+            && !v_ins.is_label()
+            && v_ins.label.is_some()
+            && is_inserted_nop_body(p_ins)
+            && p_ins.label == v_ins.label
+            && !is_exact_matching_nop(v_ins, p_ins)
+        {
+            pi += 1;
+            while pi < p_len && is_pure_inserted_nop(&physical_prog.instrs[pi]) {
+                pi += 1;
+            }
+            if pi < p_len {
+                compare_instruction(
+                    vi,
+                    v_ins,
+                    &physical_prog.instrs[pi],
+                    None,
+                    val_index,
+                    claim,
+                    violations,
+                );
+                vi += 1;
+                pi += 1;
+                continue;
+            }
+            break;
+        }
+        compare_instruction(
+            vi,
+            v_ins,
+            p_ins,
+            v_ins.label.as_deref(),
+            val_index,
+            claim,
+            violations,
+        );
         vi += 1;
         pi += 1;
     }
@@ -201,16 +245,18 @@ pub(super) fn check_ir_correspondence(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compare_instruction(
     vi: usize,
     v_ins: &Instr,
     p_ins: &Instr,
+    expected_label: Option<&str>,
     val_index: &ValueIndex<'_>,
     claim: &RegAllocClaim,
     violations: &mut Vec<RegAllocViolation>,
 ) {
     if v_ins.mnemonic != p_ins.mnemonic
-        || v_ins.label != p_ins.label
+        || expected_label != p_ins.label.as_deref()
         || v_ins.wait_directive != p_ins.wait_directive
         || v_ins.mods != p_ins.mods
         || v_ins.lds_access != p_ins.lds_access

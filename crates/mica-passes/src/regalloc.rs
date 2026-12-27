@@ -242,17 +242,27 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
             let f = val_file[d];
             // Keep non-accumulator inputs of a multi-pass matrix operation disjoint
             // from its destination even at their last use (A, B, scaleA, scaleB, sparse idx).
-            // Accumulator C (src index 2 on non-sparse MFMA) may alias D.
+            // Accumulator C (src index 2 on non-sparse MFMA) may only alias D identically (`s == d`);
+            // distinct ValIds interfere so D and C can never partially overlap.
             let lower_mnem = prog.instrs[i].mnemonic.trim().to_ascii_lowercase();
             let is_mfma = lower_mnem.starts_with("v_mfma_");
             let is_smfmac = lower_mnem.starts_with("v_smfmac_");
             if is_mfma || is_smfmac {
                 for (si, op) in prog.instrs[i].srcs.iter().enumerate() {
-                    if is_mfma && si == 2 {
-                        continue;
-                    }
+                    let is_accum_c = is_mfma && si == 2;
                     if let Some(id) = op.virt_id() {
                         let s = id.0 as usize;
+                        if s == d && !is_accum_c {
+                            return Err(Diag {
+                                severity: Severity::Error,
+                                kind: DiagKind::DataflowError,
+                                instr_index: Some(i),
+                                byte_offset: None,
+                                line: prog.instrs[i].source_line.map(|l| l as usize),
+                                instr_text: prog.instrs[i].mnemonic.clone(),
+                                message: "MATRIX_INPUT_OVERLAP: matrix destination cannot alias a non-accumulator input".to_owned(),
+                            });
+                        }
                         if s != d && val_file[s] == f {
                             interferes[d].set(s);
                             interferes[s].set(d);
@@ -275,7 +285,7 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
 
     // Forward in-flight asynchronous load tracking: keep unwaited load targets protected from
     // reuse by any concurrent live value or write until covered by `s_waitcnt`.
-    let in_flight = compute_in_flight_async_loads(snap, &spec)?;
+    let (in_flight, in_flight_phys) = compute_in_flight_async_loads(snap, &spec)?;
     let mut active_buf = BitSet::new(words);
     for (i, pending) in in_flight.iter().enumerate() {
         if pending.is_empty() {
@@ -423,6 +433,25 @@ pub fn allocate_registers(snap: &Snapshot) -> Result<(Program, AllocationReport)
                     for &d in &defs[i] {
                         if val_file[d.0 as usize] == f {
                             blocked_phys[d.0 as usize].union_file_assign(file, p);
+                        }
+                    }
+                }
+                if in_flight_phys[i].has_any_file(file) {
+                    let p = &in_flight_phys[i];
+                    live_in[i].for_each_one_masked(&file_mask[f], |v| {
+                        blocked_phys[v].union_file_assign(file, p);
+                    });
+                    live_out[i].for_each_one_masked(&file_mask[f], |v| {
+                        blocked_phys[v].union_file_assign(file, p);
+                    });
+                    for &d in &defs[i] {
+                        if val_file[d.0 as usize] == f {
+                            blocked_phys[d.0 as usize].union_file_assign(file, p);
+                        }
+                    }
+                    for &v in &in_flight[i] {
+                        if val_file[v.0 as usize] == f {
+                            blocked_phys[v.0 as usize].union_file_assign(file, p);
                         }
                     }
                 }

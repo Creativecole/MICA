@@ -399,17 +399,21 @@ fn check_matrix_inputs(
     let lower = ins.mnemonic.trim().to_ascii_lowercase();
     let is_mfma = lower.starts_with("v_mfma_");
     for (si, op) in ins.srcs.iter().enumerate() {
-        if is_mfma && si == 2 {
-            continue;
-        }
         let Some((src_id, src)) = operand_phys_range(op, index, claim) else {
             continue;
         };
         if dst.file == src.file && ranges_overlap(dst.start, dst.count, src.start, src.count) {
+            if is_mfma && si == 2 && dst.start == src.start && dst.count == src.count {
+                continue;
+            }
             push_violation(
                 violations,
                 "MATRIX_INPUT_OVERLAP",
-                format!("instruction {pc} matrix destination overlaps a non-accumulator input"),
+                if is_mfma && si == 2 {
+                    format!("instruction {pc} matrix destination partially overlaps accumulator C")
+                } else {
+                    format!("instruction {pc} matrix destination overlaps a non-accumulator input")
+                },
                 Some(pc),
                 dst_id.into_iter().chain(src_id).collect(),
                 Some((dst.file, dst.start, dst.count)),

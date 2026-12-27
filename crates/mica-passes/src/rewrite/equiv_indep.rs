@@ -194,7 +194,7 @@ pub(super) fn base_mnem(mnem: &str) -> &str {
 fn has_glc_mod(ins: &ParsedInstruction) -> bool {
     ins.mods
         .iter()
-        .any(|m| matches!(m, ParsedMod::Flag(f) if f == "glc"))
+        .any(|m| matches!(m, ParsedMod::Flag(f) if f == "glc" || f == "sc0"))
 }
 
 fn is_salu_writes_scc(mnem: &str) -> bool {
