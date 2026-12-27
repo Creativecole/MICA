@@ -101,6 +101,10 @@ def test_mi300x_counters_multi_dispatch_and_roofline_fp32_and_bench_compile(tmp_
     assert mi300x._shape_kind("lt_32", 32) == "v5_32"
     assert mi300x._shape_kind("lt_64", 64) == "v5_64"
     assert mi300x._shape_kind("lt_256", 256) == "v5"
+    shapes = mi300x._select_shapes("llm")
+    assert shapes["decode_bf16_8192"] == shapes["decode_8192"]
+    assert mi300x._shape_kind("decode_8192") == "decode"
+    assert mi300x._shape_kind("decode_bf16_8192") == "decode_bf16"
 
     csv_file = tmp_path / "pmc.csv"
     csv_file.write_text(

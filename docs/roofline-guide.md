@@ -37,6 +37,7 @@ times each method and collects counters after validation succeeds.
 - `timing.json` records unprofiled GPU event medians for decode (1,4096,4096)
   and GEMM v1, v2, v3 plain and v3 XOR (1024,1024,1024) under `--shapes default`,
   or larger LLM and GEMM v5 vs hipBLASLt sweeps under `--shapes llm|hipblaslt|all`.
+  The LLM sweep pairs FP32 and BF16 decode at (1,8192,8192) with the same integer inputs.
   Each shape runs MICA, rocBLAS GEMM Ex, hipBLASLt (with cached plans outside the
   timed loop when available), and PyTorch mm on the same small integer inputs.
   The timing excludes compilation, heuristic planning, packing and padding. It includes 20
