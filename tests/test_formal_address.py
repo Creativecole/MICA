@@ -410,3 +410,4 @@ def test_grouped_gemm_v5_contract(target, kind):
 @pytest.mark.parametrize("target", SUPPORTED_TARGETS)
 def test_bf16_decode_proofs_cover_same_image(target):
     _check_variant("decode_gemv", target, dtype="bf16")
+    _check_variant("decode_gemv", target, dtype="bf16x2")

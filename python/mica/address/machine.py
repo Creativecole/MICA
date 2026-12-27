@@ -13,6 +13,7 @@ _NON_ADDRESS_DATA_OPS: frozenset[str] = frozenset(
     {
         "v_add_f32",
         "v_add_f32_dpp",
+        "v_dot2_f32_bf16",
         "v_cvt_f32_f16",
         "v_sub_f32",
         "v_mul_f32",

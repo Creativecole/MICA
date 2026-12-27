@@ -95,9 +95,10 @@ def decode_gemv(
 
     wg = 256 if wgsize is None else wgsize
     unr = 4 if unroll is None else unroll
-    step = wg * unr
+    packed = dtype == "bf16x2"
+    step = wg * unr * (2 if packed else 1)
     kdef = build_decode_gemv(target=target, wgsize=wg, unroll=unr, dtype=dtype)
-    width = 2 if dtype == "bf16" else 4
+    width = 4 if dtype == "fp32" else 2
     limit = _U32_LIMIT // width
     compiled, pp = _compile_physical(kdef)
     opts = {"target": target, "wgsize": wg, "unroll": unr, "insert_hazards": True, "verify_waits": True}
@@ -154,6 +155,9 @@ def decode_gemv(
         "0 <= wgid_x < n, 0 <= wgid_y < m, 0 <= tid_x < wgsize",
         f"x_ptr + m*{width}*k <= 2^64, w_ptr + n*{width}*k <= 2^64, y_ptr + 4*m*n <= 2^64",
     ]
+    if packed:
+        pre_int.append(k_int % 2 == 0)
+        pre_texts.append("k is even")
     buffers = {
         "x": BufferSpec("x", x_int, x64, cap_x, row_stride_int=row_bytes_int, row_index_int=wgy_int),
         "w": BufferSpec("w", w_int, w64, cap_w, row_stride_int=row_bytes_int, row_index_int=wgx_int),
