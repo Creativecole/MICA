@@ -1,8 +1,7 @@
 """Lightweight ROCm / HIP ctypes runtime for launching compiled `.co` kernels on AMD GPUs.
 
-Loads `libamdhip64.so` dynamically only when `.launch()` or `.time_ms()` is invoked on a
-ROCm host, keeping offline compilation, auditing, and testing completely free of GPU
-runtime dependencies.
+Constructing a HipModule loads `libamdhip64.so`. Offline compilation and auditing
+do not require a GPU runtime.
 """
 
 from __future__ import annotations
@@ -57,8 +56,8 @@ class HipModule:
         self.close()
 
     @classmethod
-    def from_compiled(cls, kernel: CompiledKernel, *, native: bool = False) -> HipModule:
-        """Load an LLVM-linked image by default. Native emission is experimental."""
+    def from_compiled(cls, kernel: CompiledKernel, *, native: bool = True) -> HipModule:
+        """Load MICA's native code object. Pass native=False to assemble and link with LLVM."""
         image = kernel.emit_co() if native else kernel.emit_llvm()
         return cls(image, kernel.name, int(kernel.manifest["wgsize"]))
 

@@ -16,7 +16,7 @@ print(kernel.audit()["findings"])
 ```
 
 - `emit_co()` uses the native table-driven Rust encoder and ELF64 writer across all 20 CDNA 3/4 encoding families (no external `llvm-mc` or `ld.lld` required).
-- `emit_llvm()` assembles and links with an external LLVM toolchain. This is the default path for `HipModule.from_compiled()`. Pass `native=True` to test native loading.
+- `HipModule.from_compiled(kernel)` now loads the output of `emit_co()` by default. To keep the previous behavior, use `HipModule.from_compiled(kernel, native=False)`. This calls `emit_llvm()` to assemble and link with external LLVM tools. Both paths require the HIP runtime to load the image.
 - Use the argument specs from `KernelDef.build_ir()["args"]` with `pack_kernargs`. Scalar specs require their declared `dtype`; integer arguments reject floats and out-of-range values. Synchronize outstanding work before closing a `HipModule` or leaving its context manager.
 
 ### Select an LLVM toolchain
@@ -222,11 +222,12 @@ On seed 7 (`gfx942` CPU model), `gemm_v3` plain and XOR at 128×128×256 matched
 
 ## ROCm Hardware Tests
 
-On a ROCm host with matching PyTorch ROCm installed:
+On a ROCm host with matching PyTorch ROCm installed, run the native backend first.
+Set `MICA_NATIVE=0` for the LLVM comparison. This switch applies only to these tests.
 
 ```sh
 MICA_GPU=gfx942 python -m pytest tests/test_vadd.py tests/test_gemm_v1.py tests/test_gemm_v2.py tests/test_gemm_v3.py tests/test_decode_gemv.py -k gpu -ra
-MICA_GPU=gfx942 MICA_NATIVE=1 python -m pytest tests/test_vadd.py tests/test_gemm_v1.py tests/test_gemm_v2.py tests/test_gemm_v3.py tests/test_decode_gemv.py -k gpu -ra
+MICA_GPU=gfx942 MICA_NATIVE=0 python -m pytest tests/test_vadd.py tests/test_gemm_v1.py tests/test_gemm_v2.py tests/test_gemm_v3.py tests/test_decode_gemv.py -k gpu -ra
 ```
 
 Use `gfx950` on a matching device. All GPU tests skip when `MICA_GPU` is unset.

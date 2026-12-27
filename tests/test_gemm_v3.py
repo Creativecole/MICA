@@ -81,7 +81,7 @@ def test_gemm_v3_gpu():
     torch.cuda.set_device(0)
     assert torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] == target
     kernel = v3.build_gemm_v3_swizzle_db(target=target)
-    module = HipModule.from_compiled(compile(kernel), native=os.getenv("MICA_NATIVE") == "1")
+    module = HipModule.from_compiled(compile(kernel), native=os.getenv("MICA_NATIVE") != "0")
     stream = torch.cuda.current_stream()
     for m, n, k in [(128, 128, 128), (256, 384, 384)]:
         a, b = [torch.randint(-3, 4, (rows, k), device="cuda").bfloat16() for rows in (m, n)]

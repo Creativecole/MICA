@@ -2,12 +2,32 @@
 
 import os
 import sys
+from unittest.mock import patch
 
 import pytest
 
 from kernels.vadd import build_vadd
 from mica import compile
+from mica.runtime import HipModule
 from tests._llvm import mc_command, require_tool
+
+
+@pytest.mark.parametrize("options", [{}, {"native": True}])
+def test_hip_loads_native_without_llvm(options, tmp_path, monkeypatch):
+    monkeypatch.setenv("MICA_LLVM_BIN", str(tmp_path))
+    kernel = compile(build_vadd(wgsize=192))
+    with patch.object(HipModule, "__init__", return_value=None) as load:
+        HipModule.from_compiled(kernel, **options)
+    load.assert_called_once_with(kernel.emit_co(), kernel.name, 192)
+
+
+def test_hip_llvm_opt_in_propagates_missing_tool(tmp_path, monkeypatch):
+    monkeypatch.setenv("MICA_LLVM_BIN", str(tmp_path))
+    kernel = compile(build_vadd())
+    with patch.object(HipModule, "__init__", return_value=None) as load:
+        with pytest.raises(ValueError, match="llvm-mc"):
+            HipModule.from_compiled(kernel, native=False)
+    load.assert_not_called()
 
 
 def test_explicit_directory_never_falls_back(tmp_path, monkeypatch):

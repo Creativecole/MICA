@@ -48,7 +48,7 @@ def test_gemm_gpu():
     torch.cuda.set_device(0)
     assert torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] == target
     kernel = build_gemm_v1_naive(target=target)
-    module = HipModule.from_compiled(compile(kernel), native=os.getenv("MICA_NATIVE") == "1")
+    module = HipModule.from_compiled(compile(kernel), native=os.getenv("MICA_NATIVE") != "0")
     stream = torch.cuda.current_stream()
     for m, n, k in [(1, 1, 1), (2, 63, 3), (3, 256, 4), (5, 259, 9)]:
         a = torch.randn(m, k + 2, device="cuda", dtype=torch.float32)

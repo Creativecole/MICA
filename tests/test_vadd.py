@@ -51,7 +51,7 @@ def test_vadd_gpu(wgsize):
     torch.cuda.set_device(0)
     kernel = build_vadd(target=target, wgsize=wgsize)
     stream = torch.cuda.current_stream()
-    module = HipModule.from_compiled(compile(kernel), native=os.getenv("MICA_NATIVE") == "1")
+    module = HipModule.from_compiled(compile(kernel), native=os.getenv("MICA_NATIVE") != "0")
     for n in [1, 63, wgsize, wgsize + 1, 4099]:
         x, y = [torch.randn(n, device="cuda", dtype=torch.float32) for _ in range(2)]
         z = torch.full((n + wgsize,), -99.0, device="cuda", dtype=torch.float32)

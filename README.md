@@ -19,7 +19,8 @@ uv run --no-sync maturin develop --locked --release
 ```
 
 The example uses NumPy from the development environment. The native emitter
-and Wave64 emulator run without ROCm or LLVM.
+and Wave64 emulator run without ROCm or LLVM. On ROCm, `HipModule.from_compiled(kernel)`
+loads native code by default. Pass `native=False` to use [LLVM](docs/kernels.md#select-an-llvm-toolchain).
 
 ## Example
 

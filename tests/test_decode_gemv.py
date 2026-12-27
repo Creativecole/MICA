@@ -66,7 +66,7 @@ def test_decode_gpu():
     torch.cuda.set_device(0)
     assert torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] == target
     kernel = gemv.build_decode_gemv(target=target)
-    module = HipModule.from_compiled(compile(kernel), native=os.getenv("MICA_NATIVE") == "1")
+    module = HipModule.from_compiled(compile(kernel), native=os.getenv("MICA_NATIVE") != "0")
     stream = torch.cuda.current_stream()
     for m, n, k in [(1, 1, 1), (4, 19, 257), (16, 7, 1024), (2, 33, 4099)]:
         x, w = [torch.randint(-3, 4, (r, k), device="cuda").float() for r in (m, n)]
