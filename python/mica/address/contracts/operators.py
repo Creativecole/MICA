@@ -88,25 +88,32 @@ def vadd(z3: Any, *, target: str, wgsize: int | None = None) -> KernelVerifyCont
     )
 
 
-def decode_gemv(z3: Any, *, target: str, wgsize: int | None = None, unroll: int | None = None) -> KernelVerifyContext:
+def decode_gemv(
+    z3: Any, *, target: str, wgsize: int | None = None, unroll: int | None = None, dtype: str = "fp32",
+) -> KernelVerifyContext:
     from kernels.decode_gemv import build_decode_gemv
 
     wg = 256 if wgsize is None else wgsize
     unr = 4 if unroll is None else unroll
     step = wg * unr
-    kdef = build_decode_gemv(target=target, wgsize=wg, unroll=unr)
+    kdef = build_decode_gemv(target=target, wgsize=wg, unroll=unr, dtype=dtype)
+    width = 2 if dtype == "bf16" else 4
+    limit = _U32_LIMIT // width
     compiled, pp = _compile_physical(kdef)
     opts = {"target": target, "wgsize": wg, "unroll": unr, "insert_hazards": True, "verify_waits": True}
+
+    if dtype != "fp32":
+        opts["dtype"] = dtype
 
     x_lo, x_hi, x64, x_int = _make_ptr_pair(z3, "x")
     w_lo, w_hi, w64, w_int = _make_ptr_pair(z3, "w")
     y_lo, y_hi, y64, y_int = _make_ptr_pair(z3, "y")
     m_int, n_int, k_int, iters_int = z3.Ints("m n k k_iters")
-    row_bytes_int = 4 * k_int
+    row_bytes_int = width * k_int
     wgx_int, wgy_int = z3.Ints("wgid_x wgid_y")
 
     n_sym = _make_scalar_sym(z3, "n", n_int)
-    row_sym = _make_scalar_sym(z3, "row_bytes", row_bytes_int, aligned_mod=4)
+    row_sym = _make_scalar_sym(z3, "row_bytes", row_bytes_int, aligned_mod=width)
     wgx_sym = _make_scalar_sym(z3, "wgid_x", wgx_int)
     wgy_sym = _make_scalar_sym(z3, "wgid_y", wgy_int)
     tid_sym, tid_bv, tid_int = _make_tid_sym(z3, wg)
@@ -120,11 +127,11 @@ def decode_gemv(z3: Any, *, target: str, wgsize: int | None = None, unroll: int 
         n_int >= 1,
         n_int < (1 << 30),
         k_int >= 1,
-        k_int < (1 << 30),
+        k_int < limit,
         iters_int >= 1,
         (iters_int - 1) * step < k_int,
         k_int <= iters_int * step,
-        iters_int * step <= (1 << 30),
+        iters_int * step <= limit,
         n_int * wg < _U32_LIMIT,
         wgx_int >= 0,
         wgx_int < n_int,
@@ -139,13 +146,13 @@ def decode_gemv(z3: Any, *, target: str, wgsize: int | None = None, unroll: int 
         y_int >= 0,
         y_int + cap_y <= _U64_LIMIT,
     ]
-    pre_bv = [(row_sym.bv & 3) == 0, z3.UGT(row_sym.bv, 0), z3.ULT(tid_bv, wg)]
+    pre_bv = [(row_sym.bv & (width - 1)) == 0, z3.UGT(row_sym.bv, 0), z3.ULT(tid_bv, wg)]
     pre_texts = [
         f"wgsize == {wg} (multiple of 64), unroll == {unr}, step == {step}",
-        "1 <= m <= 65535, 0 < n < 2^30, 0 < k < 2^30, row_bytes == 4*k",
-        f"iters = cdiv(k, {step}), iters * {step} <= 2^30, n * {wg} < 2^32",
+        f"1 <= m <= 65535, 0 < n < 2^30, 0 < k < {limit}, row_bytes == {width}*k",
+        f"iters = cdiv(k, {step}), iters * {step} <= {limit}, n * {wg} < 2^32",
         "0 <= wgid_x < n, 0 <= wgid_y < m, 0 <= tid_x < wgsize",
-        "x_ptr + m*4*k <= 2^64, w_ptr + n*4*k <= 2^64, y_ptr + 4*m*n <= 2^64",
+        f"x_ptr + m*{width}*k <= 2^64, w_ptr + n*{width}*k <= 2^64, y_ptr + 4*m*n <= 2^64",
     ]
     buffers = {
         "x": BufferSpec("x", x_int, x64, cap_x, row_stride_int=row_bytes_int, row_index_int=wgy_int),

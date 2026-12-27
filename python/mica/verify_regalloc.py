@@ -73,6 +73,8 @@ def _build_kernel_def(kernel_key: str, target: str, *, cfg: Any = None, **option
     from kernels.swiglu import build_swiglu
     from kernels.vadd import build_vadd
 
+    if kernel_key == "decode_gemv" and cfg is None and options.keys() <= {"dtype", "wgsize", "unroll", "eager_wait"}:
+        return build_decode_gemv(target=target, **options)
     if kernel_key == "paged_attention" and cfg is None:
         builder = build_paged_attention_merge if options.pop("merge", False) else build_paged_attention
         return builder(target=target, **options)
@@ -95,7 +97,6 @@ def _build_kernel_def(kernel_key: str, target: str, *, cfg: Any = None, **option
         "gemm_v1": build_gemm_v1_naive,
         "gemm_v2": build_gemm_v2_lds_mfma,
         "gemm_v3": build_gemm_v3_swizzle_db,
-        "decode_gemv": build_decode_gemv,
         "gemm_v4": build_gemm_fp8_splitk,
         "gemm_v5_splitk_reduce": build_gemm_v5_splitk_reduce,
         "splitk_reduce": build_splitk_reduce,

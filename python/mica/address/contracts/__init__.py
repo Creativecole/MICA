@@ -14,7 +14,7 @@ _CONTRACTS: dict[str, tuple[Callable[..., KernelVerifyContext], tuple[str, ...]]
     "gemm_v1": (gemm.gemm_v1, ("wgsize", "k_unroll")),
     "gemm_v2": (gemm.gemm_v2, ()),
     "gemm_v3": (gemm.gemm_v3, ()),
-    "decode_gemv": (operators.decode_gemv, ("wgsize", "unroll")),
+    "decode_gemv": (operators.decode_gemv, ("wgsize", "unroll", "dtype")),
     "swiglu": (operators.swiglu, ("wgsize",)),
     "moe_topk_router": (operators.moe_topk_router, ()),
     "gemm_v4": (gemm.gemm_v4, ()),

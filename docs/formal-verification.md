@@ -24,7 +24,7 @@ compiler options, input bindings, preconditions, obligations and coverage.
 
 | Contract keys | Scope |
 | --- | --- |
-| `vadd`, `gemm_v1`, `decode_gemv` | Default launches. The extended run also checks workgroup sizes 192, 192 and 64 respectively. |
+| `vadd`, `gemm_v1`, `decode_gemv` | Default launches. The extended run also checks workgroup sizes 192, 192 and 64 respectively. Pytest checks the BF16 decode address and allocation certificates against the same code object on both targets. |
 | `gemm_v2`, `gemm_v3`, `gemm_v4`, `gemm_v5`, `gemm_mxfp4` | Default tiled kernels (`gemm_mxfp4` targets `gfx950`). The v5 proof covers a 128 × 128 × 64 tile, a 2 × 2 wave grid and double buffering. Other presets require separate proofs. |
 | `splitk_reduce`, `gemm_v5_splitk_reduce` | Split-K reduction kernels for `gemm_v4` and `gemm_v5` on `gfx942` and `gfx950`. |
 | `flash_attention`, `flash_attention_mfma`, `paged_attention` | Default attention shapes (FP32 Wave64, MFMA-tiled BF16 FlashAttention-2, and PagedAttention) with the host constraints below. |
