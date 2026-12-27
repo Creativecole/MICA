@@ -1,4 +1,5 @@
-//! Counts follow the phase model in mica.layout.analyze_lds_banks.
+//! LDS counters use the same instruction geometry as static assembly analysis.
+use mica_isa::lds::LdsGeometry;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -57,6 +58,10 @@ pub(crate) struct Global {
 #[derive(Serialize)]
 pub(crate) struct Access {
     byte_offsets: Vec<Option<u32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    second_offsets: Option<Vec<Option<u32>>>,
+    effective_banks: usize,
+    baseline_cycles: usize,
     access_bytes: usize,
     phase_ways: Vec<usize>,
 }
@@ -67,6 +72,7 @@ struct Counts {
     phases: u64,
     conflicted_phases: u64,
     max_way_conflict: usize,
+    excess_cycles: u64,
     ways: BTreeMap<usize, u64>,
 }
 
@@ -141,6 +147,7 @@ impl HotCounts {
             phases: self.phases,
             conflicted_phases: self.conflicted_phases,
             max_way_conflict: self.max_way_conflict,
+            excess_cycles: ways.iter().map(|(&way, &n)| (way - 1) as u64 * n).sum(),
             ways,
         }
     }
@@ -203,55 +210,6 @@ impl Banks {
     }
 }
 
-// Sorting dwords makes broadcasts adjacent. Each phase touches at most 64 dwords.
-#[inline]
-fn phases_stack(offsets: &[u32], width: usize, banks: usize, mask: u64) -> ([usize; 16], usize) {
-    let chunk_len = banks / width;
-    let mut out = [0usize; 16];
-    let mut phase_count = 0usize;
-    for (phase, chunk) in offsets.chunks(chunk_len).enumerate() {
-        let mut words = [0u32; 64];
-        let mut n = 0;
-        let base_lane = phase * chunk_len;
-        for (lane, &addr) in chunk.iter().enumerate() {
-            if mask & (1u64 << (base_lane + lane)) == 0 {
-                continue;
-            }
-            let w0 = addr / 4;
-            for j in 0..width {
-                words[n] = w0 + j as u32;
-                n += 1;
-            }
-        }
-        let used = &mut words[..n];
-        used.sort_unstable();
-        let mut counts = [0u8; 64];
-        let mut worst = 0usize;
-        let mut prev = u32::MAX;
-        for (i, &word) in used.iter().enumerate() {
-            if i > 0 && word == prev {
-                continue;
-            }
-            prev = word;
-            let bank = (word as usize) % banks;
-            counts[bank] += 1;
-            let c = usize::from(counts[bank]);
-            if c > worst {
-                worst = c;
-            }
-        }
-        out[phase_count] = worst;
-        phase_count += 1;
-    }
-    (out, phase_count)
-}
-
-#[cfg(test)]
-fn phases(offsets: &[u32], width: usize, banks: usize, mask: u64) -> Vec<usize> {
-    let (arr, len) = phases_stack(offsets, width, banks, mask);
-    arr[..len].to_vec()
-}
-
 fn static_lds_name(op: &str) -> &'static str {
     match op {
         "ds_read_b32" => "ds_read_b32",
@@ -300,8 +258,38 @@ impl super::Report {
 
     #[inline]
     pub(crate) fn record_lds(&mut self, op: &str, offsets: &[u32], width: usize, mask: u64) {
-        let (ways_arr, ways_len) = phases_stack(offsets, width, self.lds.banks, mask);
-        let ways = &ways_arr[..ways_len];
+        self.record_requests(op, offsets, None, width, mask);
+    }
+
+    pub(crate) fn record_lds2(
+        &mut self,
+        op: &str,
+        offsets: &[u32],
+        second: &[u32],
+        width: usize,
+        mask: u64,
+    ) {
+        self.record_requests(op, offsets, Some(second), width, mask);
+    }
+
+    fn record_requests(
+        &mut self,
+        op: &str,
+        offsets: &[u32],
+        second: Option<&[u32]>,
+        width: usize,
+        mask: u64,
+    ) {
+        let geometry = LdsGeometry::new(self.lds.banks, op, width);
+        let n = geometry.phase_count();
+        let mut phases = [0; 16];
+        phases[..n].copy_from_slice(&geometry.phases(offsets, mask)[..n]);
+        let ways = if let Some(other) = second {
+            phases[n..2 * n].copy_from_slice(&geometry.phases(other, mask)[..n]);
+            &phases[..2 * n]
+        } else {
+            &phases[..n]
+        };
         self.lds.hot_totals.add(ways);
         if let Some(slot) = self.lds.by_pc_hot.get_mut(self.pc_idx) {
             let site = slot.get_or_insert_with(|| HotSite {
@@ -312,90 +300,20 @@ impl super::Report {
             site.counts.add(ways);
         }
         if let Some(event) = self.event() {
-            event.lds = Some(Access {
-                byte_offsets: offsets
+            let masked = |values: &[u32]| {
+                values
                     .iter()
                     .enumerate()
                     .map(|(lane, &addr)| (mask & (1 << lane) != 0).then_some(addr))
-                    .collect(),
-                access_bytes: width * 4,
+                    .collect()
+            };
+            event.lds = Some(Access {
+                byte_offsets: masked(offsets),
+                second_offsets: second.map(masked),
+                effective_banks: geometry.banks(),
+                baseline_cycles: geometry.baseline(),
+                access_bytes: width * 4 * if second.is_some() { 2 } else { 1 },
                 phase_ways: ways.to_vec(),
-            });
-        }
-    }
-
-    #[inline]
-    pub(crate) fn record_lds2(
-        &mut self,
-        op: &str,
-        offsets0: &[u32],
-        offsets1: &[u32],
-        width: usize,
-        mask: u64,
-    ) {
-        // Combine slot 0 and slot 1 into per-phase bank-conflict counts and a single issue entry.
-        let n = offsets0.len().min(offsets1.len());
-        let banks = self.lds.banks;
-        let mut ways_arr = [0usize; 4];
-        let mut ways_len = 0usize;
-        for chunk in (0..n).step_by(banks) {
-            let end = (chunk + banks).min(n);
-            let mut words = [0u32; 256];
-            let mut wn = 0usize;
-            for lane in chunk..end {
-                if mask & (1u64 << lane) == 0 {
-                    continue;
-                }
-                let b0 = offsets0[lane] / 4;
-                let b1 = offsets1[lane] / 4;
-                for w in 0..width {
-                    words[wn] = b0.wrapping_add(w as u32);
-                    wn += 1;
-                }
-                for w in 0..width {
-                    words[wn] = b1.wrapping_add(w as u32);
-                    wn += 1;
-                }
-            }
-            let used = &mut words[..wn];
-            used.sort_unstable();
-            let mut counts = [0u8; 64];
-            let mut worst = 0usize;
-            let mut prev = u32::MAX;
-            for (i, &word) in used.iter().enumerate() {
-                if i > 0 && word == prev {
-                    continue;
-                }
-                prev = word;
-                let bank = (word as usize) % banks;
-                counts[bank] += 1;
-                let c = usize::from(counts[bank]);
-                if c > worst {
-                    worst = c;
-                }
-            }
-            ways_arr[ways_len] = worst;
-            ways_len += 1;
-        }
-        let combined_ways = &ways_arr[..ways_len];
-        self.lds.hot_totals.add(combined_ways);
-        if let Some(slot) = self.lds.by_pc_hot.get_mut(self.pc_idx) {
-            let site = slot.get_or_insert_with(|| HotSite {
-                pc: self.pc,
-                mnemonic: static_lds_name(op),
-                counts: HotCounts::default(),
-            });
-            site.counts.add(combined_ways);
-        }
-        if let Some(event) = self.event() {
-            event.lds = Some(Access {
-                byte_offsets: offsets0[..n]
-                    .iter()
-                    .enumerate()
-                    .map(|(lane, &addr)| (mask & (1 << lane) != 0).then_some(addr))
-                    .collect(),
-                access_bytes: width * 8,
-                phase_ways: combined_ways.to_vec(),
             });
         }
     }
@@ -404,6 +322,34 @@ impl super::Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dual_request_retains_both_vectors_and_counts_one_issue() {
+        let mut report = crate::Report::new_hot(64, 1, 0);
+        report.recording = true;
+        report.trace = Some(Trace {
+            events: vec![Event::default()],
+            truncated: false,
+        });
+        let first = [0, 4, 8];
+        let second = [128, 132, 136];
+        report.record_lds2("ds_read2_b32", &first, &second, 1, 0b101);
+        report.lds.finalize();
+        let totals = &report.lds.totals;
+        assert_eq!(
+            (totals.issues, totals.phases, totals.excess_cycles),
+            (1, 2, 0)
+        );
+        let event = report.event().unwrap().lds.as_ref().unwrap();
+        assert_eq!(event.byte_offsets, [Some(0), None, Some(8)]);
+        assert_eq!(event.second_offsets, Some(vec![Some(128), None, Some(136)]));
+        assert_eq!(event.phase_ways, [1, 0, 1, 0]);
+    }
+
+    fn phases(offsets: &[u32], width: usize, banks: usize, mask: u64) -> Vec<usize> {
+        let g = LdsGeometry::new(banks, "ds_read_b64", width);
+        g.phases(offsets, mask)[..g.phase_count()].to_vec()
+    }
     #[test]
     fn broadcast_stride_and_partial_wave() {
         assert_eq!(phases(&[8; 64], 1, 32, u64::MAX), [1, 1]);

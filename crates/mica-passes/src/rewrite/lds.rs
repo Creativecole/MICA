@@ -2,8 +2,8 @@
 //!
 //! Uses a forward abstract-interpretation pass seeded with `v0 = [0..63]` (Wave64
 //! lane IDs) and wave-uniform SGPRs to resolve `ds_read*` / `ds_write*` per-lane
-//! address expressions and compute exact phase bank-conflict counts matching
-//! `mica-emu`'s Wave64 bank model (`32` banks on `gfx942`, `64` banks on `gfx950`).
+//! address expressions and estimate full-EXEC conflicts with the same
+//! instruction-specific geometry as the Wave64 emulator.
 
 use mica_isa::{
     asm::{ParsedInstruction, ParsedMod, ParsedOperand, RegFile},
@@ -32,6 +32,9 @@ pub struct StaticLdsConflictReport {
     pub max_way_conflict: usize,
     /// Sum of conflicted phases across all analyzed DS ops.
     pub total_conflicted_phases: usize,
+    /// Estimated excess cycles for one full wave per analyzed instruction.
+    #[serde(default)]
+    pub excess_cycles: usize,
 }
 
 const MAX_VGPRS: usize = 256;
@@ -548,48 +551,6 @@ fn classify_ds_access(mnemonic: &str) -> Option<DsAccessSpec> {
     })
 }
 
-/// Exact same phase bank-conflict formula as `mica-emu::trace::phases_stack`.
-fn eval_phase_conflicts(offsets: &[u32; 64], width: usize, banks: usize) -> (usize, usize) {
-    let chunk_len = banks / width;
-    let mut max_way = 0usize;
-    let mut conflicted_phases = 0usize;
-    for chunk in offsets.chunks(chunk_len) {
-        let mut words = [0u32; 64];
-        let mut n = 0usize;
-        for &addr in chunk {
-            let w0 = addr / 4;
-            for j in 0..width {
-                words[n] = w0.wrapping_add(j as u32);
-                n += 1;
-            }
-        }
-        let used = &mut words[..n];
-        used.sort_unstable();
-        let mut counts = [0u8; 64];
-        let mut worst = 0usize;
-        let mut prev = u32::MAX;
-        for (i, &word) in used.iter().enumerate() {
-            if i > 0 && word == prev {
-                continue;
-            }
-            prev = word;
-            let bank = (word as usize) % banks;
-            counts[bank] += 1;
-            let c = usize::from(counts[bank]);
-            if c > worst {
-                worst = c;
-            }
-        }
-        if worst > max_way {
-            max_way = worst;
-        }
-        if worst > 1 {
-            conflicted_phases += 1;
-        }
-    }
-    (max_way, conflicted_phases)
-}
-
 /// Statically analyzes Wave64 LDS bank conflicts across AMDGCN assembly text.
 pub fn analyze_asm_lds_conflicts(
     asm_text: &str,
@@ -681,26 +642,25 @@ pub(crate) fn analyze_flow_lds_conflicts_with_ops(
         };
 
         report.analyzed_ds_ops += 1;
-        let (op_max_way, op_conflicted) = if spec.dual {
-            let off0 = mod_int(ins, "offset0").wrapping_mul(spec.stride_bytes);
-            let off1 = mod_int(ins, "offset1").wrapping_mul(spec.stride_bytes);
-            let mut a0 = [0u32; 64];
-            let mut a1 = [0u32; 64];
-            for lane in 0..64 {
-                a0[lane] = base_offsets[lane].wrapping_add(off0);
-                a1[lane] = base_offsets[lane].wrapping_add(off1);
-            }
-            let (w0, c0) = eval_phase_conflicts(&a0, spec.width_dwords, banks);
-            let (w1, c1) = eval_phase_conflicts(&a1, spec.width_dwords, banks);
-            (w0.max(w1), c0 + c1)
+        let geometry = mica_isa::lds::LdsGeometry::new(banks, &ins.mnemonic, spec.width_dwords);
+        let mut op_max_way = 0;
+        let mut op_conflicted = 0;
+        let offsets = if spec.dual {
+            [
+                Some(mod_int(ins, "offset0").wrapping_mul(spec.stride_bytes)),
+                Some(mod_int(ins, "offset1").wrapping_mul(spec.stride_bytes)),
+            ]
         } else {
-            let off = mod_int(ins, "offset");
-            let mut addrs = [0u32; 64];
-            for lane in 0..64 {
-                addrs[lane] = base_offsets[lane].wrapping_add(off);
-            }
-            eval_phase_conflicts(&addrs, spec.width_dwords, banks)
+            [Some(mod_int(ins, "offset")), None]
         };
+        for offset in offsets.into_iter().flatten() {
+            let addrs = base_offsets.map(|addr| addr.wrapping_add(offset));
+            for way in geometry.phases(&addrs, u64::MAX) {
+                op_max_way = op_max_way.max(way);
+                op_conflicted += usize::from(way > 1);
+                report.excess_cycles += way.saturating_sub(1);
+            }
+        }
 
         if op_max_way > report.max_way_conflict {
             report.max_way_conflict = op_max_way;
@@ -721,6 +681,26 @@ pub(crate) fn analyze_flow_lds_conflicts_with_ops(
 mod tests {
     use super::*;
     use crate::flow::flow;
+
+    #[test]
+    fn narrow_stores_and_independent_dual_offsets() {
+        let asm = "v_lshlrev_b32 v1, 7, v0\nds_write_b32 v1, v2\ns_endpgm";
+        let r = analyze_asm_lds_conflicts(asm, Target::Gfx950).unwrap();
+        assert_eq!(
+            (
+                r.total_conflicted_phases,
+                r.max_way_conflict,
+                r.excess_cycles
+            ),
+            (2, 32, 62)
+        );
+        let dual =
+            "v_lshlrev_b32 v1, 2, v0\nds_read2_b32 v[2:3], v1 offset0:0 offset1:32\ns_endpgm";
+        for target in [Target::Gfx942, Target::Gfx950] {
+            let r = analyze_asm_lds_conflicts(dual, target).unwrap();
+            assert_eq!((r.conflict_free_ops, r.excess_cycles), (1, 0));
+        }
+    }
 
     #[test]
     fn distinguishes_swizzled_vs_unswizzled_ds_read_b64() {

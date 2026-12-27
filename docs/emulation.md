@@ -117,8 +117,8 @@ uv run python -m tools.trace_view --pipeline orig.co opt.co -o pipeline.html
 Pass `trace=True` for wave 0 or `TraceConfig(group=(0, 0), wave=2, lane=9, limit=4096)` (CLI `--group X Y`, `--wave`, `--lane`, `--limit` in `1..100000`). Truncation still runs the entire grid.
 
 - `report["trace"]["events"]`: kernel-relative byte PCs, next PCs, decoded instructions, `EXEC`, `VCC`, `SCC`, outstanding VM ops, post-issue register changes, and global access buffer/offset/suppression status.
-- `report["lds"]`: aggregates all waves with per-PC counts. Issues cover DS read/write and direct VM-to-LDS transfers (lane shuffles excluded). Each phase holds up to 32 dwords (`gfx942`) or 64 dwords (`gfx950`), deduplicating identical addresses; `ways` histograms phase maxima.
-- Traced LDS events record byte addresses for all active lanes (null when masked), width, and phase maxima for comparison with `analyze_lds_banks`.
+- `report["lds"]` aggregates waves by PC. `banks` is the physical count. Each event records `effective_banks`, `baseline_cycles`, `phase_ways` and lane byte addresses (null when masked). Dual requests include `second_offsets`.
+- `ways` counts active phases by one plus the cycles above baseline. `excess_cycles` sums those extra cycles. Inactive phases appear as zero in traces and are omitted from the histogram.
 
 On a ROCm host with PyTorch ROCm installed:
 
@@ -127,6 +127,41 @@ python -m tools.run_emu_diff --hardware --target gfx942 -o gpu.json
 ```
 
 This checks device 0 architecture, launches the identical native image and input bytes, and compares GPU output against CPU results. Exits nonzero on mismatches, guard modifications, or missing hardware. CPU-only runs mark hardware `NOT_RUN`.
+
+### LDS instruction model
+
+Use `analyze_lds_instruction` with final byte addresses in lane order. Missing trailing lanes are inactive. The generic `analyze_lds_banks` layout helper and its Lean bridge use contiguous phases with caller-selected geometry.
+
+```python
+from mica import analyze_lds_instruction
+
+report = analyze_lds_instruction("ds_write_b32", [16*i for i in range(16)], target="gfx950")
+assert report.banks == 32 and report.phase_details == (2, 0)
+assert report.excess_cycles == 1
+```
+
+| Request | gfx942 | gfx950 |
+| --- | --- | --- |
+| B8, B16, B32 | 32 banks, 32 lanes | 32 banks, 32 lanes |
+| B64 read | 32 banks, 16 lanes | 64 banks, 32 lanes |
+| B96 read | 32 banks, 8 lanes | 64 banks, 32 lanes, two baseline cycles |
+| B128 read | 32 banks, 8 lanes paired by quad XOR 5 | 64 banks, 16 lanes grouped by quad parity |
+| B64, B96, B128 write | 32 banks, 16/8/8 lanes | 32 banks, 16/8/8 lanes |
+
+Both targets model read2/write2 as two separate 32-bank requests. Equal dwords count once per phase, including stores. This says nothing about race freedom. Static assembly estimates assume full EXEC. The emulator uses actual masks and retains a contiguous estimate for DMA and atomics.
+
+Run `uv run --no-sync pytest tests/test_lds_model.py` offline to replay 17 MI300X and 21 MI350X [public counter records](https://github.com/djsaunde/tilecert/tree/6dfdb31d568b67de2cd09431b9422f47329ce31d/tests/gpu_validation). The JSON fixture stores addresses, masks and measured `SQ_LDS_BANK_CONFLICT` values. Repeated MI350X records count once.
+
+Optionally compare these 38 requests and 4,096 generated cases with the compiled [Lean model](https://github.com/djsaunde/tilecert/blob/6dfdb31d568b67de2cd09431b9422f47329ce31d/TileCert/Hardware/AmdLdsModel.lean). The tool compares conflict freedom, maximum ways and excess cycles in memory. Agreement on generated cases does not establish hardware behavior.
+
+```sh
+git clone https://github.com/djsaunde/tilecert.git target/tilecert
+git -C target/tilecert checkout --detach 6dfdb31d568b67de2cd09431b9422f47329ce31d
+(cd target/tilecert && lake build tilecert-oracle)
+uv run --no-sync python -m tools.check_tilecert_lds target/tilecert
+```
+
+Only use a trusted checkout. The tool runs the upstream address generator and the compiled oracle. Pass `--refresh` to regenerate the counter JSON.
 
 ## External Code-Object Compatibility
 

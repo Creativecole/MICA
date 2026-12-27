@@ -10,6 +10,7 @@ from mica.binary import benchmark_binary, verify_equivalence
 from mica.compiler import CompileError, CompiledKernel, compile
 from mica.dsl import Args, Builder, KernelDef, LaneCond, LdsRegion, LoopHandle, ScalarCond, Val, cdiv
 from mica.layout import BankConflictReport, Layout, Swizzle, SwizzledLayout, analyze_lds_banks
+from mica.lds import LdsInstructionReport, analyze_lds_instruction
 from mica.ops import O, OpCall
 from mica.primitives import (
     AddrExpr,
@@ -93,6 +94,7 @@ __all__ = [
     "AddrExpr",
     "Args",
     "BankConflictReport",
+    "LdsInstructionReport",
     "BufferView",
     "Builder",
     "CompileError",
@@ -151,6 +153,7 @@ __all__ = [
     "SwizzledLayout",
     "Val",
     "analyze_lds_banks",
+    "analyze_lds_instruction",
     "audit_asm",
     "audit_code_object",
     "audit_path",

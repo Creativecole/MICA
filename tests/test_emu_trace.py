@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from kernels.vadd import build_vadd
-from mica import analyze_lds_banks, compile
+from mica import analyze_lds_banks, analyze_lds_instruction, compile
 from mica.emu import TraceConfig
 from tools import run_emu_diff as diff
 
@@ -29,6 +29,7 @@ def test_dynamic_addresses_match_layout_model(name, target, banks, v2_ways):
     lds = report["lds"]
     assert lds["banks"] == banks
     assert sum(s["issues"] for s in lds["by_pc"].values()) == lds["issues"]
+    assert lds["excess_cycles"] == sum((int(w) - 1) * n for w, n in lds["ways"].items())
     assert sum(lds["ways"].values()) == lds["phases"]
     assert lds["phases"] - lds["ways"].get("1", 0) == lds["conflicted_phases"]
     expected = {"vadd": 0, "decode_gemv": 1, "gemm_v2": v2_ways, "gemm_v2_fp16": v2_ways,
@@ -38,8 +39,15 @@ def test_dynamic_addresses_match_layout_model(name, target, banks, v2_ways):
     assert len(accesses) * report["waves"] == lds["issues"]
     for e in accesses:
         a = e["lds"]
-        ref = analyze_lds_banks(a["byte_offsets"], banks=banks, phase_lanes=banks,
-                                access_bytes=a["access_bytes"])
+        op = e["instruction"].split()[0]
+        if op.startswith("ds_"):
+            ref = analyze_lds_instruction(op, a["byte_offsets"], target=target,
+                                          second_offsets=a.get("second_offsets"))
+            assert ref.baseline_cycles == a["baseline_cycles"]
+        else:
+            ref = analyze_lds_banks(a["byte_offsets"], banks=banks, phase_lanes=banks,
+                                    access_bytes=a["access_bytes"])
+        assert ref.banks == a["effective_banks"]
         assert list(ref.phase_details) == a["phase_ways"]
         assert ref.max_way_conflict <= lds["by_pc"][str(e["pc"])]["max_way_conflict"]
 

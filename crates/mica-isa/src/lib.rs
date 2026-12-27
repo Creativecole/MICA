@@ -4,6 +4,7 @@
 pub mod asm;
 pub mod encoding;
 pub mod facts;
+pub mod lds;
 pub mod op;
 pub(crate) mod table;
 pub mod table_decoder;

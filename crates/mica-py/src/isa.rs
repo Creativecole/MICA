@@ -5,6 +5,18 @@ use pyo3::prelude::*;
 use crate::{parse_target, to_json, to_py_err};
 
 #[pyfunction]
+fn analyze_lds_json(
+    target: &str,
+    op: &str,
+    offsets: Vec<Option<u32>>,
+    second: Option<Vec<Option<u32>>>,
+) -> PyResult<String> {
+    let analysis = mica_isa::lds::analyze(parse_target(target)?, op, &offsets, second.as_deref())
+        .map_err(to_py_err)?;
+    to_json(&analysis)
+}
+
+#[pyfunction]
 fn target_spec_json(target: &str) -> PyResult<String> {
     let t = parse_target(target)?;
     to_json(&t.spec())
@@ -37,6 +49,7 @@ fn decode_machine_bytes(bytes: &[u8], target: &str) -> PyResult<Vec<(usize, usiz
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(analyze_lds_json, m)?)?;
     m.add_function(wrap_pyfunction!(target_spec_json, m)?)?;
     m.add_function(wrap_pyfunction!(residency_json, m)?)?;
     m.add_function(wrap_pyfunction!(decode_machine_bytes, m)?)?;

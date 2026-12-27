@@ -191,6 +191,7 @@
     "crates/mica-isa/src/asm.rs": "verifier",
     "crates/mica-isa/src/encoding.rs": "verifier",
     "crates/mica-isa/src/facts.rs": "verifier",
+    "crates/mica-isa/src/lds.rs": "verifier",
     "crates/mica-isa/src/lib.rs": "verifier",
     "crates/mica-isa/src/op.rs": "verifier",
     "crates/mica-isa/src/table.rs": "verifier",

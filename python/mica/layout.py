@@ -2,8 +2,8 @@
 
 Provides CuTe-inspired coordinate-to-offset composition without opaque code generation:
 every offset expression is evaluated statically in Python before emitting explicit CDNA
-instructions, and `analyze_lds_banks` proves whether a 64-lane wavefront access pattern
-is bank-conflict-free across CDNA 3 (32 banks) or CDNA 4 (64 banks).
+instructions. Use `analyze_lds_banks` for contiguous phases and
+`mica.analyze_lds_instruction` for target-specific DS arbitration.
 """
 
 from __future__ import annotations
@@ -271,12 +271,11 @@ def analyze_lds_banks(
     access_bytes: int = 4,
     phase_lanes: int = 32,
 ) -> BankConflictReport:
-    """Statically checks LDS bank conflicts for a 64-lane CDNA wavefront access pattern.
+    """Check a layout using contiguous groups of lanes and a fixed bank count.
 
-    On CDNA 3 (`gfx942`), 32 banks of 4 bytes each serve 32 lanes per phase (two phases for
-    wave64, with 16 lanes/phase for `ds_read_b64` and 8 lanes/phase for `ds_read_b128`).
-    Multiple lanes hitting the exact same 32-bit dword address broadcast without conflict;
-    lanes hitting *distinct* dwords in the same bank cause an N-way bank conflict.
+    Each phase contains phase_lanes divided by the number of dwords per lane.
+    Count distinct dwords per bank. For noncontiguous B128 read groups, masked
+    EXEC or dual requests use `mica.analyze_lds_instruction`.
     """
     offs = list(byte_offsets)
     if banks <= 0:
