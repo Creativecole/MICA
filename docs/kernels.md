@@ -15,7 +15,7 @@ kernel.save_co("vadd.co")
 print(kernel.audit()["findings"])
 ```
 
-- `emit_co()` uses the native table-driven Rust encoder and ELF64 writer across all 20 CDNA 3/4 encoding families (no external `llvm-mc` or `ld.lld` required).
+- `emit_co()` uses the native table-driven Rust encoder and `ET_DYN` ELF64 writer across all 20 CDNA 3/4 encoding families (emitting `.dynsym`, `.dynstr`, `.hash`, `.dynamic`, and AMDHSA note/descriptor sections without external `llvm-mc` or `ld.lld`).
 - `HipModule.from_compiled(kernel)` now loads the output of `emit_co()` by default. To keep the previous behavior, use `HipModule.from_compiled(kernel, native=False)`. This calls `emit_llvm()` to assemble and link with external LLVM tools. Both paths require the HIP runtime to load the image.
 - Use the argument specs from `KernelDef.build_ir()["args"]` with `pack_kernargs`. Scalar specs require their declared `dtype`; integer arguments reject floats and out-of-range values. Synchronize outstanding work before closing a `HipModule` or leaving its context manager.
 
@@ -191,7 +191,7 @@ uv run mica path/to/directory --strict
 uv run mica path/to/flydsl --scan-flydsl
 ```
 
-Also runnable as `python -m mica.audit`. For uncompressed Clang offload bundles, `--target` selects the first matching architecture (feature suffixes ignored). Directory scans cover `.co`, `.s`, and `.asm`. `--scan-flydsl` extracts inline assembly from Python and JSON statically (cannot resolve arbitrary dynamic strings).
+Also runnable as `python -m mica.audit`. For uncompressed Clang offload bundles, `--target` selects the first matching architecture (feature suffixes ignored); single-target bundles auto-select their architecture when `--target` is omitted. Directory scans cover `.co`, `.s`, and `.asm`. `--scan-flydsl` extracts inline assembly from Python and JSON statically (cannot resolve arbitrary dynamic strings).
 
 | Mode | Exit behavior |
 | --- | --- |

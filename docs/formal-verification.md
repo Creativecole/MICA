@@ -98,10 +98,10 @@ For every virtual value `v` with `(file, dwords, align, pinned, entry_live)` and
 
 - Half-open physical range: `Range(v) = [A(v), A(v) + v.dwords)`.
 - Completeness & bounds: `v.dwords > 0`, `A(v) + v.dwords <= limit(target, v.file)`, unified `round_up(vgprs, 4) + agprs <= 512`.
-- Alignment & pinning: `A(v) % max(1, v.align) == 0`; if `v.pinned = Some(p)` then `A(v) = p`.
-- Non-interference: for every reachable or declared CFG node `i`, any two distinct same-file values `a != b` that are simultaneously in `live_in[i]`, simultaneously in `live_out[i]`, simultaneously in `defs[i]`, or satisfy `a ∈ defs[i] ∧ b ∈ live_out[i]`, or where `a` is written while `b` has an in-flight unwaited async load, must satisfy `Range(a) ∩ Range(b) = ∅`.
-- Explicit physical register disjointness: any `Operand::Phys` at instruction `i` must be disjoint from `Range(v)` for all same-file `v ∈ live_in[i] ∪ live_out[i] ∪ defs[i]`.
-- Rewrite preservation: every virtual instruction rewrites 1-to-1 (or up to hazard `s_nop` insertions when validating post-hazard IR) to physical IR with exact operand mapping and no remaining virtual operands.
+- Alignment & pinning: `A(v) % max(v.align, hw_align(v.file, v.dwords)) == 0` (`S` pairs even, `S` 3+/4+ quad-aligned, `V`/`A` multi-dword even); if `v.pinned = Some(p)` then `A(v) = p`.
+- Non-interference & matrix operands: for every reachable or declared CFG node `i`, any two distinct same-file values `a != b` that are simultaneously in `live_in[i]`, simultaneously in `live_out[i]`, simultaneously in `defs[i]`, or satisfy `a ∈ defs[i] ∧ b ∈ live_out[i]`, or where `a` is written while `b` has an in-flight unwaited async load (including `glc`/`sc0` returning atomics, `s_sendmsg`, unordered `FLAT` apertures, and non-returning stores), must satisfy `Range(a) ∩ Range(b) = ∅`. Matrix destinations must be disjoint from all non-accumulator inputs and cannot partially overlap accumulator `C`.
+- Explicit physical register disjointness: any `Operand::Phys` at instruction `i` (or in flight on an async queue) must be disjoint from `Range(v)` for all same-file `v ∈ live_in[i] ∪ live_out[i] ∪ defs[i]`.
+- Rewrite preservation: every virtual instruction rewrites 1-to-1 (or up to hazard `s_nop` insertions, including label transfer onto the leading `s_nop`, when validating post-hazard IR) to physical IR with exact operand mapping and no remaining virtual operands.
 - Resource consistency: reported `allocated_dwords` and `peak_live_dwords` match independently recomputed maxima.
 
 ## Proof Obligations
