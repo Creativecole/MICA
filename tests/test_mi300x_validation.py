@@ -166,7 +166,8 @@ def test_linear_gate_keeps_ratio_strict_on_shared_runners(monkeypatch):
 
 
 @pytest.mark.parametrize("value", [None, 0, float("nan"), 1e6])
-def test_packed_decode_gate_requires_valid_sample(monkeypatch, value):
+@pytest.mark.parametrize("key", ["decode_bf16x2_ms", "buffer_32mib_ms", "dispatch_cold_ms", "dispatch_warm_ms"])
+def test_cpu_gate_requires_valid_sample(monkeypatch, value, key):
     import tomllib
     from tools import bench_cpu
 
@@ -175,7 +176,7 @@ def test_packed_decode_gate_requires_valid_sample(monkeypatch, value):
     monkeypatch.setattr(bench_cpu, "benchmark", lambda *_: {"median_ms": metrics})
     assert bench_cpu.main(["--check"]) == 0
     if value is None:
-        del metrics["decode_bf16x2_ms"]
+        del metrics[key]
     else:
-        metrics["decode_bf16x2_ms"] = value
+        metrics[key] = value
     assert bench_cpu.main(["--check", "--ci"]) == 1

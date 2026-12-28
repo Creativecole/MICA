@@ -13,6 +13,7 @@ import numpy as np
 
 from kernels.vadd import build_vadd
 from mica import compile
+from mica.autotune import build_gemm_dispatch_table, clear_gemm_profile_cache
 from mica.emu import emulate_co
 from tools.bench_compile import BUDGETS_PATH
 from tools.bench_rewrite import measure
@@ -33,6 +34,23 @@ def _time_launch(kernel, grid, args, expected, samples):
     return statistics.median(times[1:]), image
 
 
+def _time_dispatch(target, samples):
+    shapes = [(m, 4096, k) for m in (32, 64, 128, 512) for k in (256, 4096, 8192)]
+    cold, warm = [], []
+    for _ in range(samples):
+        clear_gemm_profile_cache()
+        start = time.perf_counter_ns()
+        first = build_gemm_dispatch_table(shapes, target=target)
+        middle = time.perf_counter_ns()
+        replay = build_gemm_dispatch_table(shapes, target=target)
+        end = time.perf_counter_ns()
+        if first != replay or len(first["shapes"]) != len(shapes):
+            raise RuntimeError("inconsistent or incomplete dispatch table")
+        cold.append((middle - start) / 1e6)
+        warm.append((end - middle) / 1e6)
+    return statistics.median(cold), statistics.median(warm)
+
+
 def benchmark(target, samples):
     times = {}
     vadd = compile(build_vadd(target=target))
@@ -42,6 +60,13 @@ def benchmark(target, samples):
         y = np.ones_like(x)
         args = (x, y, np.full(n + GUARD, -99999, dtype="f"), n)
         times[f"vadd_{groups}_ms"], _ = _time_launch(vadd, (groups, 1, 1), args, x + y, samples)
+    # Fix execution at one group to isolate 32 MiB of host buffer transfers.
+    x, y = np.ones(1 << 22, dtype="f"), np.ones(1 << 22, dtype="f")
+    args = (x, y, np.full(256 + GUARD, -99999, dtype="f"), 256)
+    times["buffer_32mib_ms"], _ = _time_launch(
+        vadd, (1, 1, 1), args, x[:256] + y[:256], samples
+    )
+    del x, y, args
     decode = make_case("decode_gemv_bf16x2", target, 7)
     times["decode_bf16x2_ms"], _ = _time_launch(
         compile(decode.kernel), decode.grid, (*decode.inputs, decode.output(), *decode.scalars),
@@ -57,6 +82,7 @@ def benchmark(target, samples):
     row = measure(image, samples)
     times["rewrite_ms"] = row["optimize_ms"]
     times["verify_ms"] = row["verify_ms"]
+    times["dispatch_cold_ms"], times["dispatch_warm_ms"] = _time_dispatch(target, samples)
     return dict(target=target, samples=samples, median_ms=times,
                 process_peak_before_rewrite_mib=peak / (2**20 if sys.platform == "darwin" else 1024),
                 hazard_slots_filled=row["stats"]["hazard_slots_filled"])

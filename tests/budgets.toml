@@ -40,6 +40,9 @@ gemm_v3_ms = 25.0
 rewrite_ms = 500.0
 verify_ms = 40.0
 decode_bf16x2_ms = 3.0
+buffer_32mib_ms = 60.0
+dispatch_cold_ms = 1800.0
+dispatch_warm_ms = 10.0
 
 [linear_slo]
 # Warm CPU tuning, one packed decode and one Split-K candidate.
