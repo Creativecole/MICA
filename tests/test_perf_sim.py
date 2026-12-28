@@ -353,3 +353,38 @@ def test_lds_severity_reaches_scoreboard(target):
         assert sum(row["lds_conflict_cycles"] for row in trace["issues"]) == expected
         cycles.append(trace["summary"]["total_cycles"])
     assert cycles[0] < cycles[1] < cycles[2]
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_execution_limit_cannot_masquerade_as_complete(target):
+    from kernels.decode_gemv import build_decode_gemv
+    from mica import BinaryProfile, simulate_perf_timeline
+
+    image = mica_compile(build_decode_gemv(target=target)).emit_co()
+    profile = BinaryProfile(image)
+    result = profile.simulate(loop_iters=8192, waves=1)
+    assert result["completed"] is False and result["stop_reason"] == "step_limit"
+    assert result["steps_per_wave"] == [200_000]
+    timeline = profile.timeline(loop_iters=8192, waves=1, max_events=4)
+    assert timeline["truncated"] and timeline["summary"] == result
+    with pytest.raises(ValueError, match="incomplete.*step_limit"):
+        benchmark_binary(image, image, include_timeline=True, timeline_loop_iters=8192, timeline_max_events=1)
+    for run in (simulate_perf, simulate_perf_timeline):
+        with pytest.raises(ValueError, match="loop_iters"):
+            run(image, loop_iters=0)
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_profile_is_reusable_without_leaking_wave_state(target):
+    from mica import BinaryProfile, analyze_binary
+
+    image = mica_compile(build_gemm_v2_lds_mfma(target=target)).emit_co()
+    profile = BinaryProfile(image)
+    profile.analyze()["metrics"]["pressure"].clear()
+    assert profile.analyze() == analyze_binary(image)
+    for loops, waves in [(1, 2), (8, None), (2, 1), (1, 2)]:
+        opts = dict(loop_iters=loops, waves=waves)
+        report = profile.simulate(**opts)
+        assert report["completed"] and report["stop_reason"] == "completed"
+        assert sum(report["steps_per_wave"]) == report["issued_instructions"]
+        assert report == simulate_perf(image, **opts) == profile.timeline(max_events=1, **opts)["summary"]

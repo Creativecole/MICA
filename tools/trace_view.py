@@ -16,18 +16,17 @@ def build_pipeline_capture(
     loop_iters: int | None = None,
     waves: int | None = None,
     max_events: int = 4000,
+    target: str | None = None,
+    symbol: str | None = None,
 ) -> dict[str, Any]:
     """Simulate one binary (or before/after rewrite pair) into a trace_view pipeline capture."""
     from mica.roundtrip import DEFAULT_PERF_LOOP_ITERS, simulate_perf_timeline
 
     if loop_iters is None:
         loop_iters = DEFAULT_PERF_LOOP_ITERS
-    before = simulate_perf_timeline(before_co, loop_iters=loop_iters, waves=waves, max_events=max_events)
-    after = (
-        simulate_perf_timeline(after_co, loop_iters=loop_iters, waves=waves, max_events=max_events)
-        if after_co is not None
-        else None
-    )
+    opts = dict(loop_iters=loop_iters, waves=waves, max_events=max_events, target=target, symbol=symbol)
+    before = simulate_perf_timeline(before_co, **opts)
+    after = simulate_perf_timeline(after_co, **opts) if after_co is not None else None
     return {
         "kind": "pipeline",
         "kernel": label,
@@ -53,6 +52,8 @@ def render_pipeline(
     loop_iters: int | None = None,
     waves: int | None = None,
     max_events: int = 4000,
+    target: str | None = None,
+    symbol: str | None = None,
 ) -> str:
     """Simulate and render a standalone pipeline bubble comparison HTML page."""
     cap = build_pipeline_capture(
@@ -62,6 +63,8 @@ def render_pipeline(
         loop_iters=loop_iters,
         waves=waves,
         max_events=max_events,
+        target=target,
+        symbol=symbol,
     )
     return render_captures([cap])
 
@@ -82,7 +85,7 @@ def render(paths: list[Path]) -> str:
             captures.append(
                 {
                     "kind": "pipeline",
-                    "kernel": path.stem,
+                    "kernel": doc.get("symbol", path.stem),
                     "target": doc.get("target", tl["before"]["summary"]["target"]),
                     "pipeline": {"before": tl["before"], "after": tl.get("after")},
                 }
@@ -112,6 +115,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Simulate 1 or 2 AMDGPU .co binaries (before [after]) into a pipeline bubble view",
     )
     parser.add_argument("--label", default=None, help="Capture label in --pipeline mode")
+    parser.add_argument("--target", choices=("gfx942", "gfx950"))
+    parser.add_argument("--symbol", help="Select a kernel from a linked image or bundle")
     parser.add_argument("--loop-iters", type=int)
     parser.add_argument("--waves", type=int, default=None)
     parser.add_argument("--max-events", type=int, default=4000)
@@ -123,7 +128,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--pipeline accepts 1 (.co) or 2 (before.co after.co) files")
         before_bytes = args.pipeline[0].read_bytes()
         after_bytes = args.pipeline[1].read_bytes() if len(args.pipeline) == 2 else None
-        label = args.label or (
+        label = args.label or args.symbol or (
             f"{args.pipeline[0].stem} vs {args.pipeline[1].stem}" if after_bytes else args.pipeline[0].stem
         )
         html = render_pipeline(
@@ -133,6 +138,8 @@ def main(argv: list[str] | None = None) -> int:
             loop_iters=args.loop_iters,
             waves=args.waves,
             max_events=args.max_events,
+            target=args.target,
+            symbol=args.symbol,
         )
     else:
         if not args.reports:

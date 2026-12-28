@@ -172,16 +172,43 @@ def _optimize_verified(image: bytes, *, waits_only: bool):
     return result, json.loads(equivalence)
 
 
-def analyze_binary(image: bytes) -> dict:
-    """Return static instruction mix, stall-cycle proxy, register pressure, and occupancy."""
-    return json.loads(_native.analyze_binary(bytes(image)))
+class BinaryProfile:
+    """Reuse verified code, CFG, register pressure and LDS analysis for one kernel."""
+
+    def __init__(self, image: bytes, *, target: str | None = None, symbol: str | None = None):
+        self._handle = _native.prepare_binary(bytes(image), target, symbol)
+
+    def analyze(self) -> dict:
+        """Return a fresh copy of the selected kernel's static metrics."""
+        return json.loads(self._handle.analysis_json())
+
+    def simulate(self, *, loop_iters: int = DEFAULT_PERF_LOOP_ITERS, waves: int | None = None) -> dict:
+        """Run a fresh scoreboard. Check completed before comparing cycle counts."""
+        return json.loads(self._handle.simulate_json(loop_iters, waves))
+
+    def timeline(self, *, loop_iters: int = DEFAULT_PERF_LOOP_ITERS,
+                 waves: int | None = None, max_events: int = 4000) -> dict:
+        """Record bounded events. The event cap is independent of summary.completed."""
+        return json.loads(self._handle.timeline_json(loop_iters, waves, max_events))
+
+
+def _require_complete(report: dict) -> dict:
+    if not report["completed"]:
+        raise ValueError(f"incomplete performance simulation ({report['stop_reason']})")
+    return report
+
+
+def analyze_binary(image: bytes, *, target: str | None = None, symbol: str | None = None) -> dict:
+    """Return static instruction mix, register pressure and occupancy for one kernel."""
+    return BinaryProfile(image, target=target, symbol=symbol).analyze()
 
 
 def simulate_perf(
-    image: bytes, *, loop_iters: int = DEFAULT_PERF_LOOP_ITERS, waves: int | None = None
+    image: bytes, *, loop_iters: int = DEFAULT_PERF_LOOP_ITERS, waves: int | None = None,
+    target: str | None = None, symbol: str | None = None,
 ) -> dict:
-    """Simulate uncalibrated multi-wavefront SIMD cycles and stall breakdown."""
-    return json.loads(_native.simulate_perf(bytes(image), loop_iters, waves))
+    """Simulate a single kernel with a positive loop bound. Partial runs set completed=False."""
+    return BinaryProfile(image, target=target, symbol=symbol).simulate(loop_iters=loop_iters, waves=waves)
 
 
 def simulate_perf_timeline(
@@ -190,6 +217,10 @@ def simulate_perf_timeline(
     loop_iters: int = DEFAULT_PERF_LOOP_ITERS,
     waves: int | None = None,
     max_events: int = 4000,
+    target: str | None = None,
+    symbol: str | None = None,
 ) -> dict:
-    """Simulate multi-wavefront SIMD cycles with bounded per-instruction issue/stall timeline."""
-    return json.loads(_native.simulate_perf_timeline(bytes(image), loop_iters, waves, max_events))
+    """Record one kernel's events. Check summary.completed independently of truncated."""
+    return BinaryProfile(image, target=target, symbol=symbol).timeline(
+        loop_iters=loop_iters, waves=waves, max_events=max_events,
+    )

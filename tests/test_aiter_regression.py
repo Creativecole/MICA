@@ -239,7 +239,7 @@ def test_aiter_topk_per_row_strict_rewrite_and_equivalence():
     from mica import optimize_binary, verify_equivalence
 
     for rel, min_nops in [
-        ("hsa/gfx942/topk_per_row_decode/asm_top_k_per_row_decode.co", 0),
+        ("hsa/gfx942/topk_per_row_decode/asm_top_k_per_row_decode.co", 100),
         ("hsa/gfx942/topk_per_row_prefill/asm_top_k_per_row_prefill.co", 100),
     ]:
         raw = (cache_dir / rel).read_bytes()
@@ -264,3 +264,19 @@ def test_small_kernel_fast_paths_preserve_rewrite_opportunities(path, metric):
     assert getattr(result, metric) > 0
     assert result.rebuilt != image
     assert verify_equivalence(image, result.rebuilt)["verified"]
+
+
+def test_nested_mla_uses_complete_scoreboard_runs():
+    from mica import benchmark_binary, optimize_binary, simulate_perf
+
+    cache, online = _require_aiter_source()
+    path = "hsa/gfx950/mla_opus/opus_mla_decode_a16w16_16mx4_64nx1.co"
+    image = run_aiter_kernels._load_image(path, cache_dir=cache, download=online)
+    opt = optimize_binary(image)
+    assert opt.scheduled_ops_moved > 0
+    report = benchmark_binary(image, opt.rebuilt, timeline_loop_iters=2)
+    before, after = (report["perf_sim"][side] for side in ("before", "after"))
+    assert before["completed"] and after["completed"]
+    assert min(before["steps_per_wave"]) > 6_000
+    assert after["total_cycles"] < before["total_cycles"]
+    assert simulate_perf(image, loop_iters=8)["stop_reason"] == "step_limit"

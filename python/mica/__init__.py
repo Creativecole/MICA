@@ -39,6 +39,7 @@ from mica.primitives import (
     xcd_swizzle_coords,
 )
 from mica.roundtrip import (
+    BinaryProfile,
     BinaryOptResult,
     RoundtripResult,
     WaitOptResult,
@@ -139,6 +140,7 @@ __all__ = [
     "instruction_coverage",
     "compact_waits",
     "BinaryOptResult",
+    "BinaryProfile",
     "analyze_binary",
     "benchmark_binary",
     "verify_equivalence",

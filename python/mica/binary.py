@@ -13,10 +13,9 @@ from mica import _native
 from mica.emu import _prepare_launch
 from mica.roundtrip import (
     DEFAULT_PERF_LOOP_ITERS,
-    analyze_binary,
+    BinaryProfile,
     _optimize_verified,
-    simulate_perf,
-    simulate_perf_timeline,
+    _require_complete,
 )
 
 
@@ -52,6 +51,8 @@ def verify_equivalence(
     _add_evidence(report, orig_bytes, cand_bytes)
     checks = report["checks"]
     if case is not None:
+        if report["kernels_checked"] != 1:
+            raise ValueError("named replay requires a single kernel image")
         if emulate is not None:
             raise ValueError("supply either case or emulate")
         _ensure_repo_root()
@@ -158,6 +159,8 @@ def benchmark_binary(
     include_timeline: bool = False,
     timeline_loop_iters: int = DEFAULT_PERF_LOOP_ITERS,
     timeline_max_events: int = 4000,
+    target: str | None = None,
+    symbol: str | None = None,
 ) -> dict[str, Any]:
     """Compare static metrics, optional CPU replay counts, and optional GPU timing."""
     orig_bytes = bytes(original)
@@ -165,8 +168,14 @@ def benchmark_binary(
     if case is not None and aiter_case is not None:
         raise ValueError("supply either case or aiter_case")
     equiv = verify_equivalence(orig_bytes, cand_bytes, case=case, seed=seed)
-    before = analyze_binary(orig_bytes)
-    after = analyze_binary(cand_bytes)
+    if aiter_case and equiv["kernels_checked"] != 1:
+        raise ValueError("AITER replay requires a single kernel image")
+    profiles = {
+        side: BinaryProfile(image, target=target, symbol=symbol)
+        for side, image in (("before", orig_bytes), ("after", cand_bytes))
+    }
+    before = profiles["before"].analyze()
+    after = profiles["after"].analyze()
     bm, am = before["metrics"], after["metrics"]
     bp, ap = bm["pressure"], am["pressure"]
 
@@ -195,17 +204,16 @@ def benchmark_binary(
     timeline = None
     if include_timeline:
         timeline = {
-            side: simulate_perf_timeline(
-                image, loop_iters=timeline_loop_iters, max_events=timeline_max_events
-            )
-            for side, image in (("before", orig_bytes), ("after", cand_bytes))
+            side: profile.timeline(loop_iters=timeline_loop_iters, max_events=timeline_max_events)
+            for side, profile in profiles.items()
         }
-        # The event cap limits recording only. Each summary covers the full simulation.
         perf_before = timeline["before"]["summary"]
         perf_after = timeline["after"]["summary"]
     else:
-        perf_before = simulate_perf(orig_bytes)
-        perf_after = simulate_perf(cand_bytes)
+        perf_before = profiles["before"].simulate(loop_iters=timeline_loop_iters)
+        perf_after = profiles["after"].simulate(loop_iters=timeline_loop_iters)
+    _require_complete(perf_before)
+    _require_complete(perf_after)
     bc, ac = perf_before["total_cycles"], perf_after["total_cycles"]
     perf_sim = {
         "calibrated_on_silicon": False,
@@ -220,6 +228,7 @@ def benchmark_binary(
     result: dict[str, Any] = {
         "verified": True,
         "target": before["target"],
+        "symbol": before["symbol"],
         "equivalence": equiv,
         "before": before,
         "after": after,
@@ -450,6 +459,10 @@ def _cmd_benchmark(argv: list[str]) -> int:
     parser.add_argument("--aiter-cache", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--gpu", action="store_true")
+    parser.add_argument("--target", choices=("gfx942", "gfx950"), help="Select an offload target")
+    parser.add_argument("--symbol", help="Select one kernel for static metrics and simulation")
+    parser.add_argument("--loop-iters", type=int, default=DEFAULT_PERF_LOOP_ITERS,
+                        help="Positive iteration bound per simulated loop backedge")
     parser.add_argument("--timeline-json", type=Path, default=None, help="Write issue/stall timeline JSON")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
@@ -463,6 +476,9 @@ def _cmd_benchmark(argv: list[str]) -> int:
             seed=args.seed,
             gpu=args.gpu,
             include_timeline=args.timeline_json is not None,
+            timeline_loop_iters=args.loop_iters,
+            target=args.target,
+            symbol=args.symbol,
         )
     except (OSError, ValueError, RuntimeError) as exc:
         if args.json:

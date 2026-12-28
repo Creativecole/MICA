@@ -139,3 +139,71 @@ def test_unsafe_layout_never_falls_back_to_whole_text(damage):
         optimize_binary(bytes(image))
     with pytest.raises(ValueError):
         verify_equivalence(bytes(image), bytes(image))
+
+
+def test_benchmark_analyzes_only_selected_kernel_and_verifies_both(tmp_path, capsys):
+    from mica import analyze_binary, simulate_perf
+    from mica.binary import benchmark_binary
+
+    image = bytearray(_linked(tmp_path, "gfx942"))
+    start = roundtrip_co(image).offset
+    # The first kernel has no wait. Only the second can improve.
+    image[start:start + 4] = image[start + 4:start + 8]
+    image = bytes(image)
+    rewritten = optimize_binary(image).rebuilt
+    for fn in (analyze_binary, simulate_perf):
+        with pytest.raises(ValueError, match="ambiguous"):
+            fn(image)
+    with pytest.raises(ValueError, match="no matching"):
+        analyze_binary(image, symbol="missing")
+    first = benchmark_binary(image, rewritten, symbol="first")
+    assert first["before"]["metrics"]["instructions"] == 3
+    assert first["before"] == first["after"]
+    left, right = tmp_path / "left.co", tmp_path / "right.co"
+    left.write_bytes(image)
+    right.write_bytes(rewritten)
+    assert main(["benchmark", str(left), str(right), "--symbol", "second", "--target", "gfx942",
+                 "--loop-iters", "2", "--json"]) == 0
+    second = json.loads(capsys.readouterr().out)
+    assert second["symbol"] == "second" and second["equivalence"]["kernels_checked"] == 2
+    assert second["before"]["metrics"]["instructions"] == 3
+    assert second["after"]["metrics"]["instructions"] == 2
+    for side, count in (("before", 3), ("after", 2)):
+        run = second["perf_sim"][side]
+        assert run["loop_iters"] == 2
+        assert run["issued_instructions"] == count * run["waves_per_simd"]
+    bad = bytearray(rewritten)
+    bad[start:start+4] = image[start+260:start+264]
+    with pytest.raises(ValueError, match="instruction mismatch"):
+        benchmark_binary(image, bytes(bad), symbol="second")
+
+
+def test_bundle_profile_requires_unique_target_and_symbol(tmp_path):
+    from mica import BinaryProfile, simulate_perf_timeline
+    from mica.binary import benchmark_binary
+
+    image = _bundle([(t.encode(), _linked(tmp_path, t)) for t in ("gfx942", "gfx950")])
+    result = optimize_binary(image)
+    for options in ({}, dict(target="gfx950"), dict(symbol="second")):
+        with pytest.raises(ValueError, match="ambiguous"):
+            BinaryProfile(image, **options)
+    opts = dict(target="gfx950", symbol="second")
+    report = benchmark_binary(image, result.rebuilt, **opts, include_timeline=True)
+    assert report["target"] == "gfx950" and report["symbol"] == "second"
+    assert report["equivalence"]["kernels_checked"] == 4
+    assert report["perf_timeline"]["before"] == simulate_perf_timeline(image, **opts)
+    with pytest.raises(ValueError, match="target mismatch"):
+        BinaryProfile(_image("gfx942"), target="gfx950")
+
+
+def test_trace_view_selects_one_bundle_kernel(tmp_path):
+    from tools import trace_view
+
+    path = tmp_path / "pair.bundle"
+    path.write_bytes(_bundle([(t.encode(), _linked(tmp_path, t)) for t in ("gfx942", "gfx950")]))
+    out = tmp_path / "trace.html"
+    assert trace_view.main(["--pipeline", str(path), "--target", "gfx942", "--symbol", "second",
+                            "-o", str(out)]) == 0
+    capture, = json.loads(out.read_text().split('id="data">')[1].split("</script>")[0])
+    assert capture["kernel"] == "second" and capture["target"] == "gfx942"
+    assert capture["pipeline"]["before"]["summary"]["completed"]

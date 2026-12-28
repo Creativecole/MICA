@@ -46,8 +46,25 @@ kernel stop the entire rewrite.
 Each kernel stays at its original offset. Shorter code receives trailing
 `s_code_end` words. Growth fails. The verifier compares every byte outside
 the kernel ranges, including host bundle members, metadata and padding.
-`analyze_binary` and `simulate_perf` operate on one selected text section.
-Use a standalone kernel for per-kernel estimates and execution.
+
+Select one kernel for performance estimates. For example, use
+`mica benchmark original.co scheduled.co --target gfx950 --symbol my_kernel --json`.
+The selectors also work with `tools.trace_view --pipeline`. Omit either
+selector when the remaining match is unique. An ambiguous selection fails.
+Equivalence still covers every kernel in both images. Named CPU replay
+requires a single kernel.
+
+Reuse a `BinaryProfile` to compare loop counts on the same verified slice.
+Each run starts with fresh wave state. The profile shares decoding, register
+pressure and LDS analysis across runs.
+
+```python
+from mica import BinaryProfile
+
+profile = BinaryProfile(image, target="gfx950", symbol="my_kernel")
+metrics = profile.analyze()["metrics"]
+runs = [profile.simulate(loop_iters=n) for n in (1, 2)]
+```
 
 ## Choosing a pass
 
@@ -117,7 +134,7 @@ input and `summary.aiter.dynamic` for instruction counts across all launches.
 The two renormalization settings of a top-k kernel count as two launches.
 
 The full-cache check returns 1 if any image is rejected and writes the
-reasons to `results`. The CPU baseline accepted 37 of 80 originals. The four
+reasons to `results`. The CPU baseline accepted 35 of 80 originals. The four
 successful optional repairs remain separate. `optimize_ms` and `verify_ms`
 are median host processing times. Use `--filter` to time a subset.
 
@@ -128,6 +145,15 @@ issue together. The clock includes the final issue. Every clock counts once
 as busy or stalled, and the stall reasons partition the stalled clocks.
 The scoreboard models VM and LGKM fields in combined and immediate waits.
 It has no separate export queue. Pipe occupancy can overlap across pipes.
+
+Use a positive `loop_iters`. Check `completed` before comparing cycles.
+The simulator stops when a wave needs more than 200,000 instructions
+(`stop_reason="step_limit"`) or the scheduler cannot advance
+(`"no_progress"`). `steps_per_wave` reports issued instructions for each wave.
+Benchmarking and tuning reject partial runs. For deeply nested loops,
+try `mica benchmark original.co scheduled.co --loop-iters 2`.
+A timeline's `truncated` flag
+only describes the event buffer. Check `summary.completed` separately.
 
 The model is uncalibrated. `mica benchmark --gpu --case ...` requires ROCm
 and a matching GPU. With `--aiter-case`, MICA replays the matching pinned

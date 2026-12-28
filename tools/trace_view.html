@@ -789,6 +789,8 @@ function showPipeline(cap) {
   if (activePipe.before.truncated || (activePipe.after && activePipe.after.truncated)) {
     chips.push(["TIMELINE CAPPED", "warn"]);
   }
+  const incomplete = b.completed === false || a?.completed === false;
+  if (incomplete) chips.push(["INCOMPLETE SIMULATION", "warn"]);
   setChips(chips);
 
   const kpis = [
@@ -802,7 +804,7 @@ function showPipeline(cap) {
   $("p-kpis").innerHTML = kpis.map(([lbl, bv, av, opt]) => {
     const primary = av !== null ? fmtNum(av, opt.dec) : fmtNum(bv, opt.dec);
     const baseline = av !== null ? `<span>from ${fmtNum(bv, opt.dec)}</span>` : "";
-    const badge = av !== null ? deltaPill(bv, av, opt) : "";
+    const badge = av !== null && !incomplete ? deltaPill(bv, av, opt) : "";
     return `<div class="kpi"><div class="lbl">${lbl}</div><div class="main">${primary}</div><div class="sub">${baseline}${badge}</div></div>`;
   }).join("");
 
@@ -904,7 +906,7 @@ function showPipeline(cap) {
     STALL_META.map(([,field,lbl,col]) => {
       const bv = b.stalls[field] || 0, av = a ? (a.stalls[field] || 0) : null;
       return `<tr><td><i class="swatch" style="background:${col}"></i>${lbl}</td><td>${fmtInt(bv)}</td>` +
-        (a ? `<td>${fmtInt(av)}</td><td>${deltaPill(bv, av, {dec:0, direction:"lower"})}</td>` : "") + `</tr>`;
+        (a ? `<td>${fmtInt(av)}</td><td>${incomplete ? "N/A" : deltaPill(bv, av, {dec:0, direction:"lower"})}</td>` : "") + `</tr>`;
     }).join("") + `</tbody>`;
   $("p-note").textContent = `Model note: ${b.model_note}. Absolute cycle counts are uncalibrated until measured on physical silicon.`;
 

@@ -143,33 +143,49 @@ fn optimize_binary<'py>(
     ))
 }
 
-#[pyfunction]
-fn analyze_binary(image: &[u8]) -> PyResult<String> {
-    let report = mica_codegen::roundtrip::analyze_binary(image).map_err(to_py_err)?;
-    to_json(&report)
+#[pyclass(frozen)]
+struct PyBinaryProfile {
+    inner: mica_codegen::roundtrip::PreparedBinary,
+}
+
+#[pymethods]
+impl PyBinaryProfile {
+    fn analysis_json(&self) -> PyResult<String> {
+        to_json(&self.inner.analysis())
+    }
+
+    #[pyo3(signature=(loop_iters, waves=None))]
+    fn simulate_json(&self, loop_iters: u32, waves: Option<u32>) -> PyResult<String> {
+        to_json(&self.inner.simulate(loop_iters, waves).map_err(to_py_err)?)
+    }
+
+    #[pyo3(signature=(loop_iters, waves, max_events))]
+    fn timeline_json(
+        &self,
+        loop_iters: u32,
+        waves: Option<u32>,
+        max_events: usize,
+    ) -> PyResult<String> {
+        to_json(
+            &self
+                .inner
+                .timeline(loop_iters, waves, max_events)
+                .map_err(to_py_err)?,
+        )
+    }
 }
 
 #[pyfunction]
-#[pyo3(signature=(image,loop_iters=8,waves=None))]
-fn simulate_perf(image: &[u8], loop_iters: u32, waves: Option<u32>) -> PyResult<String> {
-    let report = mica_codegen::roundtrip::simulate_binary_perf(image, loop_iters, waves)
-        .map_err(to_py_err)?;
-    to_json(&report)
-}
-
-#[pyfunction]
-#[pyo3(signature=(image,loop_iters=4,waves=None,max_events=4000))]
-fn simulate_perf_timeline(
+#[pyo3(signature=(image, target=None, symbol=None))]
+fn prepare_binary(
     image: &[u8],
-    loop_iters: u32,
-    waves: Option<u32>,
-    max_events: usize,
-) -> PyResult<String> {
-    let report = mica_codegen::roundtrip::simulate_binary_perf_timeline(
-        image, loop_iters, waves, max_events,
-    )
-    .map_err(to_py_err)?;
-    to_json(&report)
+    target: Option<&str>,
+    symbol: Option<&str>,
+) -> PyResult<PyBinaryProfile> {
+    let expected = target.map(crate::parse_target).transpose()?;
+    let inner =
+        mica_codegen::roundtrip::PreparedBinary::new(image, expected, symbol).map_err(to_py_err)?;
+    Ok(PyBinaryProfile { inner })
 }
 
 #[pyfunction]
@@ -221,9 +237,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(optimize_waits, m)?)?;
     m.add_function(wrap_pyfunction!(repair_waits, m)?)?;
     m.add_function(wrap_pyfunction!(optimize_binary, m)?)?;
-    m.add_function(wrap_pyfunction!(analyze_binary, m)?)?;
-    m.add_function(wrap_pyfunction!(simulate_perf, m)?)?;
-    m.add_function(wrap_pyfunction!(simulate_perf_timeline, m)?)?;
+    m.add_class::<PyBinaryProfile>()?;
+    m.add_function(wrap_pyfunction!(prepare_binary, m)?)?;
     m.add_function(wrap_pyfunction!(verify_binary_equivalence, m)?)?;
     m.add_function(wrap_pyfunction!(reencode_text, m)?)?;
     m.add_function(wrap_pyfunction!(roundtrip_co, m)?)?;

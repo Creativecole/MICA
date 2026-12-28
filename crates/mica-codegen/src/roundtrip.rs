@@ -5,6 +5,9 @@ use std::fmt::Write;
 use mica_isa::{table_decoder::decode_text_section, Target};
 
 use crate::elf::assemble_text_body_for_target;
+use mica_passes::rewrite::perf::{
+    CycleStallReport, CycleTimelineReport, PerfConfig, PreparedKernel,
+};
 
 /// A listing is returned only after re-parsing and re-encoding its instructions.
 pub struct VerifiedText {
@@ -388,109 +391,127 @@ fn rewrite_image(
 pub struct BinaryAnalysis {
     /// Target architecture name (`"gfx942"` or `"gfx950"`).
     pub target: &'static str,
-    /// Size of the `.text` section in bytes.
+    /// Selected function within the target member.
+    pub symbol: String,
+    /// Size of the selected function in bytes.
     pub text_bytes: usize,
     /// Static instruction mix, stall-cycle proxy, and register pressure metrics.
     pub metrics: mica_passes::rewrite::metrics::StaticMetrics,
 }
 
-/// Analyze static instruction mix, stall proxy, register pressure, and occupancy.
-pub fn analyze_binary(image: &[u8]) -> Result<BinaryAnalysis, String> {
-    let listing = roundtrip_co(image, None)?;
-    let mut metrics =
-        mica_passes::rewrite::metrics::analyze_asm_metrics(&listing.assembly, listing.target)?;
-    enrich_binary_pressure(image, &listing, &mut metrics.pressure);
-    Ok(BinaryAnalysis {
-        target: listing.target.name(),
-        text_bytes: listing.encoded.len(),
-        metrics,
-    })
+/// A verified kernel slice and its immutable analysis, independent of the rewrite verifier.
+pub struct PreparedBinary {
+    target: Target,
+    symbol: String,
+    text_bytes: usize,
+    kernel: PreparedKernel,
 }
 
-fn enrich_binary_pressure(
-    image: &[u8],
-    listing: &VerifiedText,
-    pressure: &mut mica_passes::rewrite::pressure::RegisterPressureReport,
-) {
-    if let Ok(co) = mica_audit::elf::read_code_object(image) {
-        if co.kernels.len() == 1 {
-            if let Some(desc) = &co.kernels[0].descriptor {
-                let wgsize = co.kernels[0].metadata.as_ref().and_then(|m| {
-                    if let Some(mica_audit::MpValue::Array(s)) = m.get(".reqd_workgroup_size") {
-                        let x = s.first()?.as_u64()? as u32;
-                        let y = s.get(1).and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-                        let z = s.get(2).and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-                        return Some(x.saturating_mul(y).saturating_mul(z));
-                    }
-                    m.get(".max_flat_workgroup_size")
-                        .and_then(|v| v.as_u64())
-                        .map(|n| n as u32)
-                });
-                mica_passes::rewrite::pressure::enrich_occupancy(
-                    pressure,
-                    listing.target,
-                    desc.allocated_unified_vgprs,
-                    desc.vgpr_split,
-                    desc.agpr_count,
-                    desc.allocated_sgprs,
-                    desc.lds_bytes,
-                    wgsize,
-                );
-            }
+impl PreparedBinary {
+    /// Resolve a unique target and function before decoding instructions or computing occupancy.
+    pub fn new(
+        image: &[u8],
+        expected: Option<Target>,
+        symbol: Option<&str>,
+    ) -> Result<Self, String> {
+        let (target, offset, entry) =
+            mica_audit::elf::select_kernel(image, expected, symbol).map_err(|e| e.0)?;
+        let listing = verify(&entry.code_bytes, target, offset)?;
+        let mut kernel = PreparedKernel::new(&listing.assembly, target)?;
+        if let Some(desc) = &entry.descriptor {
+            let wgsize = entry.metadata.as_ref().and_then(|m| {
+                if let Some(mica_audit::MpValue::Array(s)) = m.get(".reqd_workgroup_size") {
+                    let x = s.first()?.as_u64()? as u32;
+                    let y = s.get(1).and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                    let z = s.get(2).and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                    return Some(x.saturating_mul(y).saturating_mul(z));
+                }
+                m.get(".max_flat_workgroup_size")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32)
+            });
+            mica_passes::rewrite::pressure::enrich_occupancy(
+                &mut kernel.metrics.pressure,
+                target,
+                desc.allocated_unified_vgprs,
+                desc.vgpr_split,
+                desc.agpr_count,
+                desc.allocated_sgprs,
+                desc.lds_bytes,
+                wgsize,
+            );
         }
+        Ok(Self {
+            target,
+            symbol: entry.name,
+            text_bytes: entry.code_size,
+            kernel,
+        })
+    }
+
+    /// Read the static metrics used for simulation.
+    pub fn analysis(&self) -> BinaryAnalysis {
+        BinaryAnalysis {
+            target: self.target.name(),
+            symbol: self.symbol.clone(),
+            text_bytes: self.text_bytes,
+            metrics: self.kernel.metrics.clone(),
+        }
+    }
+
+    /// Simulate one loop count with fresh queues and registers.
+    pub fn simulate(
+        &self,
+        loop_iters: u32,
+        waves_override: Option<u32>,
+    ) -> Result<CycleStallReport, String> {
+        self.kernel.simulate(&PerfConfig {
+            loop_iters,
+            waves_override,
+            ..Default::default()
+        })
+    }
+
+    /// Simulate while recording a bounded event stream.
+    pub fn timeline(
+        &self,
+        loop_iters: u32,
+        waves_override: Option<u32>,
+        max_events: usize,
+    ) -> Result<CycleTimelineReport, String> {
+        self.kernel.timeline(
+            &PerfConfig {
+                loop_iters,
+                waves_override,
+                ..Default::default()
+            },
+            max_events,
+        )
     }
 }
 
-/// Simulate multi-wavefront SIMD cycles and stalls for a verified AMDGPU code object.
+/// Analyze the unique kernel in a code object.
+pub fn analyze_binary(image: &[u8]) -> Result<BinaryAnalysis, String> {
+    Ok(PreparedBinary::new(image, None, None)?.analysis())
+}
+
+/// Simulate multi-wavefront SIMD cycles and stalls for a single kernel.
 pub fn simulate_binary_perf(
     image: &[u8],
     loop_iters: u32,
     waves_override: Option<u32>,
-) -> Result<mica_passes::rewrite::perf::CycleStallReport, String> {
-    let listing = roundtrip_co(image, None)?;
-    let mut pressure = mica_passes::rewrite::pressure::analyze_register_pressure(
-        &listing.assembly,
-        listing.target,
-    )?;
-    enrich_binary_pressure(image, &listing, &mut pressure);
-    let cfg = mica_passes::rewrite::perf::PerfConfig {
-        loop_iters,
-        waves_override,
-        ..mica_passes::rewrite::perf::PerfConfig::default()
-    };
-    mica_passes::rewrite::perf::simulate_asm_perf_with_pressure(
-        &listing.assembly,
-        listing.target,
-        &pressure,
-        &cfg,
-    )
+) -> Result<CycleStallReport, String> {
+    PreparedBinary::new(image, None, None)?.simulate(loop_iters, waves_override)
 }
 
-/// Simulate multi-wavefront SIMD cycles, stalls, and bounded per-instruction issue timeline.
+/// Simulate a single kernel and capture its bounded instruction timeline.
 pub fn simulate_binary_perf_timeline(
     image: &[u8],
     loop_iters: u32,
     waves_override: Option<u32>,
     max_events: usize,
-) -> Result<mica_passes::rewrite::perf::CycleTimelineReport, String> {
-    let listing = roundtrip_co(image, None)?;
-    let mut pressure = mica_passes::rewrite::pressure::analyze_register_pressure(
-        &listing.assembly,
-        listing.target,
-    )?;
-    enrich_binary_pressure(image, &listing, &mut pressure);
-    let cfg = mica_passes::rewrite::perf::PerfConfig {
-        loop_iters,
-        waves_override,
-        ..mica_passes::rewrite::perf::PerfConfig::default()
-    };
-    mica_passes::rewrite::perf::simulate_asm_perf_timeline_with_pressure(
-        &listing.assembly,
-        listing.target,
-        &pressure,
-        &cfg,
-        max_events,
-    )
+) -> Result<CycleTimelineReport, String> {
+    PreparedBinary::new(image, None, None)?.timeline(loop_iters, waves_override, max_events)
 }
 
 /// Independently verify binary rewrite equivalence over ELF layout, CFG, dependencies, and hazards.

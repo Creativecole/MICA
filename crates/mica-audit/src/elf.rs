@@ -550,6 +550,45 @@ fn parse_raw_symbols(img: &[u8], sections: &[RawSection]) -> Result<Vec<RawSym>,
     Ok(syms)
 }
 
+/// Select one function for analysis without guessing an entry point from section order.
+/// Return its file offset including any offload bundle directory.
+pub fn select_kernel(
+    image: &[u8],
+    expected: Option<Target>,
+    symbol: Option<&str>,
+) -> Result<(Target, usize, KernelEntry), ElfError> {
+    let mut selected = None;
+    for (elf, base, arch) in crate::bundle::rewrite_members(image)? {
+        if arch.zip(expected).is_some_and(|(a, b)| a != b) {
+            continue;
+        }
+        let (target, range) = text_range(elf)?;
+        if arch.or(expected).is_some_and(|hint| hint != target) {
+            return Err(ElfError("target mismatch for kernel analysis".into()));
+        }
+        let object = read_code_object(elf)?;
+        for k in object.kernels {
+            if symbol.is_some_and(|name| name != k.name) {
+                continue;
+            }
+            if selected.is_some() {
+                return Err(ElfError(
+                    "ambiguous kernel selection; specify --target and --symbol".into(),
+                ));
+            }
+            let (_, start) = enclosing_text(elf, &k)
+                .ok_or_else(|| ElfError("kernel outside executable section".into()))?;
+            if let (Some((addr, _)), Some(desc)) = (&k.descriptor_image, &k.descriptor) {
+                if addr.checked_add_signed(desc.entry_byte_offset) != Some(k.vaddr) {
+                    return Err(ElfError("kernel descriptor entry mismatch".into()));
+                }
+            }
+            selected = Some((target, base + range.start + start, k));
+        }
+    }
+    selected.ok_or_else(|| ElfError("no matching kernel for requested target and symbol".into()))
+}
+
 /// Return disjoint kernel slices in file order. An unsafe member rejects the whole rewrite.
 pub fn rewritable_kernel_slices(image: &[u8]) -> Result<Vec<KernelTextSlice>, ElfError> {
     let mut slices = Vec::new();
