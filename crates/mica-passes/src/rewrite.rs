@@ -493,30 +493,25 @@ fn rewrite(asm_text: &str, target: Target, schedule: bool) -> Result<WaitRewrite
         let base_pressure = pressure::analyze_register_pressure_flow(&baseline_flow, target);
         let gate_cfg = perf::PerfConfig {
             loop_iters: 2,
-            max_steps_per_wave: 6_000,
             ..perf::PerfConfig::default()
         };
-        let before_cycles = perf::simulate_flow_perf_with_pressure(
-            &baseline_flow,
-            target,
-            &base_pressure,
-            &gate_cfg,
-        )
-        .total_cycles;
-        let after_cycles =
-            perf::simulate_flow_perf_with_pressure(&post_flow, target, &base_pressure, &gate_cfg)
-                .total_cycles;
-        if after_cycles > before_cycles {
+        let cycles = |f: &flow::Flow| {
+            let report =
+                perf::simulate_flow_perf_with_pressure(f, target, &base_pressure, &gate_cfg);
+            report.completed.then_some(report.total_cycles)
+        };
+        // Nested loops may need many steps even at two iterations per backedge.
+        // If either run exceeds the simulator limit, avoid speculative motion.
+        let Some(before) = cycles(&baseline_flow) else {
+            return rewrite(asm_text, target, false);
+        };
+        let Some(after) = cycles(&post_flow) else {
+            return rewrite(asm_text, target, false);
+        };
+        if after > before {
             if let Ok(waits_only) = rewrite(asm_text, target, false) {
                 if let Ok(wo_flow) = flow::flow(&waits_only.assembly) {
-                    let wo_cycles = perf::simulate_flow_perf_with_pressure(
-                        &wo_flow,
-                        target,
-                        &base_pressure,
-                        &gate_cfg,
-                    )
-                    .total_cycles;
-                    if wo_cycles < after_cycles {
+                    if cycles(&wo_flow).is_some_and(|wo| wo < after) {
                         return Ok(waits_only);
                     }
                 }

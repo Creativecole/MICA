@@ -10,7 +10,7 @@ use crate::{
     rewrite::{
         latency::op_profile,
         lds::{analyze_flow_lds_conflicts, StaticLdsConflictReport},
-        pressure::{analyze_register_pressure, RegisterPressureReport},
+        pressure::{analyze_register_pressure_flow, RegisterPressureReport},
     },
 };
 
@@ -62,8 +62,17 @@ fn is_latency_hiding_op(class: Option<OpClass>) -> bool {
 /// Computes static mix, load-to-wait distance, stall-cycle proxy, register pressure, and LDS conflicts.
 pub fn analyze_asm_metrics(asm_text: &str, target: Target) -> Result<StaticMetrics, String> {
     let f = flow::flow(asm_text)?;
-    let pressure = analyze_register_pressure(asm_text, target)?;
+    let pressure = analyze_register_pressure_flow(&f, target);
     let lds_conflicts = analyze_flow_lds_conflicts(&f, target);
+    Ok(analyze_flow_metrics(&f, target, pressure, lds_conflicts))
+}
+
+pub(super) fn analyze_flow_metrics(
+    f: &flow::Flow,
+    target: Target,
+    pressure: RegisterPressureReport,
+    lds_conflicts: StaticLdsConflictReport,
+) -> StaticMetrics {
     let mut m = StaticMetrics {
         pressure,
         lds_conflicts,
@@ -192,5 +201,5 @@ pub fn analyze_asm_metrics(asm_text: &str, target: Target) -> Result<StaticMetri
         cycle += prof.issue_cycles as usize;
     }
 
-    Ok(m)
+    m
 }

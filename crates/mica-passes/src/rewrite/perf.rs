@@ -19,7 +19,7 @@ use crate::{
         dep,
         latency::{op_profile, ExecPipe},
         lds::analyze_flow_lds_conflicts_with_ops,
-        pressure::{analyze_register_pressure, RegisterPressureReport},
+        pressure::RegisterPressureReport,
     },
 };
 
@@ -117,6 +117,18 @@ impl PipeUtilization {
     }
 }
 
+/// Why the scoreboard stopped, independent of any timeline recording cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    /// Every resident wave reached the end of its modeled path.
+    Completed,
+    /// At least one wave still had work at its instruction limit.
+    StepLimit,
+    /// The scheduler could neither issue an instruction nor advance its clock.
+    NoProgress,
+}
+
 /// Cycle and stall report emitted by the multi-wavefront SIMD performance simulator.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CycleStallReport {
@@ -132,6 +144,12 @@ pub struct CycleStallReport {
     pub occupancy_limiter: String,
     /// Loop backedge iteration bound used during simulation.
     pub loop_iters: u32,
+    /// Only complete runs may participate in performance comparisons.
+    pub completed: bool,
+    /// Termination of the simulation itself.
+    pub stop_reason: StopReason,
+    /// Issued instructions per resident wave, including any partial last wave.
+    pub steps_per_wave: Vec<usize>,
     /// Simulated shader clocks through the last issue on one SIMD, inclusive.
     pub total_cycles: u64,
     /// Cycles during which at least one wave issued an instruction.
@@ -363,6 +381,7 @@ struct PreInstr {
     rw: dep::FullRw,
     wait: Option<(Option<u8>, Option<u8>)>,
     nop_states: u64,
+    lds_extra: u64,
     is_kernarg_sload: bool,
     is_branch: bool,
     is_uncond_branch: bool,
@@ -475,8 +494,7 @@ fn next_ready(
 
 /// Simulates multi-wavefront execution using default config and inferred occupancy.
 pub fn simulate_asm_perf(asm_text: &str, target: Target) -> Result<CycleStallReport, String> {
-    let pressure = analyze_register_pressure(asm_text, target)?;
-    simulate_asm_perf_with_pressure(asm_text, target, &pressure, &PerfConfig::default())
+    PreparedKernel::new(asm_text, target)?.simulate(&PerfConfig::default())
 }
 
 /// Simulates multi-wavefront SIMD execution with ELF-enriched occupancy metadata.
@@ -486,6 +504,9 @@ pub fn simulate_asm_perf_with_pressure(
     pressure: &RegisterPressureReport,
     cfg: &PerfConfig,
 ) -> Result<CycleStallReport, String> {
+    if cfg.loop_iters == 0 {
+        return Err("loop_iters must be positive".into());
+    }
     let f = flow::flow(asm_text)?;
     Ok(simulate_flow_perf_with_pressure(&f, target, pressure, cfg))
 }
@@ -496,14 +517,7 @@ pub fn simulate_asm_perf_timeline(
     target: Target,
     max_events: usize,
 ) -> Result<CycleTimelineReport, String> {
-    let pressure = analyze_register_pressure(asm_text, target)?;
-    simulate_asm_perf_timeline_with_pressure(
-        asm_text,
-        target,
-        &pressure,
-        &PerfConfig::default(),
-        max_events,
-    )
+    PreparedKernel::new(asm_text, target)?.timeline(&PerfConfig::default(), max_events)
 }
 
 /// Simulates multi-wavefront SIMD execution with ELF pressure metadata and timeline recording.
@@ -514,25 +528,111 @@ pub fn simulate_asm_perf_timeline_with_pressure(
     cfg: &PerfConfig,
     max_events: usize,
 ) -> Result<CycleTimelineReport, String> {
+    if cfg.loop_iters == 0 {
+        return Err("loop_iters must be positive".into());
+    }
     let f = flow::flow(asm_text)?;
-    let (lds, lds_per_op) = analyze_flow_lds_conflicts_with_ops(&f, target);
-    let mut sink = TimelineSink::new(max_events);
-    let summary = simulate_flow_perf_core(
+    let (lds, per_op) = analyze_flow_lds_conflicts_with_ops(&f, target);
+    let pre = prepare_instructions(&f, target, &per_op);
+    Ok(record_timeline(
         &f,
         target,
         pressure,
         cfg,
-        &lds_per_op,
+        &pre,
         lds.conflicted_ops,
+        max_events,
+    ))
+}
+
+fn record_timeline(
+    f: &flow::Flow,
+    target: Target,
+    pressure: &RegisterPressureReport,
+    cfg: &PerfConfig,
+    pre: &[PreInstr],
+    conflicted_ops: usize,
+    max_events: usize,
+) -> CycleTimelineReport {
+    let mut sink = TimelineSink::new(max_events);
+    let summary = simulate_flow_perf_core(
+        f,
+        target,
+        pressure,
+        cfg,
+        pre,
+        conflicted_ops,
         Some(&mut sink),
     );
-    Ok(CycleTimelineReport {
+    CycleTimelineReport {
         summary,
         max_events,
         truncated: sink.truncated,
         issues: sink.issues,
         stalls: sink.stalls,
-    })
+    }
+}
+
+/// Reusable static analysis for one kernel. Each simulation starts with fresh wave state.
+pub struct PreparedKernel {
+    f: flow::Flow,
+    target: Target,
+    pre: Vec<PreInstr>,
+    /// Static metrics, with pressure available for ELF descriptor enrichment.
+    pub metrics: super::metrics::StaticMetrics,
+}
+
+impl PreparedKernel {
+    /// Build the CFG, liveness, LDS and issue model once across loop counts and timelines.
+    pub fn new(asm: &str, target: Target) -> Result<Self, String> {
+        let f = flow::flow(asm)?;
+        let pressure = super::pressure::analyze_register_pressure_flow(&f, target);
+        let (lds, per_op) = analyze_flow_lds_conflicts_with_ops(&f, target);
+        let pre = prepare_instructions(&f, target, &per_op);
+        let metrics = super::metrics::analyze_flow_metrics(&f, target, pressure, lds);
+        Ok(Self {
+            f,
+            target,
+            pre,
+            metrics,
+        })
+    }
+
+    /// Run the scoreboard without retaining individual events.
+    pub fn simulate(&self, cfg: &PerfConfig) -> Result<CycleStallReport, String> {
+        if cfg.loop_iters == 0 {
+            return Err("loop_iters must be positive".into());
+        }
+        Ok(simulate_flow_perf_core(
+            &self.f,
+            self.target,
+            &self.metrics.pressure,
+            cfg,
+            &self.pre,
+            self.metrics.lds_conflicts.conflicted_ops,
+            None,
+        ))
+    }
+
+    /// Record bounded events from the same issue model as a summary-only run.
+    pub fn timeline(
+        &self,
+        cfg: &PerfConfig,
+        max_events: usize,
+    ) -> Result<CycleTimelineReport, String> {
+        if cfg.loop_iters == 0 {
+            return Err("loop_iters must be positive".into());
+        }
+        Ok(record_timeline(
+            &self.f,
+            self.target,
+            &self.metrics.pressure,
+            cfg,
+            &self.pre,
+            self.metrics.lds_conflicts.conflicted_ops,
+            max_events,
+        ))
+    }
 }
 
 /// Simulates multi-wavefront SIMD execution directly on a pre-built CFG [`flow::Flow`].
@@ -548,23 +648,14 @@ pub(crate) fn simulate_flow_perf_with_pressure(
         target,
         pressure,
         cfg,
-        &lds_per_op,
+        &prepare_instructions(f, target, &lds_per_op),
         lds.conflicted_ops,
         None,
     )
 }
 
-fn simulate_flow_perf_core(
-    f: &flow::Flow,
-    target: Target,
-    pressure: &RegisterPressureReport,
-    cfg: &PerfConfig,
-    lds_per_op: &[usize],
-    lds_conflicted_ops: usize,
-    mut timeline: Option<&mut TimelineSink>,
-) -> CycleStallReport {
-    let pre: Vec<PreInstr> = f
-        .instrs
+fn prepare_instructions(f: &flow::Flow, target: Target, lds_per_op: &[usize]) -> Vec<PreInstr> {
+    f.instrs
         .iter()
         .enumerate()
         .map(|(i, ins)| {
@@ -606,6 +697,7 @@ fn simulate_flow_perf_core(
                     (vm, lgkm)
                 }),
                 nop_states,
+                lds_extra: lds_per_op[i] as u64,
                 is_kernarg_sload,
                 is_branch,
                 is_uncond_branch: mnem == "s_branch",
@@ -613,8 +705,18 @@ fn simulate_flow_perf_core(
                 branch_target,
             }
         })
-        .collect();
+        .collect()
+}
 
+fn simulate_flow_perf_core(
+    f: &flow::Flow,
+    target: Target,
+    pressure: &RegisterPressureReport,
+    cfg: &PerfConfig,
+    pre: &[PreInstr],
+    lds_conflicted_ops: usize,
+    mut timeline: Option<&mut TimelineSink>,
+) -> CycleStallReport {
     let (waves_per_simd, limiter) = match cfg.waves_override {
         Some(w) => (w.clamp(1, 8), "override".to_owned()),
         None => (
@@ -635,7 +737,7 @@ fn simulate_flow_perf_core(
     let mut rr_next = 0usize;
     let n_instrs = pre.len();
 
-    loop {
+    let stop_reason = 'simulation: loop {
         let mut issued_wave: Option<usize> = None;
         let mut soonest: Option<(u64, StallReason)> = None;
         for off in 0..n_waves {
@@ -644,9 +746,13 @@ fn simulate_flow_perf_core(
             if w.halted || issued_this_tick & (1 << wi) != 0 {
                 continue;
             }
-            if w.pc >= n_instrs || w.steps >= cfg.max_steps_per_wave {
+            if w.pc >= n_instrs {
                 waves[wi].halted = true;
                 continue;
+            }
+            // A capped wave must not release its peers from a barrier.
+            if w.steps >= cfg.max_steps_per_wave {
+                break 'simulation StopReason::StepLimit;
             }
             let (rt, reason) = next_ready(w, &pre[w.pc], t, &pipe_free, lds_pipe_extra);
             if rt <= t {
@@ -667,7 +773,7 @@ fn simulate_flow_perf_core(
                 continue;
             }
             if waves.iter().all(|w| w.halted) {
-                break;
+                break StopReason::Completed;
             }
             if waves.iter().all(|w| w.halted || w.at_barrier) {
                 for wave in &mut waves {
@@ -676,10 +782,10 @@ fn simulate_flow_perf_core(
                 continue;
             }
             let Some((next_t, reason)) = soonest else {
-                break;
+                break StopReason::NoProgress;
             };
             if next_t == u64::MAX || next_t <= t {
-                break;
+                break StopReason::NoProgress;
             }
             let delta = next_t - t;
             if let Some(sink) = timeline.as_deref_mut() {
@@ -699,7 +805,7 @@ fn simulate_flow_perf_core(
         issued_this_tick |= 1 << wi;
         rr_next = (wi + 1) % n_waves;
 
-        let lds_extra = lds_per_op[pc] as u64;
+        let lds_extra = pi.lds_extra;
         if pi.pipe == ExecPipe::Lds {
             lds_pipe_extra = lds_extra;
         }
@@ -807,9 +913,9 @@ fn simulate_flow_perf_core(
             }
         }
         w.pc = pc + 1;
-    }
+    };
 
-    let total_cycles = t;
+    let total_cycles = t + u64::from(issued_this_tick != 0);
     let busy_cycles = total_cycles - stall_cycles;
     let ipc_per_simd = if total_cycles == 0 {
         0.0
@@ -823,6 +929,9 @@ fn simulate_flow_perf_core(
         waves_per_simd,
         occupancy_limiter: limiter,
         loop_iters: cfg.loop_iters,
+        completed: stop_reason == StopReason::Completed,
+        stop_reason,
+        steps_per_wave: waves.iter().map(|wave| wave.steps).collect(),
         total_cycles,
         busy_cycles,
         stall_cycles,

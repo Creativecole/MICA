@@ -771,6 +771,31 @@ fn metrics_splits_smem_stores_and_tracks_store_queues() {
 }
 
 #[test]
+fn execution_limit_is_distinct_from_timeline_truncation() {
+    let asm = "s_nop 0\ns_endpgm\n";
+    let target = Target::Gfx942;
+    let pressure = pressure::analyze_register_pressure(asm, target).unwrap();
+    let mut cfg = perf::PerfConfig {
+        waves_override: Some(1),
+        max_steps_per_wave: 1,
+        ..Default::default()
+    };
+    let trace =
+        perf::simulate_asm_perf_timeline_with_pressure(asm, target, &pressure, &cfg, 10).unwrap();
+    assert!(!trace.truncated && !trace.summary.completed);
+    assert_eq!(trace.summary.stop_reason, perf::StopReason::StepLimit);
+    assert_eq!(trace.summary.steps_per_wave, [1]);
+    cfg.max_steps_per_wave = 2;
+    let trace =
+        perf::simulate_asm_perf_timeline_with_pressure(asm, target, &pressure, &cfg, 1).unwrap();
+    assert!(trace.truncated && trace.summary.completed);
+    assert_eq!(trace.summary.stop_reason, perf::StopReason::Completed);
+    assert_eq!(trace.summary.steps_per_wave, [2]);
+    cfg.loop_iters = 0;
+    assert!(perf::simulate_asm_perf_with_pressure(asm, target, &pressure, &cfg).is_err());
+}
+
+#[test]
 fn perf_sim_attributes_stalls_and_scales_with_waves() {
     let with_nop = "\
         buffer_load_dword v1, v0, s[4:7], 0 offen\n\
