@@ -96,6 +96,42 @@ class CompiledKernel:
         return json.loads(_native.audit_asm_json(self.asm, self.target, self.name))
 
 
+def _diagnostics(error: ValueError) -> list[dict[str, Any]]:
+    try:
+        rows = json.loads(str(error))
+        if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
+            return rows
+    except json.JSONDecodeError:
+        pass
+    return [{"severity": "Error", "kind": "CompileError", "message": str(error)}]
+
+
+def _with_source_lines(
+    kdef: KernelDef,
+    original: str,
+    options: tuple[bool, bool, bool],
+    diagnostics: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    # DSL bodies can consume iterators or mutate state. A replay may only supply
+    # locations for the same program and the same diagnostics.
+    try:
+        replay = kdef.build_ir(capture_lines=True)
+        normalized = [dict(instr, source_line=None) if "source_line" in instr else instr
+                      for instr in replay["instrs"]]
+        if json.dumps(dict(replay, instrs=normalized)) != original:
+            return diagnostics
+        annotated = json.dumps(replay)
+    except Exception:
+        return diagnostics
+    try:
+        _native.compile_program_handle(annotated, *options)
+    except ValueError as error:
+        located = _diagnostics(error)
+        if [dict(row, line=None) for row in located] == [dict(row, line=None) for row in diagnostics]:
+            return located
+    return diagnostics
+
+
 def compile(
     kernel: KernelDef | Callable[..., KernelDef],
     *,
@@ -108,32 +144,14 @@ def compile(
     """Compiles a [`KernelDef`] (or kernel generator callable) via the Rust backend."""
     kdef = kernel(**kwargs) if callable(kernel) and not isinstance(kernel, KernelDef) else kernel
     ir_json = json.dumps(kdef.build_ir(capture_lines=debug_lines))
+    options = (insert_hazards, verify_waits, schedule)
     try:
-        handle = _native.compile_program_handle(ir_json, insert_hazards, verify_waits, schedule)
+        handle = _native.compile_program_handle(ir_json, *options)
     except ValueError as exc:
+        diagnostics = _diagnostics(exc)
         if not debug_lines:
-            # Retry with Python source-line capture only on failure so error diagnostics keep line numbers.
-            try:
-                retry_json = json.dumps(kdef.build_ir(capture_lines=True))
-                handle = _native.compile_program_handle(retry_json, insert_hazards, verify_waits, schedule)
-            except ValueError as retry_exc:
-                exc = retry_exc
-            else:
-                return CompiledKernel(
-                    asm=handle.asm,
-                    manifest=json.loads(handle.manifest_json()),
-                    diagnostics=json.loads(handle.diagnostics_json()),
-                    summary=handle.summary,
-                    _handle=handle,
-                )
-        raw = str(exc)
-        try:
-            diags = json.loads(raw)
-            if isinstance(diags, list):
-                raise CompileError(diags) from None
-        except json.JSONDecodeError:
-            pass
-        raise CompileError([{"severity": "Error", "kind": "CompileError", "message": raw}]) from None
+            diagnostics = _with_source_lines(kdef, ir_json, options, diagnostics)
+        raise CompileError(diagnostics) from None
 
     return CompiledKernel(
         asm=handle.asm,
