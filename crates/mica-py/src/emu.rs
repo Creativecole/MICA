@@ -13,12 +13,14 @@ fn emulate_co<'py>(
     symbol: &str,
     groups: (u32, u32, u32),
     args: Vec<(bool, u64)>,
-    mut buffers: Vec<Vec<u8>>,
+    buffers: Vec<Bound<'py, PyBytes>>,
     trace: Option<&str>,
     check_async: bool,
     async_schedules: usize,
     async_seed: u64,
 ) -> PyResult<ResultBuffers<'py>> {
+    // Copy each immutable launch snapshot in bulk. Replay writes stay private until success.
+    let mut buffers: Vec<_> = buffers.iter().map(|b| b.as_bytes().to_vec()).collect();
     let config = trace
         .map(serde_json::from_str)
         .transpose()

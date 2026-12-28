@@ -302,3 +302,23 @@ def test_lds_stats_follow_actual_gemm_v3_read_addresses(target, ways):
     report = emulate_co(image, symbol=kernel.name, grid=(1, 1, 1), args=(a, a, out, 128, 128, 1, 256))
     reads = [s for s in report["lds"]["by_pc"].values() if s["mnemonic"] == "ds_read_b64"]
     assert reads and all(s["max_way_conflict"] == ways for s in reads)
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_large_launch_copies_snapshot_without_changing_unwritten_bytes(target):
+    from mica.emu import _prepare_launch
+
+    kernel = compile(build_vadd(target=target))
+    x = np.arange(1 << 18, dtype=np.float32)
+    output = np.full_like(x, -1)
+    args = (x, memoryview(x), output, 256)
+    launch, _ = _prepare_launch((1, 1, 1), args)
+    assert len(launch.buffers) == 2
+    x.fill(7)
+    image = kernel.emit_co()
+    for check_async in (False, True):
+        _, result = launch.run(image, symbol=kernel.name, check_async=check_async)
+        assert result[0] == launch.buffers[0]
+        y = np.frombuffer(result[1], dtype=np.float32)
+        np.testing.assert_array_equal(y[:256], np.arange(256) * 2)
+        assert (y[256:] == -1).all() and (output == -1).all()
