@@ -39,3 +39,12 @@ vadd_4096_ms = 250.0
 gemm_v3_ms = 25.0
 rewrite_ms = 500.0
 verify_ms = 40.0
+decode_bf16x2_ms = 3.0
+
+[linear_slo]
+# Warm CPU tuning, one packed decode and one Split-K candidate.
+# Shared runners get extra wall time. The ratio stays fixed.
+ci_multiplier = 5.0
+refresh_ms = 1500.0
+hit_ms = 200.0
+hit_ratio = 0.35

@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import resource
 import statistics
 import sys
@@ -41,6 +42,11 @@ def benchmark(target, samples):
         y = np.ones_like(x)
         args = (x, y, np.full(n + GUARD, -99999, dtype="f"), n)
         times[f"vadd_{groups}_ms"], _ = _time_launch(vadd, (groups, 1, 1), args, x + y, samples)
+    decode = make_case("decode_gemv_bf16x2", target, 7)
+    times["decode_bf16x2_ms"], _ = _time_launch(
+        compile(decode.kernel), decode.grid, (*decode.inputs, decode.output(), *decode.scalars),
+        decode.expected, samples,
+    )
     case = make_case("gemm_v3", target, 7)
     args = (*case.inputs, case.output(), *case.scalars)
     times["gemm_v3_ms"], image = _time_launch(
@@ -68,8 +74,12 @@ def main(argv=None):
     limits = tomllib.loads(BUDGETS_PATH.read_text())["cpu_slo"]
     factor = limits["ci_multiplier"] if args.ci else 1
     report = benchmark(args.target, args.samples)
-    report["over_budget"] = [key for key, ms in report["median_ms"].items()
-                             if ms > limits[key] * factor]
+    report["over_budget"] = []
+    for key, limit in limits.items():
+        if key.endswith("_ms"):
+            ms = report["median_ms"].get(key)
+            if ms is None or not math.isfinite(ms) or not 0 < ms <= limit * factor:
+                report["over_budget"].append(key)
     print(json.dumps(report, indent=2))
     return int(args.check and bool(report["over_budget"]))
 

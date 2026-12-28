@@ -145,3 +145,37 @@ def test_cpu_budget_gate(monkeypatch):
     monkeypatch.setattr(bench_cpu, "benchmark", lambda *_: {"median_ms": {"rewrite_ms": 1e6}})
     assert bench_cpu.main([]) == 0
     assert bench_cpu.main(["--check", "--ci"]) == 1
+
+
+def test_linear_gate_keeps_ratio_strict_on_shared_runners(monkeypatch):
+    from tools import bench_linear
+
+    metrics = dict(refresh_ms=100, hit_ms=10, hit_ratio=0.1)
+    monkeypatch.setattr(bench_linear, "benchmark", lambda _: metrics)
+    assert bench_linear.main(["--check"]) == 0
+    metrics.update(refresh_ms=2000, hit_ms=220, hit_ratio=0.11)
+    assert bench_linear.main(["--check"]) == 1
+    assert bench_linear.main(["--check", "--ci"]) == 0
+    metrics.update(refresh_ms=100, hit_ms=50, hit_ratio=0.5)
+    assert bench_linear.main(["--check", "--ci"]) == 1
+    assert bench_linear.main([]) == 0
+    metrics["hit_ratio"] = float("nan")
+    assert bench_linear.main(["--check", "--ci"]) == 1
+    del metrics["hit_ratio"]
+    assert bench_linear.main(["--check"]) == 1
+
+
+@pytest.mark.parametrize("value", [None, 0, float("nan"), 1e6])
+def test_packed_decode_gate_requires_valid_sample(monkeypatch, value):
+    import tomllib
+    from tools import bench_cpu
+
+    limits = tomllib.loads(bench_cpu.BUDGETS_PATH.read_text())["cpu_slo"]
+    metrics = {k: v / 2 for k, v in limits.items() if k.endswith("_ms")}
+    monkeypatch.setattr(bench_cpu, "benchmark", lambda *_: {"median_ms": metrics})
+    assert bench_cpu.main(["--check"]) == 0
+    if value is None:
+        del metrics["decode_bf16x2_ms"]
+    else:
+        metrics["decode_bf16x2_ms"] = value
+    assert bench_cpu.main(["--check", "--ci"]) == 1
