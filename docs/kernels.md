@@ -166,6 +166,10 @@ Run `uv run --no-sync python -m inference_bench.bench_mi300x --dry-run --target 
 
 `sim_total_cycles` describes the first simulation only. The full-shape estimate assumes one workgroup per CU at a time and omits launch latency and memory contention. Confirm the ranking on hardware before deploying a table.
 
+Repeated calls reuse up to 64 static GEMM profiles and 20 sets of reduction costs in the current process. The profile key includes the frozen kernel configuration and the binary optimization flag. Each call recomputes shape scores and applies the supplied calibration. After editing builders or the cost model in a live session, call `mica.autotune.clear_gemm_profile_cache()`. This leaves the optional PyTorch timing cache intact.
+
+Run `uv run --no-sync python -m tools.bench_cpu --target gfx942 --check` to measure cold and warm table generation for 12 shapes. The same command accepts `gfx950` and measures 32 MiB of emulator input buffers with one workgroup.
+
 ## Bit-for-Bit Round Trip
 
 ```sh

@@ -6,9 +6,13 @@ import argparse
 import json
 import math
 import sys
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
+
+if TYPE_CHECKING:
+    from kernels.gemm_v5_tiled import GemmV5Config
 
 
 def _ensure_repo_root_on_path() -> None:
@@ -19,7 +23,7 @@ def _ensure_repo_root_on_path() -> None:
             sys.path.insert(0, root_str)
 
 from mica.compiler import CompileError, CompiledKernel, compile
-from mica.roundtrip import _optimize_verified, analyze_binary, simulate_perf
+from mica.roundtrip import BinaryProfile, _optimize_verified, _require_complete
 
 
 @dataclass(frozen=True)
@@ -123,12 +127,17 @@ def autotune_kernel(
     """Evaluate kernel configurations across static occupancy, rewrite, CPU, and optional GPU timing."""
     if gpu and gpu_bench_fn is None:
         raise ValueError("gpu=True requires a gpu_bench_fn callback")
+    target = target.strip().lower()
+    if target not in ("gfx942", "gfx950"):
+        raise ValueError(f"unsupported target {target!r}")
     results: list[TuneCandidate] = []
     for cfg in configs:
         schedule = bool(cfg.get("schedule", False))
         try:
             kdef = build_fn(cfg, target)
             compiled = compile(kdef, schedule=schedule)
+            if compiled.target != target:
+                raise ValueError(f"target mismatch: compiled {compiled.target}, requested {target}")
             image = compiled.emit_co()
         except (CompileError, ValueError, TypeError) as exc:
             results.append(TuneCandidate(config=dict(cfg), target=target, status="rejected", error=str(exc)))
@@ -166,11 +175,16 @@ def autotune_kernel(
                 )
                 continue
 
-        analysis = analyze_binary(image)
-        metrics = analysis["metrics"]
+        try:
+            profile = BinaryProfile(image, target=target)
+            metrics = profile.analyze()["metrics"]
+            perf = _require_complete(profile.simulate())
+        except (ValueError, RuntimeError) as exc:
+            results.append(TuneCandidate(config=dict(cfg), target=target, status="failed",
+                                         error=str(exc), optimized=did_opt, equivalence_verified=eq_ok))
+            continue
         pressure = metrics["pressure"]
         lds_cf = metrics.get("lds_conflicts") or {}
-        perf = simulate_perf(image)
         cpu_ok: bool | None = None
         if validate_fn is not None:
             try:
@@ -343,10 +357,10 @@ def main(argv: list[str] | None = None) -> int:
     return 0 if any(c.status == "ok" for c in report.candidates) else 1
 
 
-def _tile_cost(image: bytes, double_buffer: bool, waves: int) -> tuple[dict, float, float]:
+def _tile_cost(profile: BinaryProfile, double_buffer: bool, waves: int) -> tuple[dict, float, float]:
     """Fit fixed and per-K-tile costs from two bounded scoreboard runs."""
-    first = simulate_perf(image, loop_iters=1, waves=waves)
-    second = simulate_perf(image, loop_iters=2, waves=waves)
+    first = _require_complete(profile.simulate(loop_iters=1, waves=waves))
+    second = _require_complete(profile.simulate(loop_iters=2, waves=waves))
     # The simulator falls through forward conditional branches. The double
     # buffer therefore computes two stages per backedge visit plus one drain.
     stages = 2 if double_buffer else 1
@@ -377,6 +391,63 @@ class GemmCalibration:
         return self.launch_us * self.clock_mhz + max(compute_cycles, memory_us * self.clock_mhz)
 
 
+@lru_cache(maxsize=64)
+def _gemm_profile(cfg: GemmV5Config, optimize: bool) -> dict[str, Any]:
+    """Cache only shape-independent scalars for a frozen configuration."""
+    from kernels.gemm_v5_tiled import build_gemm_v5_tiled
+
+    kdef = build_gemm_v5_tiled(cfg)
+    comp = compile(kdef, verify_waits=True)
+    img = comp.emit_co()
+    eq_ok: bool | None = None
+    if optimize:
+        opt, eq = _optimize_verified(img, waits_only=False)
+        eq_ok = bool(eq["verified"])
+        if not eq_ok:
+            raise ValueError("GEMM rewrite failed equivalence verification")
+        img = opt.rebuilt
+    profile = BinaryProfile(img, target=cfg.target)
+    metrics = profile.analyze()["metrics"]
+    pressure = metrics["pressure"]
+    lds_cf = metrics.get("lds_conflicts") or {}
+    # Four SIMDs per CU. Model one resident workgroup and
+    # charge further groups in batches across the available CUs.
+    waves = (cfg.waves_m * cfg.waves_n + 3) // 4
+    perf, fixed, per_tile = _tile_cost(profile, cfg.double_buffer, waves)
+    return {
+        "kernel": kdef.name,
+        "pingpong": cfg.pingpong,
+        "instructions": int(metrics["instructions"]),
+        "waves_per_simd": int(pressure["estimated_waves_per_simd"]),
+        "estimated_stall_cycles": int(metrics["estimated_stall_cycles"]),
+        "sim_waves_per_simd": waves,
+        "sim_loop_iters": perf["loop_iters"],
+        "sim_total_cycles": int(perf["total_cycles"]),
+        "fixed_cycles": fixed,
+        "cycles_per_k_tile": per_tile,
+        "sim_stall_cycles": int(perf["stall_cycles"]),
+        "sim_ipc": round(float(perf["ipc_per_simd"]), 4),
+        "lds_bytes": int(pressure.get("lds_bytes", 0)),
+        "lds_max_way_conflict": int(lds_cf.get("max_way_conflict", 0)),
+        "equivalence_verified": eq_ok,
+    }
+
+@lru_cache(maxsize=20)
+def _reduce_costs(target: str, epilogue: str, out_dtype: str) -> dict[int, int]:
+    from kernels.gemm_v5_tiled import build_gemm_v5_splitk_reduce
+
+    reducer = build_gemm_v5_splitk_reduce(epilogue=epilogue, out_dtype=out_dtype, target=target)
+    profile = BinaryProfile(compile(reducer).emit_co(), target=target)
+    return {sk: _require_complete(profile.simulate(loop_iters=sk, waves=1))["total_cycles"]
+            for sk in (2, 4)}
+
+
+def clear_gemm_profile_cache() -> None:
+    """Drop in-process cost profiles after changing kernel builders or the cost model."""
+    _gemm_profile.cache_clear()
+    _reduce_costs.cache_clear()
+
+
 def build_gemm_dispatch_table(
     shapes: list[tuple[int, int, int]],
     *,
@@ -387,9 +458,6 @@ def build_gemm_dispatch_table(
     calibration: GemmCalibration | None = None,
 ) -> dict[str, Any]:
     """Generate a static shape-keyed GEMM v5 dispatch table (tagged `hardware: NOT_RUN`)."""
-    from dataclasses import replace
-    from functools import cache
-
     target = target.strip().lower()
     if target not in ("gfx942", "gfx950"):
         raise ValueError(f"unsupported target {target!r}, expected 'gfx942' or 'gfx950'")
@@ -398,9 +466,7 @@ def build_gemm_dispatch_table(
     try:
         from kernels.gemm_v5_tiled import (
             GEMM_V5_PRESETS,
-            GemmV5Config,
             build_gemm_v5_splitk_reduce,
-            build_gemm_v5_tiled,
             gemm_v5_grid,
             gemm_v5_reduce_grid,
         )
@@ -414,53 +480,6 @@ def build_gemm_dispatch_table(
     cus = 256 if target == "gfx950" else 304
     table: dict[str, Any] = {}
     reducer = build_gemm_v5_splitk_reduce(epilogue=epilogue, out_dtype=out_dtype, target=target)
-
-    @cache
-    def reduce_image() -> bytes:
-        return compile(reducer, verify_waits=True).emit_co()
-
-    @cache
-    def reduce_cost(split_k: int) -> int:
-        return simulate_perf(reduce_image(), loop_iters=split_k, waves=1)["total_cycles"]
-
-    @cache
-    def profile(cfg: GemmV5Config) -> dict[str, Any] | None:
-        kdef = build_gemm_v5_tiled(cfg)
-        comp = compile(kdef, verify_waits=True)
-        img = comp.emit_co()
-        eq_ok: bool | None = None
-        if optimize:
-            opt, eq = _optimize_verified(img, waits_only=False)
-            eq_ok = bool(eq["verified"])
-            if not eq_ok:
-                return None
-            img = opt.rebuilt
-        metrics = analyze_binary(img)["metrics"]
-        pressure = metrics["pressure"]
-        lds_cf = metrics.get("lds_conflicts") or {}
-        # Four SIMDs per CU. Model one resident workgroup and
-        # charge further groups in batches across the available CUs.
-        waves = (cfg.waves_m * cfg.waves_n + 3) // 4
-        perf, fixed, per_tile = _tile_cost(img, cfg.double_buffer, waves)
-        return {
-            "kernel": kdef.name,
-            "tile": [cfg.tile_m, cfg.tile_n, cfg.tile_k],
-            "waves": [cfg.waves_m, cfg.waves_n],
-            "pingpong": cfg.pingpong,
-            "instructions": int(metrics["instructions"]),
-            "waves_per_simd": int(pressure["estimated_waves_per_simd"]),
-            "estimated_stall_cycles": int(metrics["estimated_stall_cycles"]),
-            "sim_waves_per_simd": waves,
-            "sim_loop_iters": perf["loop_iters"],
-            "sim_total_cycles": int(perf["total_cycles"]),
-            "fixed_cycles": fixed,
-            "cycles_per_k_tile": per_tile,
-            "sim_stall_cycles": int(perf["stall_cycles"]),
-            "sim_ipc": round(float(perf["ipc_per_simd"]), 4),
-            "lds_bytes": int(pressure.get("lds_bytes", 0)),
-            "lds_max_way_conflict": int(lds_cf.get("max_way_conflict", 0)),
-            "equivalence_verified": eq_ok,
-        }
 
     for m, n, k in shapes:
         key = f"{m}x{n}x{k}"
@@ -485,9 +504,7 @@ def build_gemm_dispatch_table(
                     grid = gemm_v5_grid(m, n, k, cfg)
                 except ValueError:
                     continue
-                info = profile(cfg)
-                if info is None:
-                    continue
+                info = _gemm_profile(cfg, optimize)
                 tiles = k // (cfg.tile_k * sk)
                 batches = (math.prod(grid) + cus - 1) // cus
                 main_cycles = batches * (info["fixed_cycles"] + tiles * info["cycles_per_k_tile"])
@@ -495,7 +512,8 @@ def build_gemm_dispatch_table(
                 reduce_grid = None
                 if sk > 1:
                     reduce_grid = gemm_v5_reduce_grid(m, n, split_k=sk, wgsize=reducer.wgsize)
-                    reduction = ((reduce_grid[0] + cus - 1) // cus) * reduce_cost(sk)
+                    cycles = _reduce_costs(target, epilogue, out_dtype)[sk]
+                    reduction = ((reduce_grid[0] + cus - 1) // cus) * cycles
                 # Cold traffic lower bound. The second launch reads each
                 # partial exactly once and owns the fused output and bias.
                 workspace = 4 * m * n * sk if sk > 1 else 0
@@ -514,6 +532,8 @@ def build_gemm_dispatch_table(
                     best_score = score
                     best_entry = {
                         **info,
+                        "tile": [cfg.tile_m, cfg.tile_n, cfg.tile_k],
+                        "waves": [cfg.waves_m, cfg.waves_n],
                         "preset": preset_name,
                         "split_k": sk,
                         "grid": list(grid),
@@ -551,6 +571,7 @@ __all__ = [
     "TuneReport",
     "autotune_kernel",
     "build_gemm_dispatch_table",
+    "clear_gemm_profile_cache",
     "gemm_config_space",
 ]
 

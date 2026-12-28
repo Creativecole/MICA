@@ -472,13 +472,19 @@ def test_dispatch_score_does_not_charge_lds_conflicts_twice(monkeypatch):
     baseline = build_gemm_dispatch_table(shape, optimize=False)
     assert baseline["shapes"]
 
-    def high_conflict(image):
-        report = analyze_binary(image)
+    analyze = tuner.BinaryProfile.analyze
+
+    def high_conflict(profile):
+        report = analyze(profile)
         report["metrics"]["lds_conflicts"]["max_way_conflict"] = 32
         return report
 
-    monkeypatch.setattr(tuner, "analyze_binary", high_conflict)
-    changed = build_gemm_dispatch_table(shape, optimize=False)
+    monkeypatch.setattr(tuner.BinaryProfile, "analyze", high_conflict)
+    tuner.clear_gemm_profile_cache()
+    try:
+        changed = build_gemm_dispatch_table(shape, optimize=False)
+    finally:
+        tuner.clear_gemm_profile_cache()
     key = "32x4096x256"
     assert changed["shapes"][key]["lds_max_way_conflict"] == 32
     assert changed["shapes"][key]["score"] == baseline["shapes"][key]["score"]
