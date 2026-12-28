@@ -249,6 +249,10 @@ with use_gemm_dispatch(tuned):
 
 The tuner checks outputs against default auto dispatch and alternates warm calls for seven rounds. It keeps a candidate if its median time drops by at least 5%. CPU and ROCm timing results stay separate. Use one example per shape. Explicit kernel choices take priority. Unmatched shapes and Split-K workspaces above `max_workspace_bytes` (64 MiB by default) fall back to auto. Passing a static table directly skips the timing filter.
 
+Pass `cache_dir="target/linear-cache"` to `tune_linear` to reuse per-shape timing medians across processes. Both accepted and rejected candidates are cached. The key includes the device, runtime, source and native build, tensor layouts, candidate, calibration, repeats and workspace budget. Each hit still compares outputs on your current inputs. No tensor data or compiled kernels are stored. Use `refresh=True` after a clock or power policy change. Delete the cache directory to reclaim old entries.
+
+Run `uv run --with torch python -m tools.bench_linear --check` to compare repeated tuning against forced refresh on the CPU emulator. The benchmark warms compilation, then measures five pairs of calls. CI applies the wall-time multiplier in `tests/budgets.toml` and keeps the same hit-to-refresh ratio limit. The separate `tools.bench_cpu` gate checks packed decode on both CDNA targets.
+
 On seed 7 (`gfx942` CPU model), `gemm_v3` plain and XOR at 128×128×256 matched NumPy with conflicted LDS phases dropping from 2,560/3,584 to 0/3,584.
 
 ## ROCm Hardware Tests

@@ -78,7 +78,8 @@ jobs:
         run: |
           llvm-mc --version
           uv run --no-sync pytest -ra
-          uv run --with torch python -m pytest tests/test_linear.py -ra
+          uv run --with torch python -m pytest tests/test_linear.py tests/test_linear_cache.py -ra
+          uv run --with torch python -m tools.bench_linear --ci --check
           uv run --no-sync python -m inference_bench.bench_mi300x --target gfx942 --dry-run
           uv run --no-sync python -m inference_bench.bench_mi300x --target gfx950 --dry-run
 
