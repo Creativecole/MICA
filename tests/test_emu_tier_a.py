@@ -443,6 +443,36 @@ def test_a3_vop3sd_fp64_and_bit_ops(tmp_path: Path, target: str) -> None:
 
 
 @pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_packed_leaf_returns_to_each_vcc_caller(tmp_path: Path, target: str) -> None:
+    asm = """
+    s_load_dwordx2 s[4:5], s[0:1], 8
+    v_lshlrev_b32 v1, 2, v0
+    v_mov_b32 v2, 2.0
+    v_mov_b32 v3, 1.0
+    s_getpc_b64 vcc
+    s_add_i32 vcc_lo, vcc_lo, 8
+    s_branch .Lsquare
+    v_add_f32 v2, 1.0, v2
+    s_getpc_b64 vcc
+    s_add_i32 vcc_lo, vcc_lo, 8
+    s_branch .Lsquare
+    s_branch .Lstore
+.Lsquare:
+    v_pk_mul_f32 v[2:3], v[2:3], v[2:3]
+    s_setpc_b64 vcc
+.Lstore:
+    s_waitcnt lgkmcnt(0)
+    global_store_dword v1, v2, s[4:5]
+    s_endpgm
+    """
+    co = _build_co(tmp_path, target, asm)
+    out = np.zeros(64, dtype=np.float32)
+    emulate_co(co, symbol="tier_a_probe", grid=(1, 1, 1), args=(out.copy(), out, 64),
+               check_async=True, async_schedules=3, async_seed=7)
+    np.testing.assert_array_equal(out, (2**2 + 1) ** 2)
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
 def test_a4_calls_sopk_smem_and_wqm(tmp_path: Path, target: str) -> None:
     asm = """
     s_load_dwordx2 s[4:5], s[0:1], 0

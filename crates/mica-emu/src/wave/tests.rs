@@ -156,6 +156,24 @@ fn carry_borrow_and_high_product() {
 }
 
 #[test]
+fn scalar_arithmetic_preserves_the_other_vcc_half() {
+    for target in [mica_isa::Target::Gfx942, mica_isa::Target::Gfx950] {
+        let mut w = Wave::new(target, 0, None, None, 0, 64, 0);
+        w.write_vcc(0x1234_5678_7fff_fffc).unwrap();
+        issue(&mut w, "s_add_i32 vcc_lo, vcc_lo, 8").unwrap();
+        assert_eq!(w.read_vcc().unwrap(), 0x1234_5678_8000_0004);
+        assert!(w.taken("s_cbranch_scc1").unwrap());
+        issue(&mut w, "s_addk_i32 vcc_hi, 1").unwrap();
+        assert_eq!(w.read_vcc().unwrap(), 0x1234_5679_8000_0004);
+        assert!(w.taken("s_cbranch_scc0").unwrap());
+        w.write_vcc(0x1234_5678_ffff_fffc).unwrap();
+        issue(&mut w, "s_add_i32 vcc_lo, vcc_lo, 8").unwrap();
+        assert_eq!(w.read_vcc().unwrap(), 0x1234_5678_0000_0004);
+        assert!(w.taken("s_cbranch_scc0").unwrap());
+    }
+}
+
+#[test]
 fn vcc_halves_scalar_masks_and_gpr_indexing() {
     let mut w = Wave::new(mica_isa::Target::Gfx942, 0, None, None, 0, 64, 0);
     issue(

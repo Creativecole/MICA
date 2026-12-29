@@ -4,6 +4,16 @@ use super::{reg, scalar_ext, Op, ParsedInstruction, RegFile, Report, VmOp, Wave,
 use crate::mem::MemSpace;
 
 impl Wave {
+    fn write_scalar_word(&mut self, dst: &Op, x: u32) -> Result<(), String> {
+        let word = match dst {
+            Op::Named(n) if n == "m0" => &mut self.m0,
+            Op::Named(n) if n == "vcc_lo" => &mut self.vcc[0],
+            Op::Named(n) if n == "vcc_hi" => &mut self.vcc[1],
+            _ => &mut self.s[reg(dst, RegFile::S, 1)?],
+        };
+        word.write(Word::Ready(x))
+    }
+
     pub(super) fn step_scalar(
         &mut self,
         op: &str,
@@ -592,28 +602,17 @@ impl Wave {
             ("s_addk_i32", [dst, Op::Int(imm)]) => {
                 let (sum, overflow) =
                     (self.scalar(dst)? as i32).overflowing_add(*imm as i16 as i32);
-                let value = Word::Ready(sum as u32);
-                if matches!(dst, Op::Named(n) if n == "m0") {
-                    self.m0.write(value)?;
-                } else {
-                    self.s[reg(dst, S, 1)?].write(value)?;
-                }
+                self.write_scalar_word(dst, sum as u32)?;
                 self.scc = Some(overflow);
             }
             ("s_mov_b32", [dst, a]) => {
                 let x = self.scalar(a)?;
-                if matches!(dst, Op::Named(name) if name == "m0") {
-                    self.m0 = Word::Ready(x)
-                } else if matches!(dst, Op::Named(n) if n == "exec_lo") {
+                if matches!(dst, Op::Named(n) if n == "exec_lo") {
                     self.exec = (self.exec & 0xffffffff00000000) | u64::from(x)
                 } else if matches!(dst, Op::Named(n) if n == "exec_hi") {
                     self.exec = (self.exec & 0xffffffff) | (u64::from(x) << 32)
-                } else if matches!(dst, Op::Named(n) if n == "vcc_lo") {
-                    self.vcc[0].write(Word::Ready(x))?;
-                } else if matches!(dst, Op::Named(n) if n == "vcc_hi") {
-                    self.vcc[1].write(Word::Ready(x))?;
                 } else {
-                    self.s[reg(dst, S, 1)?].write(Word::Ready(x))?;
+                    self.write_scalar_word(dst, x)?;
                 }
             }
             (
@@ -701,11 +700,7 @@ impl Wave {
                         sum as u32
                     }
                 };
-                if matches!(dst,Op::Named(n) if n=="m0") {
-                    self.m0.write(Word::Ready(x))?;
-                } else {
-                    self.s[reg(dst, S, 1)?].write(Word::Ready(x))?;
-                }
+                self.write_scalar_word(dst, x)?;
             }
             _ => return Ok(false),
         }
