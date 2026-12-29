@@ -143,7 +143,7 @@ uv run --no-sync python -m tools.bench_rewrite --repeat 3 --analyze-repairs --ai
 
 The reports record Git revision and working-tree state, the native module
 digest, AITER revision and a portable command. At AITER revision `04fea636`,
-the seed-7 replay suite covers 16 native launches and 31 AITER launches
+the seed-7 replay suite covers 20 native launches and 31 AITER launches
 on 27 distinct AITER images. Read `summary.aiter.static` for edits per unique
 input and `summary.aiter.dynamic` for instruction counts across all launches.
 The two renormalization settings of a top-k kernel count as two launches.
