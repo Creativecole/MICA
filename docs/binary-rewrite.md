@@ -169,6 +169,12 @@ the repaired images. The FMoE case covers one expert with 32 tokens and
 eight extra input rows for prefetch. It does not establish bounds for a
 tightly allocated input or cover other routing patterns.
 
+The four block-scaled FP8 GEMMs replay one 32×128 or 48×128 output tile
+at K = 768 and 1536, with one K split. The CPU reference applies the
+block scales to the unshuffled inputs, adds bias and keeps the upper
+16 bits of each FP32 result, matching the packed BF16 epilogue. The
+test uses signed unit inputs and checks the output guard and input buffers.
+
 `optimize_ms` and `verify_ms` are median host processing times. Use
 `--filter` to time a subset.
 

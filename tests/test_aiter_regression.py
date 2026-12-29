@@ -487,3 +487,51 @@ def test_aiter_repack_rejects_unfilled_m0_gaps_or_missing_ds_drains(path, reason
     image = run_aiter_kernels._load_image(path, cache_dir=cache, download=online)
     with pytest.raises(ValueError, match=reason):
         repair_waits(image, allow_repack=True)
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+@pytest.mark.parametrize("m", [32, 48])
+@pytest.mark.parametrize("k", [768, 1536])
+def test_blockscale_fp8_repair_and_schedule_match_cpu(target, m, k):
+    from mica import audit_code_object, optimize_binary, repair_waits
+    from mica.emu import emulate_co
+
+    cache, online = _require_aiter_source()
+    n = 128
+    path = f"hsa/{target}/fp8gemm_blockscale/fp8gemm_bf16_blockscale_BpreShuffle_{m}x{n}.co"
+    image = run_aiter_kernels._load_image(path, cache_dir=cache, download=online)
+    symbol = audit_code_object(image)[0]["kernel"]
+    rng = np.random.default_rng(16)
+    a = rng.choice([-1, 1], size=(m, k))
+    b = rng.choice([-1, 1], size=(n, k))
+    sa = rng.choice([0.5, 1, 2], size=(k // 128, m)).astype("f")
+    sb = rng.choice([0.5, 1, 2], size=k // 128).astype("f")
+    bias = rng.integers(-3, 3, n).astype("f")
+    scaled_a = a * np.repeat(sa.T, 128, axis=1)
+    scaled_b = b * np.repeat(sb, 128)
+    # The single-split epilogue packs the high halves with v_perm_b32.
+    expected = (scaled_a @ scaled_b.T + bias).astype("f").view("uint32") >> 16
+
+    # E4M3 uses a different exponent bias on each target. Each wave
+    # fetches a 16x64 tile of B as four rows of 16-byte lane loads.
+    one = 0x40 if target == "gfx942" else 0x38
+    a8 = np.where(a == 1, one, one | 128).astype("uint8")
+    b8 = np.where(b == 1, one, one | 128).astype("uint8")
+    packed = b8.reshape(n // 16, 16, k // 64, 4, 16).transpose(0, 2, 3, 1, 4).copy()
+
+    def replay(code):
+        out = np.full((m + 4, n), 0x7FC0, dtype="uint16")
+        inputs = (a8, packed, sa, sb, bias)
+        copies = tuple(x.copy() for x in inputs)
+        emulate_co(code, symbol=symbol, grid=(1, 1, 1), check_async=True, async_schedules=2,
+                   args=(out, *copies, m, n, k, k, k, 2 * n, 1, 1, 128, 128))
+        for original, actual in zip(inputs, copies, strict=True):
+            np.testing.assert_array_equal(original, actual)
+        np.testing.assert_array_equal(out[m:], 0x7FC0)
+        np.testing.assert_array_equal(out[:m], expected)
+
+    with pytest.raises(ValueError, match="pending LDS write at barrier"):
+        replay(image)
+    fixed = repair_waits(image, allow_repack=True)
+    replay(fixed)
+    replay(optimize_binary(fixed).rebuilt)
