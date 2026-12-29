@@ -414,12 +414,19 @@ def test_repair_benchmark_does_not_reclassify_rejected_originals(tmp_path):
 
 
 @pytest.mark.parametrize("path", [
+    "hsa/gfx942/bf16gemm/bf16gemm_fp32bf16_tn_32x64_bshuffle_splitk.co",
+    "hsa/gfx942/bf16gemm/bf16gemm_fp32bf16_tn_32x64_bshuffle_splitk_clean.co",
+    "hsa/gfx950/bf16gemm/bf16gemm_fp32bf16_tn_32x64_bshuffle_splitk.co",
+    "hsa/gfx950/bf16gemm/bf16gemm_fp32bf16_tn_32x64_bshuffle_splitk_clean.co",
+    "hsa/gfx942/fmha_v3_fwd/MI308/fwd_hd128_bf16_rtz.co",
+    "hsa/gfx942/fmha_v3_fwd/MI308/fwd_hd128_bf16_rtz_group.co",
     "hsa/gfx942/fmoe_2stages/fmoe_stage1_bf16_pertokenFp8_doweight_g1u1_16x64_6tg_pf2.co",
     "hsa/gfx942/fmoe_2stages/fmoe_stage1_bf16_pertokenFp8_g1u1_16x64_6tg_pf2.co",
     "hsa/gfx942/fp8gemm_blockscale/fp8gemm_bf16_blockscale_BpreShuffle_32x128.co",
     "hsa/gfx942/fp8gemm_blockscale/fp8gemm_bf16_blockscale_BpreShuffle_48x128.co",
     "hsa/gfx942/i8gemm/I8gemm_bf16_perTokenI8_BpreShuffle_16x128.co",
     "hsa/gfx942/i8gemm/I8gemm_bf16_perTokenI8_BpreShuffle_32x128.co",
+    "hsa/gfx942/mla/MLA_A16W16_1TG_4W_32mx1_16nx1_Coex0_Msk1_QH16_Q1.co",
     "hsa/gfx950/f4f6gemm/f4f6gemm_bf16_per1x32Fp4Fp6_m32_s0_a4_t.co",
     "hsa/gfx950/f4f6gemm/f4f6gemm_bf16_per1x32Fp4Fp6_m32_s0_a5_nt.co",
     "hsa/gfx950/f4gemm/f4gemm_bf16_per1x32Fp4_BpreShuffle_32x128.co",
@@ -464,28 +471,13 @@ def test_aiter_m0_repair_preserves_layout_and_memory_order(path):
     assert verify_equivalence(fixed, optimize_binary(fixed).rebuilt)["verified"]
 
 
-@pytest.mark.parametrize("path, reason", [
-    ("hsa/gfx942/bf16gemm/bf16gemm_fp32bf16_tn_32x64_bshuffle_splitk.co",
-     "insufficient local space"),
-    ("hsa/gfx942/bf16gemm/bf16gemm_fp32bf16_tn_32x64_bshuffle_splitk_clean.co",
-     "insufficient local space"),
-    ("hsa/gfx942/fmha_v3_fwd/MI308/fwd_hd128_bf16_rtz.co", "insufficient local space"),
-    ("hsa/gfx942/fmha_v3_fwd/MI308/fwd_hd128_bf16_rtz_group.co", "insufficient local space"),
-    ("hsa/gfx942/mla/MLA_A16W16_1TG_4W_32mx1_16nx1_Coex0_Msk1_QH16_Q1.co",
-     "insufficient local space"),
-    ("hsa/gfx950/bf16gemm/bf16gemm_fp32bf16_tn_32x64_bshuffle_splitk.co",
-     "insufficient local space"),
-    ("hsa/gfx950/bf16gemm/bf16gemm_fp32bf16_tn_32x64_bshuffle_splitk_clean.co",
-     "insufficient local space"),
-    ("hsa/gfx950/fmoe/swiglu_oai/fmoe_bf16_pertokenMXfp4_g1u1_flat_vs_swiglu_oai_16x32.co",
-     "insufficient wait slots"),
-])
-def test_aiter_repack_rejects_unfilled_m0_gaps_or_missing_ds_drains(path, reason):
+def test_aiter_repack_rejects_missing_ds_drains():
     from mica import repair_waits
 
     cache, online = _require_aiter_source()
+    path = "hsa/gfx950/fmoe/swiglu_oai/fmoe_bf16_pertokenMXfp4_g1u1_flat_vs_swiglu_oai_16x32.co"
     image = run_aiter_kernels._load_image(path, cache_dir=cache, download=online)
-    with pytest.raises(ValueError, match=reason):
+    with pytest.raises(ValueError, match="insufficient wait slots"):
         repair_waits(image, allow_repack=True)
 
 
@@ -529,6 +521,49 @@ def test_blockscale_fp8_repair_and_schedule_match_cpu(target, m, k):
             np.testing.assert_array_equal(original, actual)
         np.testing.assert_array_equal(out[m:], 0x7FC0)
         np.testing.assert_array_equal(out[:m], expected)
+
+    with pytest.raises(ValueError, match="pending LDS write at barrier"):
+        replay(image)
+    fixed = repair_waits(image, allow_repack=True)
+    replay(fixed)
+    replay(optimize_binary(fixed).rebuilt)
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+@pytest.mark.parametrize("variant", ["", "_clean"])
+@pytest.mark.parametrize("splits", [1, 2])
+def test_bf16_splitk_repair_and_schedule_match_cpu(target, variant, splits):
+    from mica import audit_code_object, optimize_binary, repair_waits
+    from mica.emu import bf16_bits, emulate_co
+
+    cache, online = _require_aiter_source()
+    path = f"hsa/{target}/bf16gemm/bf16gemm_fp32bf16_tn_32x64_bshuffle_splitk{variant}.co"
+    image = run_aiter_kernels._load_image(path, cache_dir=cache, download=online)
+    symbol = audit_code_object(image)[0]["kernel"]
+    m, n, k = 32, 64, 768
+    rng = np.random.default_rng(22)
+    a = rng.choice([-1, 1], size=(m, k)).astype("f")
+    b = rng.choice([-1, 1], size=(n, k)).astype("f")
+    expected = a @ b.T
+    # Four rows of 16 lanes fetch a 16x32 BF16 tile. Strides are in bytes.
+    packed = bf16_bits(b).reshape(n // 16, 16, k // 32, 4, 8).transpose(0, 2, 3, 1, 4).copy()
+
+    def replay(code):
+        out = np.zeros((m + 1, n), dtype="f")
+        out[m] = -999
+        args = [out, np.zeros_like(out), bf16_bits(a), packed.copy(), 0x3F800000, 0,
+                4 * n, 1, 4 * n, 1, 2 * k, 1, 2 * k, 1, m, n, k, splits, 0, np.zeros(n, "f"), 0]
+        if variant:
+            args.append(np.zeros(1, dtype="uint32"))
+        # The clean kernel's second group spins until group zero publishes
+        # the semaphore. Trace mode runs groups serially in grid order.
+        ordered = variant == "_clean" and splits > 1
+        emulate_co(code, symbol=symbol, grid=(1, 1, splits), trace=ordered,
+                   check_async=not ordered, async_schedules=0 if ordered else 2, args=args)
+        np.testing.assert_array_equal(out[m], -999)
+        np.testing.assert_array_equal(out[:m], expected)
+        np.testing.assert_array_equal(args[2], bf16_bits(a))
+        np.testing.assert_array_equal(args[3], packed)
 
     with pytest.raises(ValueError, match="pending LDS write at barrier"):
         replay(image)

@@ -89,6 +89,18 @@ can also shorten a positive scalar literal move or encode
 `v_sub_u32_e64 vD, vA, sB` as `v_subrev_u32 vD, sB, vA` to preserve the
 subtraction order. Both edits must fit in the same straight-line region.
 
+Repeated LDS DMA addresses can use a signed 16-bit increment of M0.
+For alternating scalar bases the repair walks all incoming paths, including
+backedges. It accepts only a common base difference derived from at most
+three consecutive scalar adds. The next add must overwrite SCC before any
+reader can observe signed overflow in place of unsigned carry.
+
+An early MFMA read on a branch target can use a delay before the branch.
+In a masked tail, a plain `v_sub_i32` with a scalar first source can become
+`v_sub_u32` to make room for a delay before the read. Both forms subtract
+modulo 2³² without changing VCC. The reassembled kernel must pass the
+pipeline audit on every path.
+
 If the block lacks space for every M0 delay, the scheduler tries independent
 register operations within 128 instructions of each gap. It keeps memory
 order and stops at control flow, synchronization and EXEC writes. The verifier
@@ -157,9 +169,9 @@ The two renormalization settings of a top-k kernel count as two launches.
 The full-cache check returns 1 if any image is rejected and writes the
 reasons to `results`. The pinned CPU run accepted 35 of 80 originals.
 `--analyze-repairs` reports the other 45 separately. Seven passed after
-fixed-offset repairs and 25 after repacking, including four block-scaled
-FP8 GEMMs with both M0 and MFMA hazards. Of the 13 still blocked, seven
-lack a safe local M0 delay and one lacks a DS drain before a barrier.
+fixed-offset repairs and 32 after repacking. The latter include four BF16
+Split-K GEMMs, two MI308 FMHA variants and an MLA kernel that previously
+lacked local instruction space. Six images remain blocked.
 `--analyze-barriers` limits the analysis to fixed-offset repairs on inputs
 with barrier diagnostics. Neither option writes a modified binary.
 
@@ -174,6 +186,11 @@ at K = 768 and 1536, with one K split. The CPU reference applies the
 block scales to the unshuffled inputs, adds bias and keeps the upper
 16 bits of each FP32 result, matching the packed BF16 epilogue. The
 test uses signed unit inputs and checks the output guard and input buffers.
+
+The BF16 Split-K tests compare a 32×64 FP32 output tile at K = 768 with
+the unshuffled CPU product for one and two splits on both targets. The
+two-split `clean` variant uses serial grid order so the first workgroup can
+publish its semaphore. This run does not test concurrent forward progress.
 
 `optimize_ms` and `verify_ms` are median host processing times. Use
 `--filter` to time a subset.
