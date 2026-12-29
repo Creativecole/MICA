@@ -436,6 +436,7 @@ def test_repair_benchmark_does_not_reclassify_rejected_originals(tmp_path):
     "hsa/gfx950/f6gemm/f6gemm_bf16_per1x32Fp6_dmabig.co",
     "hsa/gfx950/f6gemm/f6gemm_bf16_per1x32Fp6_dmabig_swz0.co",
     "hsa/gfx950/fmha_v4_fwd/fwd_hd128_bf16fp8_sparse_64x64.co",
+    "hsa/gfx950/fmha_v4_fwd/fwd_hd128_bf16_sparse_64x64.co",
     "hsa/gfx950/fmoe_2stages/fmoe_stage1_bf16_pertokenFp8_doweight_g1u1_16x64_6tg_pf2.co",
     "hsa/gfx950/fmoe_2stages/fmoe_stage1_bf16_pertokenFp8_g1u1_16x64_6tg_pf2.co",
     "hsa/gfx950/fp8gemm_blockscale/fp8gemm_bf16_blockscale_BpreShuffle_32x128.co",

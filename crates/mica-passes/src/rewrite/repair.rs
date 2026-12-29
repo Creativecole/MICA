@@ -187,7 +187,7 @@ fn repair_region(assembly: &str, target: Target) -> Result<Region, String> {
             || !matches!(cfg.instrs[i-1].operands.first(), Some(ParsedOperand::Named(r)) if r == "m0")
             || !matches!(
                 cfg.instrs[i - 1].mnemonic.as_str(),
-                "s_mov_b32" | "s_add_u32" | "s_addk_i32"
+                "s_mov_b32" | "s_add_u32" | "s_addk_i32" | "s_sub_u32"
             )
         {
             return Err(format!(

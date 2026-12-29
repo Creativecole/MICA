@@ -857,6 +857,7 @@ def test_fixed_repair_covers_load_overwritten_without_a_read(target):
 @pytest.mark.parametrize("target", ["gfx942", "gfx950"])
 @pytest.mark.parametrize("producer, delay, consumer", [
     ("s_add_u32 m0, 0, s8", "s_nop 0", "buffer_load_dword v0, s[4:7], 0 offen lds"),
+    ("s_sub_u32 m0, s8, 0x440", "s_nop 0", "buffer_load_dword v0, s[4:7], 0 offen lds"),
     ("ds_write_b32 v0, v1", "s_waitcnt lgkmcnt(0)", "s_barrier"),
 ])
 def test_repack_preserves_branches_and_ordinary_instruction_bytes(target, producer, delay, consumer):
