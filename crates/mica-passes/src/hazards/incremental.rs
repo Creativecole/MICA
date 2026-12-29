@@ -215,7 +215,7 @@ impl<'a> HazardModel<'a> {
         // A unique descending predecessor has exactly one path to the consumer.
         // Carry the MFMA gap into the full search at the first join or backedge.
         let (mut at, mut elapsed, mut gap) = (consumer, 0, NO_MFMA_GAP);
-        while let [p] = self.flow.preds[at].as_slice() {
+        while let [p] = &self.flow.preds[at] {
             let p = *p;
             if p >= at {
                 break;

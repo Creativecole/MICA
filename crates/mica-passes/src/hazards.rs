@@ -92,10 +92,10 @@ struct Visit {
 
 // Follow actual incoming edges with exact (elapsed, gap_to_next_mfma) Pareto tracking.
 // Only the shortest separation from each producer matters, including loop backedges.
-fn history(
+fn history<'a>(
     seen: &mut [Visit],
     sites: &[Site],
-    preds: &[Vec<usize>],
+    preds: impl Fn(usize) -> &'a [usize],
     reachable: &[bool],
     i: usize,
 ) -> Vec<ProducerEvent> {
@@ -103,7 +103,7 @@ fn history(
     let mut work = vec![(i, 0u32, NO_MFMA_GAP)];
     let mut touched = Vec::new();
     while let Some((at, elapsed, gap)) = work.pop() {
-        for &p in &preds[at] {
+        for &p in preds(at) {
             if !reachable[p] {
                 continue;
             }
@@ -185,7 +185,7 @@ fn ir_needs(snap: &Snapshot, insert: bool) -> Vec<(usize, u32, &'static str, Str
         let (reads, writes, ab, c) = ir_reg_sets(ins, spec);
         let lane_sel = ir_lane_select_mask(ins);
         if let Some((need, rule, prod)) = check_consumer_need(
-            &history(&mut seen, &sites, &snap.preds, &snap.reachable, i),
+            &history(&mut seen, &sites, |at| &snap.preds[at], &snap.reachable, i),
             &ins.mnemonic,
             spec,
             prog.target,
@@ -324,7 +324,13 @@ pub(crate) fn audit_flow_hazards(flow: &crate::flow::Flow, target: Target) -> Ve
         if !flow.reachable[instr_idx] {
             continue;
         }
-        let history = history(&mut seen, &sites, &flow.preds, &flow.reachable, instr_idx);
+        let history = history(
+            &mut seen,
+            &sites,
+            |at| &flow.preds[at],
+            &flow.reachable,
+            instr_idx,
+        );
         let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
         let (reads, writes, is_mfma_ab, is_mfma_c) = asm_reg_sets(ins, spec);
         let lane_sel = asm_lane_select_mask(ins);

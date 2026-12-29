@@ -301,7 +301,7 @@ pub(super) fn move_across_branches(
 
     // Pass 1: unconditional s_branch -> single-predecessor target (forward or backward, dst > 0).
     for (dst, preds) in cfg.preds.iter().enumerate().skip(1) {
-        let &[src] = preds.as_slice() else { continue };
+        let &[src] = preds else { continue };
         let branch = &cfg.instrs[src];
         if src == dst
             || branch.mnemonic != "s_branch"
@@ -490,7 +490,7 @@ pub(super) fn move_across_branches(
         if !cfg.reachable[src] || explicit_vm_lgkm_wait(ins).is_none() {
             continue;
         }
-        let &[dst] = cfg.succs[src].as_slice() else {
+        let &[dst] = &cfg.succs[src] else {
             continue;
         };
         if dst != src + 1 || cfg.preds[dst] != [src] {

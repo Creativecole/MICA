@@ -6,9 +6,50 @@ use std::collections::HashMap;
 
 pub(crate) struct Flow {
     pub instrs: Vec<ParsedInstruction>,
-    pub preds: Vec<Vec<usize>>,
-    pub succs: Vec<Vec<usize>>,
+    pub preds: Edges,
+    pub succs: Edges,
     pub reachable: Vec<bool>,
+}
+
+// Most instructions have one successor and one predecessor. Keep adjacent
+// lists in one buffer per direction instead of allocating per instruction.
+pub(crate) struct Edges {
+    offsets: Vec<usize>,
+    targets: Vec<usize>,
+}
+
+impl std::ops::Index<usize> for Edges {
+    type Output = [usize];
+
+    fn index(&self, i: usize) -> &[usize] {
+        &self.targets[self.offsets[i]..self.offsets[i + 1]]
+    }
+}
+
+impl Edges {
+    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = &[usize]> + ExactSizeIterator {
+        self.offsets.windows(2).map(|w| &self.targets[w[0]..w[1]])
+    }
+
+    fn reversed(&self) -> Self {
+        let mut offsets = vec![0; self.offsets.len()];
+        for &dst in &self.targets {
+            offsets[dst + 1] += 1;
+        }
+        for i in 1..offsets.len() {
+            offsets[i] += offsets[i - 1];
+        }
+        // Fill in source order to preserve predecessor traversal at joins.
+        let mut next = offsets.clone();
+        let mut targets = vec![0; self.targets.len()];
+        for (src, edges) in self.iter().enumerate() {
+            for &dst in edges {
+                targets[next[dst]] = src;
+                next[dst] += 1;
+            }
+        }
+        Self { offsets, targets }
+    }
 }
 
 /// Maximal straight-line basic block inside a `Flow` (`start..end` with linear interior edges).
@@ -41,10 +82,7 @@ impl Flow {
         let mut starts = Vec::with_capacity((n / 8).max(4));
         starts.push(0usize);
         for i in 1..n {
-            let linear_from_prev = self.preds[i].len() == 1
-                && self.preds[i][0] == i - 1
-                && self.succs[i - 1].len() == 1
-                && self.succs[i - 1][0] == i;
+            let linear_from_prev = self.preds[i] == [i - 1] && self.succs[i - 1] == [i];
             if !linear_from_prev {
                 starts.push(i);
             }
@@ -149,17 +187,24 @@ pub(crate) fn flow_from_instructions(
     labels: HashMap<String, usize>,
 ) -> Result<Flow, String> {
     let n = instrs.len();
-    let mut preds = vec![vec![]; n];
-    let mut succs = vec![vec![]; n];
+    let mut offsets = Vec::with_capacity(n + 1);
+    let mut targets = Vec::with_capacity(n);
+    offsets.push(0);
     for (i, ins) in instrs.iter().enumerate() {
-        let class = lookup_op(&ins.mnemonic, ins.has_lds_mod()).map(|op| op.class);
+        // Only scalar instructions can change the program counter.
+        let class = if ins.mnemonic.starts_with("s_") {
+            lookup_op(&ins.mnemonic, false).map(|op| op.class)
+        } else {
+            None
+        };
         if ins.mnemonic == "s_waitcnt" {
             encode_instruction(ins, None).map_err(|e| format!("line {}: {e}", ins.line))?;
         }
         if ins.mnemonic == "s_setpc_b64" {
-            succs[i] = pc_targets(&instrs, &labels, i)
+            let destinations = pc_targets(&instrs, &labels, i)
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| format!("line {}: unresolved branch {}", ins.line, ins.text))?;
+            targets.extend(destinations);
         } else if ins.mnemonic == "s_swappc_b64" {
             return Err(format!(
                 "line {}: unresolved indirect call {}",
@@ -178,23 +223,19 @@ pub(crate) fn flow_from_instructions(
             }
             .filter(|&v| v < n)
             .ok_or_else(|| format!("line {}: unresolved branch {}", ins.line, ins.text))?;
-            if !succs[i].contains(&dest) {
-                succs[i].push(dest);
-            }
+            targets.push(dest);
         }
         if class != Some(OpClass::Endpgm)
             && !matches!(ins.mnemonic.as_str(), "s_branch" | "s_setpc_b64")
             && i + 1 < n
-            && !succs[i].contains(&(i + 1))
+            && !targets[offsets[i]..].contains(&(i + 1))
         {
-            succs[i].push(i + 1);
+            targets.push(i + 1);
         }
-        for &dst in &succs[i] {
-            if !preds[dst].contains(&i) {
-                preds[dst].push(i);
-            }
-        }
+        offsets.push(targets.len());
     }
+    let succs = Edges { offsets, targets };
+    let preds = succs.reversed();
     let mut reachable = vec![false; n];
     let mut work = Vec::new();
     if n > 0 {
@@ -332,4 +373,33 @@ fn numeric(code: &[ParsedInstruction], i: usize, d: i64) -> Option<usize> {
         }
     }
     Some(j)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_edges_preserve_order_at_joins_loops_and_dead_blocks() {
+        let f = flow(
+            "s_cbranch_scc1 next\nnext:\ns_cbranch_scc0 exit\ns_branch next\n\
+             s_branch exit\nexit:\ns_endpgm",
+        )
+        .unwrap();
+        assert_eq!(f.succs[0], [1]);
+        assert_eq!(f.succs[1], [4, 2]);
+        assert_eq!(f.preds[1], [0, 2]);
+        assert_eq!(f.preds[4], [1, 3]);
+        assert_eq!(f.reachable, [true, true, true, false, true]);
+        assert!(f.succs[4].is_empty());
+        assert!(f.preds[0].is_empty());
+        for (src, dests) in f.succs.iter().enumerate() {
+            for (dst, sources) in f.preds.iter().enumerate() {
+                assert_eq!(dests.contains(&dst), sources.contains(&src));
+            }
+        }
+        let empty = flow("").unwrap();
+        assert_eq!(empty.preds.iter().count(), 0);
+        assert_eq!(empty.succs.iter().count(), 0);
+    }
 }
