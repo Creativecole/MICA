@@ -1068,6 +1068,19 @@ def test_repack_uses_m0_increment_only_when_scc_is_dead(target):
     assert "s_addk_i32 m0," in roundtrip_co(fixed).assembly
 
 
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_repack_prefers_independent_work_over_an_extra_m0_nop(target):
+    from mica import repair_waits
+
+    body = "v_mov_b32 v3, 7\n" + _m0_pair("s_add_u32 m0, 0x100, s8", "s_add_u32 s9, 1, s9")
+    image = _splice_text(_template(target), body, target)
+    fixed = repair_waits(image, allow_repack=True)
+    asm = roundtrip_co(fixed).assembly
+    assert asm.count("s_add_u32 m0,") == 2
+    assert "s_nop" not in asm
+    assert repair_waits(fixed) == fixed
+
+
 @pytest.mark.parametrize("update, kill", [
     ("s_add_u32 m0, 0x100, s9", "s_add_u32 s9, 1, s9"),
     ("s_add_u32 m0, 0x8000, s8", "s_add_u32 s9, 1, s9"),

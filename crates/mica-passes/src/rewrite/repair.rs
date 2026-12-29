@@ -445,6 +445,7 @@ pub fn repack(assembly: &str, target: Target) -> Result<BTreeMap<usize, Repack>,
         "s_waitcnt lgkmcnt(0)"
     };
     let mut edits = BTreeMap::new();
+    let mut can_schedule = None;
     // Branch offsets and destinations must stay byte-identical, even
     // for a branch whose target happens to be the next instruction.
     let mut start = 0;
@@ -520,6 +521,14 @@ pub fn repack(assembly: &str, target: Target) -> Result<BTreeMap<usize, Repack>,
             if steps.len() < count && steps.iter().any(|(_, (_, changes_base))| *changes_base) {
                 continue;
             }
+            // Prefer independent work to extra NOPs when the original
+            // order can be repaired without changing any encoding.
+            if !steps.is_empty()
+                && *can_schedule
+                    .get_or_insert_with(|| schedule_order(&cfg, &inserts, &matrix, target).is_ok())
+            {
+                continue;
+            }
             for (&i, (j, (op, _))) in need.zip(steps) {
                 edits.insert(j, Repack::Compact(op));
                 edits.insert(i, Repack::Before(delay.into()));
@@ -562,6 +571,15 @@ pub fn schedule_delays(assembly: &str, target: Target) -> Result<Option<Vec<usiz
     if inserts.is_empty() && matrix.is_empty() {
         return Ok(None);
     }
+    schedule_order(&cfg, &inserts, &matrix, target).map(Some)
+}
+
+fn schedule_order(
+    cfg: &crate::flow::Flow,
+    inserts: &BTreeSet<usize>,
+    matrix: &BTreeMap<usize, u32>,
+    target: Target,
+) -> Result<Vec<usize>, String> {
     let n = cfg.instrs.len();
     let rws: Vec<_> = cfg.instrs.iter().map(|ins| dep::full_rw(ins)).collect();
     let movable = |i: usize| {
@@ -638,9 +656,9 @@ pub fn schedule_delays(assembly: &str, target: Target) -> Result<Option<Vec<usiz
         start = end;
     }
     if !matrix.is_empty() {
-        sink_matrix_reads(&cfg, target, &matrix, &rws, &mut order)?;
+        sink_matrix_reads(cfg, target, matrix, &rws, &mut order)?;
     }
-    Ok(Some(order))
+    Ok(order)
 }
 
 fn sink_matrix_reads(
