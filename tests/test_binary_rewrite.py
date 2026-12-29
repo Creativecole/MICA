@@ -993,3 +993,50 @@ def test_repacked_dma_and_integer_result_on_four_waves(target, donor):
                args=(src, out, out.copy(), 0, 0, 0, 0))
     delta = 512 if donor.startswith("s_") else lanes - 13 if donor.startswith("v_sub") else 42
     np.testing.assert_array_equal(out, src + delta)
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_repack_delays_both_packed_consumers_of_one_mfma(target):
+    from mica import repair_waits, verify_equivalence
+
+    work = "v_mov_b32 v12, 42\n" * 12
+    producer = "v_mfma_f32_16x16x4_f32 v[4:7], v2, v3, 0"
+    body = f"""s_load_dwordx2 s[4:5], s[0:1], 0x0
+        v_lshlrev_b32 v1, 4, v0
+        v_mov_b32 v2, 1.0
+        v_mov_b32 v3, 2.0
+        s_nop 3
+        s_waitcnt lgkmcnt(0)
+        {producer}
+        v_pk_fma_f32 v[8:9], v[4:5], v[2:3], v[2:3]
+        v_pk_fma_f32 v[10:11], v[6:7], v[2:3], v[2:3]
+        {work}
+        global_store_dwordx4 v1, v[8:11], s[4:5]
+        s_waitcnt vmcnt(0)
+        s_endpgm"""
+    template = _template(target)
+    image = _splice_text(template, body, target)
+    with pytest.raises(ValueError, match="pipeline hazard"):
+        repair_waits(image)
+    fixed = repair_waits(image, allow_repack=True)
+    padded = _splice_text(template, body.replace(producer, producer + "\ns_nop 15"), target)
+    assert verify_equivalence(padded, fixed)["verified"]
+    assert repair_waits(fixed) == fixed
+    out = np.zeros((256, 4), dtype=np.float32)
+    emulate_co(fixed, symbol="gemm_v2_lds_mfma", grid=(1, 1, 1), check_async=True,
+               args=(out, out.copy(), out.copy(), 0, 0, 0, 0))
+    np.testing.assert_array_equal(out, np.tile([9, 18, 9, 18], (256, 1)))
+
+
+@pytest.mark.parametrize("boundary", ["s_barrier", "s_waitcnt vmcnt(0)", "v_mov_b32 v2, 1", "s_mov_b64 exec, s[4:5]"])
+def test_repack_cannot_sink_mfma_read_across_fence_or_input_overwrite(boundary):
+    from mica import repair_waits
+
+    work = "v_mov_b32 v12, 42\n" * 12
+    body = f"""v_mfma_f32_16x16x4_f32 v[4:7], v2, v3, 0
+        v_pk_fma_f32 v[8:9], v[4:5], v[2:3], v[2:3]
+        {boundary}
+        {work}
+        s_endpgm"""
+    with pytest.raises(ValueError, match="insufficient independent work"):
+        repair_waits(_splice_text(_template("gfx942"), body, "gfx942"), allow_repack=True)

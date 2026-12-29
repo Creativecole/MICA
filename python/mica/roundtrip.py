@@ -112,8 +112,8 @@ def main(argv: list[str]) -> int:
 def repair_waits(image: bytes, *, allow_repack: bool = False) -> bytes:
     """Strengthen waits at fixed offsets, without claiming equivalence to a racy input.
 
-    With allow_repack, compact integer instructions or move independent work
-    into M0 delays within a block. Branch offsets and kernel size stay fixed.
+    With allow_repack, compact integer instructions, fill M0 delays or defer
+    packed MFMA reads within a block. Branch offsets and kernel size stay fixed.
     """
     return _native.repair_waits(bytes(image), allow_repack=allow_repack)
 

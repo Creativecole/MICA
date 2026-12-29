@@ -157,10 +157,13 @@ fn compact_instruction(ins: &ParsedInstruction) -> Option<String> {
     }
 }
 
-fn repair_region(
-    assembly: &str,
-    target: Target,
-) -> Result<(crate::flow::Flow, BTreeSet<usize>), String> {
+struct Region {
+    cfg: crate::flow::Flow,
+    dma: BTreeSet<usize>,
+    matrix: BTreeMap<usize, u32>,
+}
+
+fn repair_region(assembly: &str, target: Target) -> Result<Region, String> {
     let cfg = checked_flow(assembly)?;
     if cfg
         .instrs
@@ -171,9 +174,15 @@ fn repair_region(
     }
     let class = |i: &ParsedInstruction| lookup_op(&i.mnemonic, i.has_lds_mod()).map(|s| s.class);
     let mut inserts = BTreeSet::new();
-    for d in audit_flow_hazards(&cfg, target) {
-        let i = d.instr_index.ok_or("inconclusive hazard analysis")?;
-        if i == 0
+    let mut matrix = BTreeMap::new();
+    for (i, need, rule, producer) in crate::hazards::pipeline_hazards(&cfg, target) {
+        if rule == "MFMA_RAW_TO_VALU" && (1..=16).contains(&need) {
+            matrix.insert(i, need);
+            continue;
+        }
+        if rule != "SALU_WRITE_M0_TO_LDS_DMA"
+            || need != 1
+            || i == 0
             || class(&cfg.instrs[i]) != Some(OpClass::VmemLdsDma)
             || !matches!(cfg.instrs[i-1].operands.first(), Some(ParsedOperand::Named(r)) if r == "m0")
             || !matches!(
@@ -181,19 +190,32 @@ fn repair_region(
                 "s_mov_b32" | "s_add_u32"
             )
         {
-            return Err(format!("unsupported pipeline repair: {}", d.message));
+            return Err(format!(
+                "unsupported pipeline repair: {rule} after {producer}"
+            ));
         }
         inserts.insert(i);
     }
-    Ok((cfg, inserts))
+    Ok(Region {
+        cfg,
+        dma: inserts,
+        matrix,
+    })
 }
 
 /// Fund M0 delays or DS drains with shorter instructions. Any remaining
-/// M0 hazards must be scheduled and audited after re-decoding the image.
+/// M0 and MFMA hazards must be scheduled and audited after re-decoding the image.
 pub fn repack(assembly: &str, target: Target) -> Result<BTreeMap<usize, Repack>, String> {
-    let (cfg, mut inserts) = repair_region(assembly, target)?;
+    let Region {
+        cfg,
+        dma: mut inserts,
+        matrix,
+    } = repair_region(assembly, target)?;
     let class = |i: &ParsedInstruction| lookup_op(&i.mnemonic, i.has_lds_mod()).map(|s| s.class);
     let dma = !inserts.is_empty();
+    if !dma && !matrix.is_empty() {
+        return Ok(BTreeMap::new());
+    }
     if !dma {
         // A DS read may first be diagnosed at a later use. Drain at the
         // barrier that immediately follows the DS burst, before LDS reuse.
@@ -270,12 +292,16 @@ pub fn repack(assembly: &str, target: Target) -> Result<BTreeMap<usize, Repack>,
     Ok(edits)
 }
 
-/// Fill remaining M0 gaps with independent instructions in the same
-/// straight-line region, keeping all memory and synchronization order fixed.
+/// Fill M0 gaps and delay packed MFMA consumers inside straight-line regions.
+/// Keep memory and synchronization order fixed.
 /// The result indexes the input, including occurrences of repeated opcodes.
 pub fn schedule_delays(assembly: &str, target: Target) -> Result<Option<Vec<usize>>, String> {
-    let (cfg, inserts) = repair_region(assembly, target)?;
-    if inserts.is_empty() {
+    let Region {
+        cfg,
+        dma: inserts,
+        matrix,
+    } = repair_region(assembly, target)?;
+    if inserts.is_empty() && matrix.is_empty() {
         return Ok(None);
     }
     let n = cfg.instrs.len();
@@ -353,7 +379,71 @@ pub fn schedule_delays(assembly: &str, target: Target) -> Result<Option<Vec<usiz
         }
         start = end;
     }
+    if !matrix.is_empty() {
+        sink_matrix_reads(&cfg, target, &matrix, &rws, &mut order)?;
+    }
     Ok(Some(order))
+}
+
+fn sink_matrix_reads(
+    cfg: &crate::flow::Flow,
+    target: Target,
+    matrix: &BTreeMap<usize, u32>,
+    rws: &[dep::FullRw],
+    order: &mut [usize],
+) -> Result<(), String> {
+    let mut model = crate::hazards::HazardModel::new(cfg);
+    model.permute_range(0, order);
+    let fence = |i: usize| rws[i].is_fence || rws[i].spec_writes & dep::SPEC_EXEC != 0;
+    let linear = |i: usize| cfg.succs[i - 1] == [i] && cfg.preds[i] == [i - 1];
+    let mut start = 0;
+    while start < order.len() {
+        let src = order[start];
+        if !matrix.contains_key(&src) || model.consumer_clean(start, target) {
+            start += 1;
+            continue;
+        }
+        // Keep adjacent reads together. Sinking just the first past the
+        // second would move the second one state closer to its producer.
+        let mut end = start;
+        while end < order.len() && (end == start || linear(end)) {
+            let read = order[end];
+            if !matrix.contains_key(&read)
+                || cfg.instrs[read].mnemonic != "v_pk_fma_f32"
+                || fence(read)
+                || rws[read].spec_writes != 0
+            {
+                break;
+            }
+            end += 1;
+        }
+        let limit = end + 128;
+        while end > start && end < order.len() && end < limit && linear(end) {
+            let next = order[end];
+            if fence(next)
+                || matrix.contains_key(&next)
+                || order[start..end]
+                    .iter()
+                    .any(|&i| dep::regs_conflict(&rws[i], &rws[next]))
+            {
+                break;
+            }
+            model.rotate_right(start, end);
+            order[start..=end].rotate_right(1);
+            start += 1;
+            end += 1;
+            if (start..end).all(|i| model.consumer_clean(i, target)) {
+                break;
+            }
+        }
+        if start == end || !(start..end).all(|i| model.consumer_clean(i, target)) {
+            return Err(format!(
+                "insufficient independent work after MFMA at instruction {src}"
+            ));
+        }
+        start = end;
+    }
+    Ok(())
 }
 
 /// Build an unbounded reference in the original order with explicit delays
@@ -365,13 +455,20 @@ pub fn padded_reference(
     changes: &BTreeMap<usize, String>,
 ) -> Result<String, String> {
     use std::fmt::Write;
-    let (_, delayed) = repair_region(assembly, target)?;
+    let Region {
+        dma: delayed,
+        matrix,
+        ..
+    } = repair_region(assembly, target)?;
     let mut out = String::new();
     let mut i = 0;
     for item in mica_isa::parse_asm(assembly).map_err(|e| e.to_string())? {
         match item {
             mica_isa::AsmItem::Label { name, .. } => writeln!(out, "{name}:").unwrap(),
             mica_isa::AsmItem::Instruction(ins) => {
+                if let Some(need) = matrix.get(&i) {
+                    writeln!(out, "s_nop {}", need - 1).unwrap();
+                }
                 if delayed.contains(&i) {
                     out.push_str("s_nop 0\n");
                 }

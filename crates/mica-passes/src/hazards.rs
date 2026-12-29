@@ -295,6 +295,29 @@ pub(crate) fn audit_flow_hazards_clean(flow: &crate::flow::Flow, target: Target)
 
 /// Check physical dependencies directly on an already-constructed CFG flow.
 pub(crate) fn audit_flow_hazards(flow: &crate::flow::Flow, target: Target) -> Vec<Diag> {
+    pipeline_hazards(flow, target)
+        .map(|(instr_idx, need, rule, prod_text)| {
+            let ins = &flow.instrs[instr_idx];
+            Diag {
+                severity: Severity::Error,
+                kind: DiagKind::Hazard,
+                instr_index: Some(instr_idx),
+                byte_offset: ins.byte_offset,
+                line: Some(ins.line),
+                instr_text: ins.text.clone(),
+                message: format!(
+                    "{rule}: needs {need} more wait state(s) (`s_nop {}`) after `{prod_text}`",
+                    need - 1
+                ),
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn pipeline_hazards(
+    flow: &crate::flow::Flow,
+    target: Target,
+) -> impl Iterator<Item = (usize, u32, &'static str, String)> + '_ {
     let sites: Vec<_> = flow
         .instrs
         .iter()
@@ -318,48 +341,37 @@ pub(crate) fn audit_flow_hazards(flow: &crate::flow::Flow, target: Target) -> Ve
             }
         })
         .collect();
-    let mut diags = Vec::new();
     let mut seen = vec![Visit::default(); sites.len()];
-    for (instr_idx, ins) in flow.instrs.iter().enumerate() {
-        if !flow.reachable[instr_idx] {
-            continue;
-        }
-        let history = history(
-            &mut seen,
-            &sites,
-            |at| &flow.preds[at],
-            &flow.reachable,
-            instr_idx,
-        );
-        let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
-        let (reads, writes, is_mfma_ab, is_mfma_c) = asm_reg_sets(ins, spec);
-        let lane_sel = asm_lane_select_mask(ins);
-        if let Some((need, rule, prod_text)) = check_consumer_need(
-            &history,
-            &ins.mnemonic,
-            spec,
-            target,
-            &reads,
-            &writes,
-            &lane_sel,
-            &is_mfma_ab,
-            &is_mfma_c,
-        ) {
-            diags.push(Diag {
-                severity: Severity::Error,
-                kind: DiagKind::Hazard,
-                instr_index: Some(instr_idx),
-                byte_offset: ins.byte_offset,
-                line: Some(ins.line),
-                instr_text: ins.text.clone(),
-                message: format!(
-                    "{rule}: needs {need} more wait state(s) (`s_nop {}`) after `{prod_text}`",
-                    need - 1
-                ),
-            });
-        }
-    }
-    diags
+    flow.instrs
+        .iter()
+        .enumerate()
+        .filter_map(move |(instr_idx, ins)| {
+            if !flow.reachable[instr_idx] {
+                return None;
+            }
+            let history = history(
+                &mut seen,
+                &sites,
+                |at| &flow.preds[at],
+                &flow.reachable,
+                instr_idx,
+            );
+            let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
+            let (reads, writes, is_mfma_ab, is_mfma_c) = asm_reg_sets(ins, spec);
+            let lane_sel = asm_lane_select_mask(ins);
+            check_consumer_need(
+                &history,
+                &ins.mnemonic,
+                spec,
+                target,
+                &reads,
+                &writes,
+                &lane_sel,
+                &is_mfma_ab,
+                &is_mfma_c,
+            )
+            .map(|(need, rule, producer)| (instr_idx, need, rule, producer))
+        })
 }
 
 fn has_ascii_ci(hay: &str, needle: &[u8]) -> bool {

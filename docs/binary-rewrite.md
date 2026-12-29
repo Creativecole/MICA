@@ -96,6 +96,12 @@ compares the result with the same block in its original order, padded with
 explicit delays and the strengthened waits. Branch offsets, kernel size and
 non-code bytes stay fixed.
 
+For an MFMA result read too early by `v_pk_fma_f32`, the scheduler moves
+adjacent packed consumers together. It checks the target's wait states
+after each move and keeps the first safe position. A conflicting register
+access, fence or control-flow boundary stops the search. The reference
+uses explicit NOPs for the missing states on the original paths.
+
 The repaired image must pass a fresh decode and wait and hazard checks.
 Only that image can serve as the baseline for a subsequent rewrite.
 Repair makes no equivalence claim about the original.
@@ -151,7 +157,8 @@ The two renormalization settings of a top-k kernel count as two launches.
 The full-cache check returns 1 if any image is rejected and writes the
 reasons to `results`. The pinned CPU run accepted 35 of 80 originals.
 `--analyze-repairs` reports the other 45 separately. Seven passed after
-fixed-offset repairs and 21 after repacking. Of the 17 still blocked, five
+fixed-offset repairs and 25 after repacking, including four block-scaled
+FP8 GEMMs with both M0 and MFMA hazards. Of the 13 still blocked, seven
 lack a safe local M0 delay and one lacks a DS drain before a barrier.
 `--analyze-barriers` limits the analysis to fixed-offset repairs on inputs
 with barrier diagnostics. Neither option writes a modified binary.

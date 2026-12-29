@@ -416,6 +416,8 @@ def test_repair_benchmark_does_not_reclassify_rejected_originals(tmp_path):
 @pytest.mark.parametrize("path", [
     "hsa/gfx942/fmoe_2stages/fmoe_stage1_bf16_pertokenFp8_doweight_g1u1_16x64_6tg_pf2.co",
     "hsa/gfx942/fmoe_2stages/fmoe_stage1_bf16_pertokenFp8_g1u1_16x64_6tg_pf2.co",
+    "hsa/gfx942/fp8gemm_blockscale/fp8gemm_bf16_blockscale_BpreShuffle_32x128.co",
+    "hsa/gfx942/fp8gemm_blockscale/fp8gemm_bf16_blockscale_BpreShuffle_48x128.co",
     "hsa/gfx942/i8gemm/I8gemm_bf16_perTokenI8_BpreShuffle_16x128.co",
     "hsa/gfx942/i8gemm/I8gemm_bf16_perTokenI8_BpreShuffle_32x128.co",
     "hsa/gfx950/f4f6gemm/f4f6gemm_bf16_per1x32Fp4Fp6_m32_s0_a4_t.co",
@@ -429,6 +431,8 @@ def test_repair_benchmark_does_not_reclassify_rejected_originals(tmp_path):
     "hsa/gfx950/fmha_v4_fwd/fwd_hd128_bf16fp8_sparse_64x64.co",
     "hsa/gfx950/fmoe_2stages/fmoe_stage1_bf16_pertokenFp8_doweight_g1u1_16x64_6tg_pf2.co",
     "hsa/gfx950/fmoe_2stages/fmoe_stage1_bf16_pertokenFp8_g1u1_16x64_6tg_pf2.co",
+    "hsa/gfx950/fp8gemm_blockscale/fp8gemm_bf16_blockscale_BpreShuffle_32x128.co",
+    "hsa/gfx950/fp8gemm_blockscale/fp8gemm_bf16_blockscale_BpreShuffle_48x128.co",
     "hsa/gfx950/i8gemm/I8gemm_bf16_perTokenI8_BpreShuffle_16x128.co",
     "hsa/gfx950/i8gemm/I8gemm_bf16_perTokenI8_BpreShuffle_32x128.co",
 ])
@@ -465,6 +469,8 @@ def test_aiter_m0_repair_preserves_layout_and_memory_order(path):
      "insufficient local space"),
     ("hsa/gfx942/bf16gemm/bf16gemm_fp32bf16_tn_32x64_bshuffle_splitk_clean.co",
      "insufficient local space"),
+    ("hsa/gfx942/fmha_v3_fwd/MI308/fwd_hd128_bf16_rtz.co", "insufficient local space"),
+    ("hsa/gfx942/fmha_v3_fwd/MI308/fwd_hd128_bf16_rtz_group.co", "insufficient local space"),
     ("hsa/gfx942/mla/MLA_A16W16_1TG_4W_32mx1_16nx1_Coex0_Msk1_QH16_Q1.co",
      "insufficient local space"),
     ("hsa/gfx950/bf16gemm/bf16gemm_fp32bf16_tn_32x64_bshuffle_splitk.co",

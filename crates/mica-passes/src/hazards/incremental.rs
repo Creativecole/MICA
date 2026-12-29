@@ -193,7 +193,7 @@ impl<'a> HazardModel<'a> {
         (0..self.affected.len()).all(|i| self.consumer_clean(self.affected[i], target))
     }
 
-    pub(super) fn consumer_clean(&mut self, consumer: usize, target: Target) -> bool {
+    pub(crate) fn consumer_clean(&mut self, consumer: usize, target: Target) -> bool {
         // A NOP contributes delay along a path but never consumes a producer.
         // Deleted runs still have CFG nodes until the cleanup pass commits.
         if self.mnemonics[consumer] == "s_nop" {
