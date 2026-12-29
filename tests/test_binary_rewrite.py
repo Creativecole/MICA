@@ -1040,3 +1040,108 @@ def test_repack_cannot_sink_mfma_read_across_fence_or_input_overwrite(boundary):
         s_endpgm"""
     with pytest.raises(ValueError, match="insufficient independent work"):
         repair_waits(_splice_text(_template("gfx942"), body, "gfx942"), allow_repack=True)
+
+
+def _m0_pair(update, kill):
+    return f"""
+        s_add_u32 m0, 0, s8
+        buffer_load_dword v0, s[4:7], 0 offen lds
+        {update}
+        buffer_load_dword v1, s[4:7], 0 offen lds
+        {kill}
+        v_mov_b32 v2, 42
+        s_waitcnt vmcnt(0)
+        s_barrier
+        s_endpgm
+    """
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_repack_uses_m0_increment_only_when_scc_is_dead(target):
+    from mica import repair_waits
+
+    body = _m0_pair("s_add_u32 m0, 0x100, s8", "s_add_u32 s9, 1, s9")
+    image = _splice_text(_template(target), body, target)
+    fixed = repair_waits(image, allow_repack=True)
+    assert len(fixed) == len(image)
+    assert repair_waits(fixed) == fixed
+    assert "s_addk_i32 m0," in roundtrip_co(fixed).assembly
+
+
+@pytest.mark.parametrize("update, kill", [
+    ("s_add_u32 m0, 0x100, s9", "s_add_u32 s9, 1, s9"),
+    ("s_add_u32 m0, 0x8000, s8", "s_add_u32 s9, 1, s9"),
+    ("s_add_u32 m0, 0x100, s8", "s_addc_u32 s9, 1, s9"),
+    ("s_add_u32 m0, 0x100, s8", "s_cselect_b32 s9, 1, s9"),
+])
+def test_repack_refuses_unproven_m0_steps(update, kill):
+    from mica import repair_waits
+
+    image = _splice_text(_template("gfx942"), _m0_pair(update, kill), "gfx942")
+    with pytest.raises(ValueError, match="insufficient local space"):
+        repair_waits(image, allow_repack=True)
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+@pytest.mark.parametrize("join, accepted", [
+    ("s_add_u32 s9, 0x900, s8", True),
+    ("s_add_u32 s9, 0x800, s8", False),
+    ("s_mov_b64 s[8:9], s[10:11]", False),
+])
+def test_m0_base_delta_must_agree_on_every_incoming_path(target, join, accepted):
+    from mica import repair_waits
+
+    # The first add sets SCC. One arm may redefine either scalar base.
+    label = ".L14" if join.startswith("s_add") else ".L10"
+    body = f"""
+        s_add_u32 s9, 0x900, s8
+        s_cbranch_scc1 {label}
+        {join}
+        {label}:
+        s_add_u32 m0, 0x200, s9
+        v_mfma_f32_16x16x16_bf16 v[32:35], v[8:9], v[10:11], 0
+        global_load_lds_dword v[0:1], off
+        s_add_u32 m0, 0x280, s8
+        global_load_lds_dword v[2:3], off
+        s_add_u32 m0, 0x280, s9
+        global_load_lds_dword v[4:5], off
+        s_add_u32 s10, 1, s10
+        s_waitcnt vmcnt(0)
+        s_endpgm
+    """
+    image = _splice_text(_template(target), body, target)
+    if not accepted:
+        with pytest.raises(ValueError, match="insufficient local space"):
+            repair_waits(image, allow_repack=True)
+        return
+    fixed = repair_waits(image, allow_repack=True)
+    assert repair_waits(fixed) == fixed
+    assert roundtrip_co(fixed).assembly.count("s_addk_i32 m0,") == 2
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+@pytest.mark.parametrize("kill", ["s_add_i32", "s_addc_u32"])
+def test_m0_increment_and_signed_subtraction_fund_separate_delays(target, kill):
+    from mica import repair_waits
+
+    body = f"""s_add_u32 m0, 0x880, m0
+        buffer_load_dword v4, s[12:15], s60 offen lds
+        {kill} s60, s43, s60
+        s_waitcnt vmcnt(0)
+        s_branch .L1c
+        .L1c:
+        v_mfma_f32_16x16x4_f32 v[4:7], v2, v3, 0
+        v_sub_i32 v16, s40, v30
+        v_max3_f32 v25, v4, v5, v28
+        s_endpgm"""
+    image = _splice_text(_template(target), body, target)
+    if kill == "s_addc_u32":
+        with pytest.raises(ValueError, match="insufficient local space"):
+            repair_waits(image, allow_repack=True)
+        return
+    fixed = repair_waits(image, allow_repack=True)
+    asm = roundtrip_co(fixed).assembly
+    assert "s_addk_i32 m0, 2176" in asm
+    assert "v_sub_u32 v16, s40, v30" in asm
+    assert "s_branch .L1c" in asm
+    assert repair_waits(fixed) == fixed

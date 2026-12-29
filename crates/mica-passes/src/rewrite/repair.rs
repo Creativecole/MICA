@@ -112,7 +112,7 @@ pub enum Repack {
     /// Replace a plain integer instruction with its compact encoding.
     Compact(String),
     /// Insert a single delay or drain before the original instruction.
-    Before(&'static str),
+    Before(String),
 }
 
 fn compact_instruction(ins: &ParsedInstruction) -> Option<String> {
@@ -187,7 +187,7 @@ fn repair_region(assembly: &str, target: Target) -> Result<Region, String> {
             || !matches!(cfg.instrs[i-1].operands.first(), Some(ParsedOperand::Named(r)) if r == "m0")
             || !matches!(
                 cfg.instrs[i - 1].mnemonic.as_str(),
-                "s_mov_b32" | "s_add_u32"
+                "s_mov_b32" | "s_add_u32" | "s_addk_i32"
             )
         {
             return Err(format!(
@@ -201,6 +201,217 @@ fn repair_region(assembly: &str, target: Target) -> Result<Region, String> {
         dma: inserts,
         matrix,
     })
+}
+
+fn literal_add(ins: &ParsedInstruction) -> Option<(&ParsedOperand, i64, u16)> {
+    let [dst, ParsedOperand::Int(off), ParsedOperand::Reg {
+        file: RegFile::S,
+        start,
+        count: 1,
+    }] = ins.operands.as_slice()
+    else {
+        return None;
+    };
+    (ins.mnemonic == "s_add_u32"
+        && ins.mods.is_empty()
+        && ins.op_abs | ins.op_neg | ins.op_sext == 0
+        && *start < 102
+        && (0..=i64::from(i32::MAX)).contains(off))
+    .then_some((dst, *off, *start))
+}
+
+fn m0_address(ins: &ParsedInstruction) -> Option<(u16, i64)> {
+    let (dst, off, base) = literal_add(ins)?;
+    matches!(dst, ParsedOperand::Named(r) if r == "m0").then_some((base, off))
+}
+
+// Fold at most three consecutive scalar definitions back to a common
+// base. Each step substitutes the old source, including for in-place adds.
+fn defined_delta(cfg: &crate::flow::Flow, mut i: usize, mut a: u16, mut b: u16) -> Option<i64> {
+    let mut delta = 0;
+    for _ in 0..3 {
+        let (
+            ParsedOperand::Reg {
+                file: RegFile::S,
+                start,
+                count: 1,
+            },
+            off,
+            base,
+        ) = literal_add(&cfg.instrs[i])?
+        else {
+            return None;
+        };
+        if *start == a {
+            a = base;
+            delta -= off;
+        } else if *start == b {
+            b = base;
+            delta += off;
+        } else {
+            return None;
+        }
+        if a == b {
+            return Some(delta);
+        }
+        if i == 0 || cfg.preds[i] != [i - 1] {
+            return None;
+        }
+        i -= 1;
+    }
+    None
+}
+
+// Every path from entry must establish the same b - a. Stop at the first
+// possible clobber, including overlapping register tuples on backedges.
+fn base_delta(cfg: &crate::flow::Flow, at: usize, a: u16, b: u16) -> Option<i64> {
+    if a == b {
+        return Some(0);
+    }
+    if at == 0 || !cfg.reachable[at] {
+        return None;
+    }
+    let mut seen = vec![false; cfg.instrs.len()];
+    let mut work = cfg.preds[at].to_vec();
+    let mut delta = None;
+    while let Some(i) = work.pop() {
+        if seen[i] || !cfg.reachable[i] {
+            continue;
+        }
+        seen[i] = true;
+        let ins = &cfg.instrs[i];
+        if ins.mnemonic.contains("movrel") {
+            return None;
+        }
+        // Only these two instructions have a known read-only source
+        // position here. Treat any other mention as a potential write.
+        let operands = match ins.mnemonic.as_str() {
+            "s_mov_b32" | "s_add_u32" => ins.operands.get(..1)?,
+            _ => &ins.operands,
+        };
+        if operands.iter().any(|op| {
+            matches!(op,
+            ParsedOperand::Reg { file: RegFile::S, start, count }
+                if a.wrapping_sub(*start) < *count || b.wrapping_sub(*start) < *count)
+        }) {
+            let value = defined_delta(cfg, i, a, b)?;
+            if delta.replace(value).is_some_and(|prior| prior != value) {
+                return None;
+            }
+        } else if i == 0 {
+            return None;
+        } else {
+            work.extend(&cfg.preds[i]);
+        }
+    }
+    delta
+}
+
+// ADDK wraps like ADD but sets signed overflow instead of carry. Between
+// two address updates allow only a direct-to-LDS load and an optional
+// matrix op. The next scalar add must kill SCC before any use.
+fn compact_m0_step(
+    cfg: &crate::flow::Flow,
+    range: std::ops::Range<usize>,
+    i: usize,
+) -> Option<(String, bool)> {
+    let code = &cfg.instrs[range.clone()];
+    let j = i - range.start;
+    let (next, new) = m0_address(&code[j])?;
+    if new <= 64 || j < 2 {
+        return None;
+    }
+    let matrix = |ins: &ParsedInstruction| {
+        ins.mnemonic == "v_mfma_f32_16x16x16_bf16"
+            && ins.operands.iter().all(|op| {
+                matches!(
+                    op,
+                    ParsedOperand::Reg {
+                        file: RegFile::V | RegFile::A,
+                        ..
+                    } | ParsedOperand::Int(_)
+                )
+            })
+    };
+    let dma = |ins: &ParsedInstruction| {
+        (ins.mnemonic == "buffer_load_dword" && ins.has_lds_mod()
+            || ins.mnemonic == "global_load_lds_dword")
+            && dep::full_rw(ins).spec_reads & dep::SPEC_SCC == 0
+    };
+    let prev = (j - 2).checked_sub(usize::from(matrix(&code[j - 2])))?;
+    let (base, old) = m0_address(&code[prev])?;
+    let second = j + 1 + usize::from(matrix(code.get(j + 1)?));
+    let kill = code.get(second + 1)?;
+    if !dma(&code[j - 1])
+        || !dma(&code[second])
+        || kill.mnemonic != "s_add_u32"
+        || dep::full_rw(kill).spec_reads & dep::SPEC_SCC != 0
+    {
+        return None;
+    }
+    let step = base_delta(cfg, range.start + prev, base, next)? + new - old;
+    let imm = i16::try_from(step).ok()?;
+    Some((format!("s_addk_i32 m0, {imm}"), base != next))
+}
+
+// In-place integer increments need no base proof. Only discard the
+// unsigned carry if a subsequent add overwrites it before any reader.
+fn compact_m0_increment(code: &[crate::flow::Instruction]) -> Option<String> {
+    let (ins, rest) = code.split_first()?;
+    let [ParsedOperand::Named(dst), ParsedOperand::Int(k), ParsedOperand::Named(src)] =
+        ins.operands.as_slice()
+    else {
+        return None;
+    };
+    if dst != "m0"
+        || src != "m0"
+        || ins.mnemonic != "s_add_u32"
+        || !ins.mods.is_empty()
+        || ins.op_abs | ins.op_neg | ins.op_sext != 0
+        || !(65..=32767).contains(k)
+    {
+        return None;
+    }
+    for next in rest.iter().take(4) {
+        if dep::full_rw(next).spec_reads & dep::SPEC_SCC != 0 {
+            return None;
+        }
+        match next.mnemonic.as_str() {
+            "s_add_i32" | "s_add_u32" => return Some(format!("s_addk_i32 m0, {k}")),
+            "buffer_load_dword" | "v_mfma_f32_32x32x8_bf16" => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+// Without saturation both encodings subtract modulo 2^32 and leave VCC
+// untouched. VOP2 requires the scalar first and a vector second source.
+fn compact_sub(ins: &ParsedInstruction) -> Option<String> {
+    use ParsedOperand::Reg;
+    let [Reg {
+        file: RegFile::V,
+        start: dst,
+        count: 1,
+    }, Reg {
+        file: RegFile::S,
+        start: s,
+        count: 1,
+    }, Reg {
+        file: RegFile::V,
+        start: v,
+        count: 1,
+    }] = ins.operands.as_slice()
+    else {
+        return None;
+    };
+    (ins.mnemonic == "v_sub_i32"
+        && ins.mods.is_empty()
+        && ins.op_abs | ins.op_neg | ins.op_sext == 0
+        && *dst < 256
+        && *v < 256
+        && *s < 102)
+        .then(|| format!("v_sub_u32 v{dst}, s{s}, v{v}"))
 }
 
 /// Fund M0 delays or DS drains with shorter instructions. Any remaining
@@ -249,11 +460,21 @@ pub fn repack(assembly: &str, target: Target) -> Result<BTreeMap<usize, Repack>,
         let need = inserts.range(range.clone());
         let count = need.clone().count();
         if count == 0 {
+            // A masked tail can use its own subtraction to pay for the
+            // first early matrix read. Re-audit all subsequent consumers.
+            if let Some((&read, &states)) = matrix.range(range.clone()).next() {
+                if let Some((j, op)) =
+                    (range.start..read).find_map(|j| Some((j, compact_sub(&cfg.instrs[j])?)))
+                {
+                    edits.insert(j, Repack::Compact(op));
+                    edits.insert(read, Repack::Before(format!("s_nop {}", states - 1)));
+                }
+            }
             continue;
         }
         let mut adds = BTreeMap::new();
         let mut extra = Vec::new();
-        for j in range {
+        for j in range.clone() {
             let ins = &cfg.instrs[j];
             if let Some(op) = compact_instruction(ins) {
                 if ins.mnemonic == "v_add_u32_e64" {
@@ -263,9 +484,46 @@ pub fn repack(assembly: &str, target: Target) -> Result<BTreeMap<usize, Repack>,
                 }
             }
         }
-        // Partial NOP insertion can split a schedulable region. Try
-        // scheduling the intact block if it cannot cover every gap.
+        if dma && !matrix.is_empty() {
+            // A taken edge may skip the entire masking sequence. Insert
+            // the delay before the branch, preserving its byte offset.
+            let branch = end - 1;
+            let states = cfg.succs[branch].iter().filter_map(|i| matrix.get(i)).max();
+            let pad = states.filter(|_| cfg.instrs[branch].mnemonic.starts_with("s_cbranch_"));
+            let budget = count + usize::from(pad.is_some());
+            let missing = budget.saturating_sub(adds.len() + extra.len());
+            extra.extend(
+                range
+                    .clone()
+                    .filter_map(|j| Some((j, compact_m0_increment(&cfg.instrs[j..end])?)))
+                    .take(missing),
+            );
+            if let Some(states) = pad {
+                if adds.len() + extra.len() >= budget {
+                    if let Some((j, op)) = extra.pop().or_else(|| adds.pop_first()) {
+                        edits.insert(j, Repack::Compact(op));
+                        edits.insert(branch, Repack::Before(format!("s_nop {}", states - 1)));
+                    }
+                }
+            }
+        }
+        // Keep the existing full-coverage plan when possible. Otherwise
+        // shorten only the repeated M0 steps and schedule the remaining gaps.
         if dma && adds.len() + extra.len() < count {
+            let steps: Vec<_> = range
+                .clone()
+                .filter_map(|j| Some((j, compact_m0_step(&cfg, range.clone(), j)?)))
+                .take(count)
+                .collect();
+            // Changing bases adds an M0 dependency. Partial coverage can
+            // strand gaps in a different DMA burst behind a wait or barrier.
+            if steps.len() < count && steps.iter().any(|(_, (_, changes_base))| *changes_base) {
+                continue;
+            }
+            for (&i, (j, (op, _))) in need.zip(steps) {
+                edits.insert(j, Repack::Compact(op));
+                edits.insert(i, Repack::Before(delay.into()));
+            }
             continue;
         }
         for &i in need {
@@ -283,7 +541,7 @@ pub fn repack(assembly: &str, target: Target) -> Result<BTreeMap<usize, Repack>,
                 })
                 .ok_or("insufficient local space for pipeline repair")?;
             edits.insert(j, Repack::Compact(op));
-            edits.insert(i, Repack::Before(delay));
+            edits.insert(i, Repack::Before(delay.into()));
         }
     }
     if inserts.is_empty() {
