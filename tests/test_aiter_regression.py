@@ -571,3 +571,18 @@ def test_bf16_splitk_repair_and_schedule_match_cpu(target, variant, splits):
     fixed = repair_waits(image, allow_repack=True)
     replay(fixed)
     replay(optimize_binary(fixed).rebuilt)
+
+
+@pytest.mark.parametrize("dtype", ["bf16", "fp16"])
+def test_aiter_split_reduce_preserves_dispatch_and_checks_both_bodies(dtype):
+    from mica import optimize_binary, optimize_waits, roundtrip_co, verify_equivalence
+
+    cache, online = _require_aiter_source()
+    path = f"hsa/gfx950/reduce/pa_p16_d128_reduce_ps_{dtype}.co"
+    image = run_aiter_kernels._load_image(path, cache_dir=cache, download=online)
+    start = roundtrip_co(image).offset
+    for rewrite in (optimize_binary, optimize_waits):
+        result = rewrite(image)
+        assert result.rebuilt[:start + 0x208] == image[:start + 0x208]
+        assert result.after_instrs < result.before_instrs
+        assert verify_equivalence(image, result.rebuilt)["kernels_checked"] == 2

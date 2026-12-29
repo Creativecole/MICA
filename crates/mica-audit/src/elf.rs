@@ -589,6 +589,61 @@ pub fn select_kernel(
     selected.ok_or_else(|| ElfError("no matching kernel for requested target and symbol".into()))
 }
 
+// A split entry can tail-dispatch through a stub before the first symbol.
+// Match the complete encoding, including the carry into the high PC word.
+// Neither the stub nor the selector is part of the mutable slice.
+fn split_dispatch_prefix(text: &[u8], kernels: &[KernelEntry], target: Target) -> Option<usize> {
+    use mica_isa::{encode_instruction_for_target, parse_asm, AsmItem};
+
+    let [split, direct] = kernels else {
+        return None;
+    };
+    if target != Target::Gfx950 || split.vaddr % 4 != 0 || direct.vaddr % 4 != 0 {
+        return None;
+    }
+    let pc = split.vaddr.checked_sub(0x100)?.checked_add(0x10)?;
+    let delta = u32::try_from(direct.vaddr.checked_sub(pc)?).ok()?;
+    // Both paths leave the kernarg pointer intact and have drained all
+    // loads before entering either independently verified body.
+    let stub = format!(
+        "
+        s_mov_b32 s2, s16
+        s_mov_b32 s3, s17
+        s_mov_b32 s4, s18
+        s_getpc_b64 s[6:7]
+        s_add_u32 s6, s6, {delta}
+        s_addc_u32 s7, s7, 0
+        s_setpc_b64 s[6:7]"
+    );
+    let loader = "
+        s_load_dwordx2 s[2:3], s[0:1], 0x30
+        s_load_dwordx8 s[4:11], s[0:1], 0x38
+        s_load_dwordx4 s[12:15], s[0:1], 0x58
+        s_waitcnt lgkmcnt(0)
+        s_branch .Lselector";
+    let selector = "s_cmp_eq_u32 s4, 1\ns_cbranch_scc0 .Lstub";
+    let mut expected = Vec::new();
+    for (start, asm) in [(0, stub.as_str()), (0x100, loader), (0x200, selector)] {
+        while expected.len() < start {
+            expected.extend(0xbf800000u32.to_le_bytes());
+        }
+        for item in parse_asm(asm).ok()? {
+            let AsmItem::Instruction(ins) = item else {
+                return None;
+            };
+            let dest = match ins.mnemonic.as_str() {
+                "s_branch" => Some(0x200),
+                "s_cbranch_scc0" => Some(0),
+                _ => None,
+            };
+            let rel = dest.map(|byte| (byte - expected.len() as i16 - 4) / 4);
+            expected.extend(encode_instruction_for_target(&ins, rel, target).ok()?);
+        }
+    }
+    let frozen = expected.len() - 0x100;
+    (split.code_size > frozen && text.starts_with(&expected)).then_some(frozen)
+}
+
 /// Return disjoint kernel slices in file order. An unsafe member rejects the whole rewrite.
 pub fn rewritable_kernel_slices(image: &[u8]) -> Result<Vec<KernelTextSlice>, ElfError> {
     let mut slices = Vec::new();
@@ -654,15 +709,28 @@ pub fn rewritable_kernel_slices(image: &[u8]) -> Result<Vec<KernelTextSlice>, El
             }
             let offset = text.start + (k.vaddr - sec.addr) as usize;
             let limit = k.vaddr + k.code_size as u64;
-            if offset < cursor
-                || k.code_size == 0
-                || k.code_size % 4 != 0
-                || !padding(&elf[cursor..offset])
-            {
+            if offset < cursor || k.code_size == 0 || k.code_size % 4 != 0 {
                 return Err(ElfError(
                     "overlapping, unaligned or unaccounted kernel text".into(),
                 ));
             }
+            let frozen = if padding(&elf[cursor..offset]) {
+                0
+            } else if cursor == text.start
+                && offset - cursor == 0x100
+                && !syms.iter().any(|s| {
+                    usize::from(s.section) == idx
+                        && s.value < k.vaddr
+                        && !(s.local && s.kind == 0 && s.size == 0)
+                })
+            {
+                split_dispatch_prefix(&elf[text.clone()], &obj.kernels, target)
+                    .ok_or_else(|| ElfError("unrecognized kernel dispatch prefix".into()))?
+            } else {
+                return Err(ElfError(
+                    "unaccounted executable code between kernels".into(),
+                ));
+            };
             if let (Some((addr, _)), Some(desc)) = (&k.descriptor_image, &k.descriptor) {
                 if addr.checked_add_signed(desc.entry_byte_offset) != Some(k.vaddr) {
                     return Err(ElfError("kernel descriptor entry mismatch".into()));
@@ -684,8 +752,8 @@ pub fn rewritable_kernel_slices(image: &[u8]) -> Result<Vec<KernelTextSlice>, El
             slices.push(KernelTextSlice {
                 name: k.name.clone(),
                 target,
-                file_offset: base + offset,
-                len: k.code_size,
+                file_offset: base + offset + frozen,
+                len: k.code_size - frozen,
             });
             cursor = offset + k.code_size;
         }

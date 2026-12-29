@@ -63,16 +63,17 @@ def test_mismatched_or_overlapping_members():
         optimize_binary(bytes(bad))
 
 
-def _linked(tmp_path, target):
+def _linked(tmp_path, target, *, stub="", loader=""):
     from tests._llvm import mc_command, require_llvm_tools
 
     mc, lld = require_llvm_tools()
-    asm = "".join(f"""
+    asm = stub + "".join(f"""
 .text
 .p2align 8
 .globl {name}
 .type {name},@function
 {name}:
+    {loader if name == "first" else ""}
     s_waitcnt vmcnt(0)
     v_mov_b32 v1, {value}
     s_endpgm
@@ -90,6 +91,50 @@ def _linked(tmp_path, target):
                     "-o", str(obj)], input=asm, text=True, check=True)
     subprocess.run([lld, "-shared", "-o", str(co), str(obj)], check=True)
     return co.read_bytes()
+
+
+def test_split_dispatch_is_frozen_and_must_target_the_second_entry(tmp_path):
+    stub = """
+    .text
+.Lstub:
+    s_mov_b32 s2, s16
+    s_mov_b32 s3, s17
+    s_mov_b32 s4, s18
+    s_getpc_b64 s[6:7]
+    s_add_u32 s6, s6, 0x2f0
+    s_addc_u32 s7, s7, 0
+    s_setpc_b64 s[6:7]
+    .rept 56
+    s_nop 0
+    .endr
+    """
+    loader = """
+    s_load_dwordx2 s[2:3], s[0:1], 0x30
+    s_load_dwordx8 s[4:11], s[0:1], 0x38
+    s_load_dwordx4 s[12:15], s[0:1], 0x58
+    s_waitcnt lgkmcnt(0)
+    s_branch .Ltest
+    .rept 56
+    s_nop 0
+    .endr
+.Ltest:
+    s_cmp_eq_u32 s4, 1
+    s_cbranch_scc0 .Lstub
+    """
+    image = _linked(tmp_path, "gfx950", stub=stub, loader=loader)
+    start = roundtrip_co(image).offset
+    result = optimize_binary(image)
+    assert (result.before_waits, result.after_waits) == (2, 0)
+    assert result.rebuilt[:start + 0x208] == image[:start + 0x208]
+    assert verify_equivalence(image, result.rebuilt)["kernels_checked"] == 2
+    # Corrupt the PC delta, carry, padding, wait and selector independently.
+    for offset in (0x14, 0x18, 0x20, 0x118, 0x11c, 0x200, 0x204):
+        bad = bytearray(image)
+        bad[start + offset] ^= 4
+        with pytest.raises(ValueError, match="dispatch prefix"):
+            optimize_binary(bytes(bad))
+        with pytest.raises(ValueError, match="layout changed"):
+            verify_equivalence(image, bytes(bad))
 
 
 @pytest.mark.parametrize("target", ["gfx942", "gfx950"])
