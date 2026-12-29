@@ -317,6 +317,8 @@ fn repack_for_waits(bytes: &[u8], original: &VerifiedText) -> Result<Vec<u8>, St
         if let Some(edit) = edits.get(&i) {
             let text: &str = match edit {
                 Repack::Compact(text) if word.size == 8 => text,
+                Repack::Replace(text) if word.size == 4 => text,
+                Repack::Remove if word.size == 4 => continue,
                 Repack::Before(text) => text,
                 _ => return Err("invalid compact instruction width".into()),
             };
@@ -326,7 +328,7 @@ fn repack_for_waits(bytes: &[u8], original: &VerifiedText) -> Result<Vec<u8>, St
                 return Err("unexpected pipeline repair encoding".into());
             }
             output.extend(encoded);
-            if matches!(edit, Repack::Compact(_)) {
+            if !matches!(edit, Repack::Before(_)) {
                 continue;
             }
         }

@@ -437,6 +437,7 @@ def test_repair_benchmark_does_not_reclassify_rejected_originals(tmp_path):
     "hsa/gfx950/f6gemm/f6gemm_bf16_per1x32Fp6_dmabig_swz0.co",
     "hsa/gfx950/fmha_v4_fwd/fwd_hd128_bf16fp8_sparse_64x64.co",
     "hsa/gfx950/fmha_v4_fwd/fwd_hd128_bf16_sparse_64x64.co",
+    "hsa/gfx950/fmoe/swiglu_oai/fmoe_bf16_pertokenMXfp4_g1u1_flat_vs_swiglu_oai_16x32.co",
     "hsa/gfx950/fmoe_2stages/fmoe_stage1_bf16_pertokenFp8_doweight_g1u1_16x64_6tg_pf2.co",
     "hsa/gfx950/fmoe_2stages/fmoe_stage1_bf16_pertokenFp8_g1u1_16x64_6tg_pf2.co",
     "hsa/gfx950/fp8gemm_blockscale/fp8gemm_bf16_blockscale_BpreShuffle_32x128.co",
@@ -472,13 +473,19 @@ def test_aiter_m0_repair_preserves_layout_and_memory_order(path):
     assert verify_equivalence(fixed, optimize_binary(fixed).rebuilt)["verified"]
 
 
-def test_aiter_repack_rejects_missing_ds_drains():
-    from mica import repair_waits
+@pytest.mark.parametrize("suffix", ["", "_ps"])
+def test_aiter_mla_shared_indirect_return_stays_blocked(suffix):
+    from mica import optimize_binary, repair_waits, roundtrip_co
 
     cache, online = _require_aiter_source()
-    path = "hsa/gfx950/fmoe/swiglu_oai/fmoe_bf16_pertokenMXfp4_g1u1_flat_vs_swiglu_oai_16x32.co"
+    path = f"hsa/gfx950/mla_v4/mla_a8w8_qh64_qseqlen1_gqaratio64_nm{suffix}.co"
     image = run_aiter_kernels._load_image(path, cache_dir=cache, download=online)
-    with pytest.raises(ValueError, match="insufficient wait slots"):
+    asm = roundtrip_co(image).assembly
+    assert asm.count("s_getpc_b64 vcc") == 70
+    assert asm.count("s_setpc_b64 vcc") == 1
+    with pytest.raises(ValueError, match="unsupported control flow"):
+        optimize_binary(image)
+    with pytest.raises(ValueError, match="unsupported control flow"):
         repair_waits(image, allow_repack=True)
 
 

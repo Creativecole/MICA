@@ -1159,3 +1159,95 @@ def test_m0_increment_and_signed_subtraction_fund_separate_delays(target, kill):
     assert "v_sub_u32 v16, s40, v30" in asm
     assert "s_branch .L1c" in asm
     assert repair_waits(fixed) == fixed
+
+
+_STORE_LOOP = """
+    s_load_dwordx2 s[4:5], s[0:1], 0
+    s_load_dwordx2 s[8:9], s[0:1], 8
+    s_load_dword s10, s[0:1], 16
+    s_mov_b32 s6, -1
+    s_mov_b32 s7, 0x20000
+    s_mov_b32 s11, 0
+    v_lshlrev_b32 v1, 2, v0
+    v_mov_b32 v4, v0
+    v_mov_b32 v5, 22
+    v_mov_b32 v6, 33
+    v_mov_b32 v7, 44
+    s_waitcnt lgkmcnt(0)
+    v_add_u32_e64 v3, v0, s11
+    s_mov_b32 m0, s11
+    buffer_load_dword v1, s[4:7], 0 offen lds
+    s_waitcnt vmcnt(0)
+    s_barrier
+    s_cmp_lt_u32 s10, 2
+    s_cbranch_scc0 .Ljoin
+    v_lshrrev_b32 v2, 4, v0
+.Ljoin:
+    s_cmp_lt_u32 s10, 2
+    s_cbranch_scc0 .Lgate
+    v_lshrrev_b32 v2, 1, v0
+    s_branch .Lout
+.Lgate:
+    s_cmp_eq_u32 s10, 2
+    s_cbranch_scc0 .Lloop
+    v_lshrrev_b32 v2, 2, v0
+    s_branch .Lout
+.Lloop:
+    v_lshlrev_b32 v2, 4, v0
+    ds_write_b128 v2, v[4:7]
+    s_barrier
+    s_addk_i32 s11, 1
+    v_lshlrev_b32 v2, 4, v0
+    ds_write_b128 v2, v[4:7] offset:1024
+    s_barrier
+    s_cmp_lt_i32 s11, 2
+    s_cbranch_scc0 .Lread
+    s_branch .Lloop
+.Lread:
+    ds_read_b32 v3, v2 offset:1024
+    s_waitcnt lgkmcnt(0)
+    v_add_u32 v2, v2, v3
+.Lout:
+    global_store_dword v1, v2, s[8:9]
+    s_waitcnt vmcnt(0)
+    s_endpgm
+"""
+
+
+def _store_loop_image(tmp_path, body):
+    from tests.test_emu_tier_a import _build_co
+
+    return _build_co(tmp_path, "gfx950", body, name="store_loop", lds_bytes=2048)
+
+
+def test_repack_drains_store_loop_and_preserves_both_bypasses(tmp_path):
+    from mica import optimize_binary, repair_waits
+
+    image = _store_loop_image(tmp_path, _STORE_LOOP)
+    fixed = repair_waits(image, allow_repack=True)
+    assert repair_waits(fixed) == fixed
+    assert roundtrip_co(fixed).assembly.count("v_lshlrev_b32 v2, 4, v0") == 1
+    lanes = np.arange(64, dtype="uint32")
+    for code in (fixed, optimize_binary(fixed).rebuilt):
+        for selector, expected in [(1, lanes >> 1), (2, lanes >> 2), (3, lanes * 17)]:
+            out = np.zeros_like(lanes)
+            emulate_co(code, symbol="store_loop", grid=(1, 1, 1), args=(lanes, out, selector),
+                       check_async=True, async_schedules=2)
+            np.testing.assert_array_equal(out, expected)
+
+
+@pytest.mark.parametrize("old, new", [
+    ("s_cmp_lt_u32 s10, 2", "s_cmp_lt_u32 s10, 1"),
+    ("v_lshrrev_b32 v2, 4, v0", "s_cmp_eq_u32 s10, 1"),
+    ("v_lshrrev_b32 v2, 1, v0", "v_lshrrev_b32 v2, 1, v2"),
+    ("v_lshrrev_b32 v2, 2, v0", "s_mov_b64 exec, 0"),
+    ("s_branch .Lloop", "v_mov_b32 v0, 0\n    s_branch .Lloop"),
+    ("s_branch .Lloop", "v_mov_b32 v2, 0\n    s_branch .Lloop"),
+    ("s_branch .Lloop", "s_mov_b64 exec, 1\n    s_branch .Lloop"),
+])
+def test_repack_rejects_unproven_store_address_motion(tmp_path, old, new):
+    from mica import repair_waits
+
+    image = _store_loop_image(tmp_path, _STORE_LOOP.replace(old, new, 1))
+    with pytest.raises(ValueError, match="insufficient wait slots"):
+        repair_waits(image, allow_repack=True)

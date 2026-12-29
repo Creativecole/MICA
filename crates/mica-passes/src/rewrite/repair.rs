@@ -111,6 +111,10 @@ pub fn plan(assembly: &str, target: Target) -> Result<BTreeMap<usize, String>, S
 pub enum Repack {
     /// Replace a plain integer instruction with its compact encoding.
     Compact(String),
+    /// Replace a redundant scalar compare with an address computation.
+    Replace(String),
+    /// Remove the old address computation paired with a new drain.
+    Remove,
     /// Insert a single delay or drain before the original instruction.
     Before(String),
 }
@@ -414,6 +418,177 @@ fn compact_sub(ins: &ParsedInstruction) -> Option<String> {
         .then(|| format!("v_sub_u32 v{dst}, s{s}, v{v}"))
 }
 
+// A second scalar comparison at a diamond join is redundant only if both
+// entries carry the same SCC and the compared operands have not changed.
+fn repeated_compare(cfg: &crate::flow::Flow, slot: usize) -> bool {
+    let cmp = &cfg.instrs[slot];
+    if !matches!(
+        cmp.operands.as_slice(),
+        [
+            ParsedOperand::Reg {
+                file: RegFile::S,
+                count: 1,
+                ..
+            },
+            ParsedOperand::Int(_)
+        ]
+    ) {
+        return false;
+    }
+    let [branch, fall] = cfg.preds[slot] else {
+        return false;
+    };
+    if branch == 0
+        || fall + 1 != slot
+        || branch >= fall
+        || cfg.preds[branch] != [branch - 1]
+        || cfg.instrs[branch - 1].text != cmp.text
+        || cfg.instrs[branch].mnemonic != "s_cbranch_scc0"
+    {
+        return false;
+    }
+    let rw = dep::full_rw(cmp);
+    (branch + 1..slot).all(|i| {
+        let ins = &cfg.instrs[i];
+        cfg.preds[i] == [i - 1]
+            && matches!(
+                ins.mnemonic.as_str(),
+                "v_lshrrev_b32" | "v_add_u32" | "ds_read_u8" | "ds_read_b128"
+            )
+            && !dep::regs_conflict(&rw, &dep::full_rw(ins))
+    })
+}
+
+// The other arms must kill the speculative result on all original lanes
+// before any use. Stop on partial writes, indirect indexing or a branch.
+fn overwritten_on_fallthrough(cfg: &crate::flow::Flow, start: usize, dst: u16) -> bool {
+    for ins in cfg.instrs[start..].iter().take(64) {
+        let Some(spec) = lookup_op(&ins.mnemonic, ins.has_lds_mod()) else {
+            return false;
+        };
+        if matches!(spec.class, OpClass::Branch | OpClass::Endpgm)
+            || ins.mnemonic.contains("movrel")
+            || dep::full_rw(ins).spec_writes & dep::SPEC_EXEC != 0
+        {
+            return false;
+        }
+        let touches = |op: &ParsedOperand| match op {
+            ParsedOperand::Reg {
+                file: RegFile::V,
+                start,
+                count,
+            } => dst.wrapping_sub(*start) < *count,
+            _ => false,
+        };
+        if ins.operands.iter().any(touches) {
+            return matches!(ins.mnemonic.as_str(), "v_add_u32_e64" | "v_lshrrev_b32")
+                && ins.mods.is_empty()
+                && ins.op_abs | ins.op_neg | ins.op_sext == 0
+                && ins.operands.first().is_some_and(touches)
+                && !ins.operands[1..].iter().any(touches);
+        }
+    }
+    false
+}
+
+// Walk back through the store loop, including backedges. Every incoming
+// path must cross the new definition with its source and EXEC unchanged.
+fn address_available(cfg: &crate::flow::Flow, slot: usize, at: usize) -> bool {
+    let mut seen = HashSet::new();
+    let mut work = cfg.preds[at].to_vec();
+    while let Some(i) = work.pop() {
+        if i == slot || !seen.insert(i) {
+            continue;
+        }
+        let ins = &cfg.instrs[i];
+        if i == 0 || seen.len() > 64 {
+            return false;
+        }
+        if ins.text != cfg.instrs[at].text
+            && (!matches!(
+                ins.mnemonic.as_str(),
+                "s_cbranch_scc0"
+                    | "s_branch"
+                    | "s_cmp_eq_u32"
+                    | "s_cmp_lt_i32"
+                    | "s_addk_i32"
+                    | "s_barrier"
+                    | "ds_write_b128"
+            ) || dep::full_rw(ins).spec_writes & dep::SPEC_EXEC != 0)
+        {
+            return false;
+        }
+        work.extend(&cfg.preds[i]);
+    }
+    cfg.reachable[at]
+}
+
+// Reuse a redundant comparison for a repeated LDS byte address. Moving
+// each store up by one word leaves room for its drain at the same barrier.
+fn drain_store_loop(
+    cfg: &crate::flow::Flow,
+    slot: usize,
+    edits: &mut BTreeMap<usize, Repack>,
+) -> Option<()> {
+    let arm = |i: usize| {
+        let branch = cfg.instrs.get(i)?;
+        let [taken, fall] = cfg.succs[i] else {
+            return None;
+        };
+        (branch.mnemonic == "s_cbranch_scc0" && fall == i + 1).then_some(taken)
+    };
+    let gate = arm(slot + 1)?;
+    let first = arm(gate + 1)?;
+    let shift = &cfg.instrs[first];
+    let [ParsedOperand::Reg {
+        file: RegFile::V,
+        start: dst,
+        count: 1,
+    }, ParsedOperand::Int(4), ParsedOperand::Reg {
+        file: RegFile::V,
+        start: 0,
+        count: 1,
+    }] = shift.operands.as_slice()
+    else {
+        return None;
+    };
+    if shift.mnemonic != "v_lshlrev_b32"
+        || *dst == 0
+        || !shift.mods.is_empty()
+        || shift.op_abs | shift.op_neg | shift.op_sext != 0
+        || cfg.instrs[gate].mnemonic != "s_cmp_eq_u32"
+        || !repeated_compare(cfg, slot)
+        || !overwritten_on_fallthrough(cfg, slot + 2, *dst)
+        || !overwritten_on_fallthrough(cfg, gate + 2, *dst)
+    {
+        return None;
+    }
+    let mut stores = Vec::new();
+    for i in first..(first + 64).min(cfg.instrs.len().saturating_sub(2)) {
+        let write = &cfg.instrs[i + 1];
+        if cfg.instrs[i].text == shift.text
+            && write.mnemonic == "ds_write_b128"
+            && write.operands.first() == shift.operands.first()
+            && cfg.instrs[i + 2].mnemonic == "s_barrier"
+            && cfg.preds[i + 1] == [i]
+            && cfg.preds[i + 2] == [i + 1]
+            && edits.range(i..=i + 2).next().is_none()
+            && address_available(cfg, slot, i)
+        {
+            stores.push(i);
+        }
+    }
+    if stores.first() != Some(&first) || stores.len() < 2 || edits.contains_key(&slot) {
+        return None;
+    }
+    edits.insert(slot, Repack::Replace(shift.text.clone()));
+    for i in stores {
+        edits.insert(i, Repack::Remove);
+        edits.insert(i + 2, Repack::Before("s_waitcnt lgkmcnt(0)".into()));
+    }
+    Some(())
+}
+
 /// Fund M0 delays or DS drains with shorter instructions. Any remaining
 /// M0 and MFMA hazards must be scheduled and audited after re-decoding the image.
 pub fn repack(assembly: &str, target: Target) -> Result<BTreeMap<usize, Repack>, String> {
@@ -555,6 +730,13 @@ pub fn repack(assembly: &str, target: Target) -> Result<BTreeMap<usize, Repack>,
     }
     if inserts.is_empty() {
         return Err("no eligible local pipeline repair".into());
+    }
+    if dma {
+        for (i, ins) in cfg.instrs.iter().enumerate() {
+            if ins.mnemonic == "s_cmp_lt_u32" && drain_store_loop(&cfg, i, &mut edits).is_some() {
+                break;
+            }
+        }
     }
     Ok(edits)
 }
