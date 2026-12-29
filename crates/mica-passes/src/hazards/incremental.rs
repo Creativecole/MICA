@@ -4,14 +4,16 @@ use mica_isa::{asm::ParsedInstruction, lookup_op, OpSpec, Target};
 
 use super::{
     asm_lane_select_mask, asm_reg_sets, asm_wait_states, check_consumer_need, producer_deficits,
-    record_producer, record_producer_compact, step_backward_node, ProducerEvent, ProducerKind,
-    RegMask, MAX_HAZARD_WINDOW, NO_MFMA_GAP,
+    record_producer, step_backward_node, visit_producers, ProducerEvent, ProducerKind, RegMask,
+    MAX_HAZARD_WINDOW, NO_MFMA_GAP,
 };
 
 /// Zero-allocation incremental wait-state hazard model for local rewrite checks.
 pub(crate) struct HazardModel<'a> {
     flow: &'a crate::flow::Flow,
-    events: Vec<Vec<(ProducerKind, RegMask)>>,
+    // Permutations move ranges, not producer records or a second copy of the write mask.
+    events: Vec<std::ops::Range<usize>>,
+    producers: Vec<ProducerKind>,
     steps: Vec<u32>,
     mfma_passes: Vec<u32>,
     consumers: Vec<(RegMask, RegMask, RegMask, RegMask, RegMask)>,
@@ -34,6 +36,7 @@ impl<'a> HazardModel<'a> {
     pub(crate) fn new(flow: &'a crate::flow::Flow) -> Self {
         let n = flow.instrs.len();
         let mut events = Vec::with_capacity(n);
+        let mut producers = Vec::with_capacity(n);
         let mut steps = Vec::with_capacity(n);
         let mut mfma_passes = Vec::with_capacity(n);
         let mut consumers = Vec::with_capacity(n);
@@ -43,9 +46,9 @@ impl<'a> HazardModel<'a> {
             let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
             let (reads, writes, ab, c) = asm_reg_sets(ins, spec);
             let lane_sel = asm_lane_select_mask(ins);
-            let mut ev = Vec::new();
-            record_producer_compact(&mut ev, &ins.mnemonic, spec, writes);
-            events.push(ev);
+            let start = producers.len();
+            visit_producers(&ins.mnemonic, spec, &writes, |kind| producers.push(kind));
+            events.push(start..producers.len());
             let (step, mpasses) = asm_wait_states(ins, spec);
             steps.push(step);
             mfma_passes.push(mpasses);
@@ -56,6 +59,7 @@ impl<'a> HazardModel<'a> {
         Self {
             flow,
             events,
+            producers,
             steps,
             mfma_passes,
             consumers,
@@ -186,64 +190,92 @@ impl<'a> HazardModel<'a> {
             }
         }
 
-        for ai in 0..self.affected.len() {
-            let consumer = self.affected[ai];
-            self.bwd_epoch = self.bwd_epoch.wrapping_add(1);
-            if self.bwd_epoch == 0 {
-                self.bwd_gen.fill(0);
-                self.bwd_epoch = 1;
+        (0..self.affected.len()).all(|i| self.consumer_clean(self.affected[i], target))
+    }
+
+    pub(super) fn consumer_clean(&mut self, consumer: usize, target: Target) -> bool {
+        // A NOP contributes delay along a path but never consumes a producer.
+        // Deleted runs still have CFG nodes until the cleanup pass commits.
+        if self.mnemonics[consumer] == "s_nop" {
+            return true;
+        }
+        let (reads, writes, lane_sel, ab, c) = &self.consumers[consumer];
+        let mnemonic = self.mnemonics[consumer];
+        let spec = self.specs[consumer];
+        let clean = |p: usize, age| {
+            let written = &self.consumers[p].1;
+            self.producers[self.events[p].clone()].iter().all(|kind| {
+                producer_deficits(
+                    *kind, written, age, mnemonic, spec, target, reads, writes, lane_sel, ab, c,
+                )
+                .is_none()
+            })
+        };
+
+        // A unique descending predecessor has exactly one path to the consumer.
+        // Carry the MFMA gap into the full search at the first join or backedge.
+        let (mut at, mut elapsed, mut gap) = (consumer, 0, NO_MFMA_GAP);
+        while let [p] = self.flow.preds[at].as_slice() {
+            let p = *p;
+            if p >= at {
+                break;
             }
-            let bgen = self.bwd_epoch;
-            self.bwd_work.clear();
-            self.touched.clear();
-            self.node_tables.clear();
-            self.bwd_work.push((consumer, 0u32, NO_MFMA_GAP));
-            while let Some((at, elapsed, gap)) = self.bwd_work.pop() {
-                for &p in &self.flow.preds[at] {
-                    if !self.flow.reachable[p] {
-                        continue;
-                    }
-                    let slot = if self.bwd_gen[p] == bgen {
-                        self.bwd_slot[p]
-                    } else {
-                        let s = self.touched.len();
-                        self.bwd_gen[p] = bgen;
-                        self.bwd_slot[p] = s;
-                        self.touched.push((p, u32::MAX));
-                        self.node_tables.push([u32::MAX; 17]);
-                        s
-                    };
-                    if self.node_tables[slot][usize::from(gap)] <= elapsed {
-                        continue;
-                    }
-                    for cell in &mut self.node_tables[slot][..=usize::from(gap)] {
-                        *cell = (*cell).min(elapsed);
-                    }
-                    let (p_elapsed, next_elapsed, next_gap) =
-                        step_backward_node(elapsed, gap, self.steps[p], self.mfma_passes[p], 0);
-                    self.touched[slot].1 = self.touched[slot].1.min(p_elapsed);
-                    if next_elapsed <= MAX_HAZARD_WINDOW {
-                        self.bwd_work.push((p, next_elapsed, next_gap));
-                    }
+            if !self.flow.reachable[p] {
+                return true;
+            }
+            let (age, next, next_gap) =
+                step_backward_node(elapsed, gap, self.steps[p], self.mfma_passes[p], 0);
+            if !clean(p, age) {
+                return false;
+            }
+            if next > MAX_HAZARD_WINDOW {
+                return true;
+            }
+            (at, elapsed, gap) = (p, next, next_gap);
+        }
+        if self.flow.preds[at].is_empty() {
+            return true;
+        }
+        self.bwd_epoch = self.bwd_epoch.wrapping_add(1);
+        if self.bwd_epoch == 0 {
+            self.bwd_gen.fill(0);
+            self.bwd_epoch = 1;
+        }
+        let bgen = self.bwd_epoch;
+        self.bwd_work.clear();
+        self.touched.clear();
+        self.node_tables.clear();
+        self.bwd_work.push((at, elapsed, gap));
+        while let Some((at, elapsed, gap)) = self.bwd_work.pop() {
+            for &p in &self.flow.preds[at] {
+                if !self.flow.reachable[p] {
+                    continue;
                 }
-            }
-            let (reads, writes, lane_sel, ab, c) = &self.consumers[consumer];
-            let mnemonic = self.mnemonics[consumer];
-            let spec = self.specs[consumer];
-            for &(p, p_elapsed) in &self.touched {
-                for &(kind, written) in &self.events[p] {
-                    if producer_deficits(
-                        kind, &written, p_elapsed, mnemonic, spec, target, reads, writes, lane_sel,
-                        ab, c,
-                    )
-                    .is_some()
-                    {
-                        return false;
-                    }
+                let slot = if self.bwd_gen[p] == bgen {
+                    self.bwd_slot[p]
+                } else {
+                    let s = self.touched.len();
+                    self.bwd_gen[p] = bgen;
+                    self.bwd_slot[p] = s;
+                    self.touched.push((p, u32::MAX));
+                    self.node_tables.push([u32::MAX; 17]);
+                    s
+                };
+                if self.node_tables[slot][usize::from(gap)] <= elapsed {
+                    continue;
+                }
+                for cell in &mut self.node_tables[slot][..=usize::from(gap)] {
+                    *cell = (*cell).min(elapsed);
+                }
+                let (p_elapsed, next_elapsed, next_gap) =
+                    step_backward_node(elapsed, gap, self.steps[p], self.mfma_passes[p], 0);
+                self.touched[slot].1 = self.touched[slot].1.min(p_elapsed);
+                if next_elapsed <= MAX_HAZARD_WINDOW {
+                    self.bwd_work.push((p, next_elapsed, next_gap));
                 }
             }
         }
-        true
+        self.touched.iter().all(|&(p, age)| clean(p, age))
     }
 }
 

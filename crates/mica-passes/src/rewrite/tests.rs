@@ -929,3 +929,45 @@ fn only_linear_labels_enable_superblock_analysis() {
         );
     }
 }
+
+#[test]
+fn fast_checks_match_diagnostics_through_joins_and_backedges() {
+    use crate::waitcnt::{analyze_asm_queues_fast, verify_flow_waits_clean};
+
+    for target in [Target::Gfx942, Target::Gfx950] {
+        for delay in ["", "s_nop 0", "s_nop 4", "s_nop 12"] {
+            for body in [
+                format!("s_mov_b32 m0, s8\n{delay}\nbuffer_load_dword v0, s[4:7], 0 offen lds"),
+                format!("s_cbranch_scc0 .join\nv_mfma_f32_16x16x16_bf16 a[0:3], v[0:1], v[0:1], 0\n.join:\n{delay}\nv_accvgpr_read v2, a0"),
+                format!(".loop:\n{delay}\nv_accvgpr_read v2, a0\nv_mfma_f32_16x16x16_bf16 a[0:3], v[0:1], v[0:1], 0\ns_cbranch_scc1 .loop"),
+            ] {
+                let cfg = flow::flow(&format!("{body}\ns_endpgm")).unwrap();
+                assert_eq!(audit_flow_hazards_clean(&cfg, target),
+                    audit_flow_hazards(&cfg, target).is_empty(), "{body}");
+            }
+        }
+
+        // The backedge changes the queue at the wait, but the block exit
+        // stays empty. Keep the new entry even if no successor gets dirty.
+        for count in [0, 1] {
+            let body = format!("s_nop 0\n.loop:\ns_waitcnt vmcnt({count})\nv_mov_b32 v3, v2\ns_waitcnt vmcnt(0)\ns_cbranch_scc0 .done\nbuffer_load_dword v2, v0, s[4:7], 0 offen\ns_branch .loop\n.done:\ns_endpgm");
+            let cfg = flow::flow(&body).unwrap();
+            let queues = analyze_asm_queues_fast(&cfg, target).unwrap();
+            assert_eq!(queues[1].vm.len(), 1);
+            assert_eq!(queues[1].vm[0].producer_idx, 5);
+            assert_eq!(verify_flow_waits_clean(&cfg, target), count == 0);
+            assert_eq!(verify_flow_waits(&cfg, target).is_empty(), count == 0);
+        }
+    }
+}
+
+#[test]
+fn dense_nop_compaction_preserves_labels_and_required_delays() {
+    let nops = "s_nop 0\n".repeat(128);
+    let body = format!("{nops}s_cbranch_scc0 .dma\n{nops}.dma:\ns_mov_b32 m0, s5\ns_nop 4\nbuffer_load_dword v0, s[4:7], 0 offen lds\ns_waitcnt vmcnt(0)\ns_barrier\ns_endpgm");
+    let out = optimize_binary_asm(&body, Target::Gfx942).unwrap();
+    assert_eq!(out.stats.nops_removed, 256);
+    assert!(out.assembly.contains(".dma:"));
+    assert_eq!(out.assembly.matches("s_nop 0").count(), 1);
+    assert!(audit_asm_hazards_for_target(&out.assembly, Target::Gfx942).is_empty());
+}

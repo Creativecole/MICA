@@ -729,17 +729,6 @@ pub(super) fn fill_nop_slots(
                 break;
             }
 
-            // Apply the candidate move in-place to `fast_meta` and a local `HazardModel`.
-            let saved_meta = fast_meta[lo_i..=hi_i].to_vec();
-            for (new_k, &old_k) in span_order.iter().enumerate() {
-                fast_meta[lo_i + new_k] = saved_meta[old_k].clone();
-            }
-            let waits_ok = verify_flow_waits_clean_with_cfg(&bcfg, &fast_meta, target);
-            if !waits_ok {
-                fast_meta[lo_i..=hi_i].clone_from_slice(&saved_meta);
-                break;
-            }
-
             if gq > nop_pos {
                 haz_model.rotate_right(lo_i, hi_i);
             } else {
@@ -769,8 +758,24 @@ pub(super) fn fill_nop_slots(
                 }
             }
 
+            // A rejected hazard probe never needs a CFG-wide queue check.
+            if improved.is_some() {
+                if gq > nop_pos {
+                    fast_meta[lo_i..=hi_i].rotate_right(1);
+                } else {
+                    fast_meta[lo_i..=hi_i].rotate_left(1);
+                }
+                if !verify_flow_waits_clean_with_cfg(&bcfg, &fast_meta, target) {
+                    if gq > nop_pos {
+                        fast_meta[lo_i..=hi_i].rotate_left(1);
+                    } else {
+                        fast_meta[lo_i..=hi_i].rotate_right(1);
+                    }
+                    improved = None;
+                }
+            }
+
             let Some(outcome) = improved else {
-                fast_meta[lo_i..=hi_i].clone_from_slice(&saved_meta);
                 haz_model.set_step(new_nop_i, u32::from(orig_imm) + 1);
                 if gq > nop_pos {
                     haz_model.rotate_left(lo_i, hi_i);

@@ -3,7 +3,7 @@
 use mica_isa::{asm::RegFile as AsmRegFile, lookup_op, OpClass, Target, WaitQueue};
 
 use super::{
-    can_order_queue_pair, is_unordered_lgkm_op, physical_rw_sets, same_ordered_load_queue, PhysReg,
+    can_order_queue_pair, is_unordered_lgkm_op, physical_accesses, same_ordered_load_queue, PhysReg,
 };
 
 /// Fixed-size `Copy` physical register bitset for zero-allocation wait verification.
@@ -194,15 +194,24 @@ pub(crate) fn precompute_fast_wait_meta(flow: &crate::flow::Flow) -> Vec<FastWai
                 };
             }
             let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
-            let (writes, reads) = physical_rw_sets(ins, spec.map(|s| s.class));
+            let mut reads = PhysRegMask::default();
+            let mut writes = PhysRegMask::default();
+            physical_accesses(ins, spec.map(|s| s.class), |reg, read, write| {
+                if read {
+                    reads.insert(reg);
+                }
+                if write {
+                    writes.insert(reg);
+                }
+            });
             FastWaitMeta {
                 is_wait: false,
                 is_flat: ins.mnemonic.starts_with("flat_"),
                 wait_vm: None,
                 wait_lgkm: None,
                 spec,
-                writes: PhysRegMask::from_slice(&writes),
-                reads: PhysRegMask::from_slice(&reads),
+                writes,
+                reads,
             }
         })
         .collect()
@@ -338,6 +347,7 @@ pub(crate) fn verify_flow_waits_clean_with_cfg(
 
     let mut block_out: Vec<FastQueueState> = vec![FastQueueState::default(); nb];
     let mut st = FastQueueState::default();
+    let mut dirty = vec![true; nb];
     let mut changed = true;
     let mut passes = 0usize;
     let max_passes = nb.saturating_add(64).max(256);
@@ -349,6 +359,9 @@ pub(crate) fn verify_flow_waits_clean_with_cfg(
             return false;
         }
         for &bid in &bcfg.rpo {
+            if !std::mem::take(&mut dirty[bid]) {
+                continue;
+            }
             let block = &bcfg.blocks[bid];
             st.vm.clear();
             st.lgkm.clear();
@@ -372,6 +385,9 @@ pub(crate) fn verify_flow_waits_clean_with_cfg(
                 block_out[bid].lgkm.clone_from(&st.lgkm);
                 block_out[bid].vm_saturated = st.vm_saturated;
                 block_out[bid].lgkm_saturated = st.lgkm_saturated;
+                for &succ in &block.succs {
+                    dirty[succ] = true;
+                }
                 changed = true;
             }
         }

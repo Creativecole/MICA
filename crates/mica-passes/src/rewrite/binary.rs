@@ -683,15 +683,25 @@ pub(super) fn eliminate_and_shrink_nops(
     }
 
     let changed = !edits.is_empty();
+    // Edits are in descending order. Compact the listing once even when
+    // thousands of NOPs disappear from the same large kernel.
+    let mut removed = Vec::new();
     for (pos, next) in edits {
         match next {
-            None => {
-                items.remove(pos);
-            }
-            Some(imm) => {
-                items[pos] = Item::Instr(parse_wait_instr(&format!("s_nop {imm}"))?);
-            }
+            None => removed.push(pos),
+            Some(imm) => items[pos] = Item::Instr(parse_wait_instr(&format!("s_nop {imm}"))?),
         }
+    }
+    if !removed.is_empty() {
+        let mut pos = 0;
+        items.retain(|_| {
+            let keep = removed.last() != Some(&pos);
+            if !keep {
+                removed.pop();
+            }
+            pos += 1;
+            keep
+        });
     }
     Ok(changed)
 }

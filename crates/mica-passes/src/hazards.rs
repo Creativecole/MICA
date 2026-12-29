@@ -287,116 +287,10 @@ pub fn audit_asm_hazards_for_target(asm_text: &str, target: Target) -> Vec<Diag>
     audit_flow_hazards(&flow, target)
 }
 
-#[derive(Clone, Copy)]
-struct ConsumerInfo {
-    reads: RegMask,
-    writes: RegMask,
-    lane_sel: RegMask,
-    ab: RegMask,
-    c: RegMask,
-    spec: Option<&'static OpSpec>,
-}
-
-/// Fast zero-string-allocation boolean hazard check for binary rewrite loops.
+/// Check all reachable consumers without constructing diagnostic strings.
 pub(crate) fn audit_flow_hazards_clean(flow: &crate::flow::Flow, target: Target) -> bool {
-    let n = flow.instrs.len();
-    let mut events_at: Vec<Vec<(ProducerKind, RegMask)>> = Vec::with_capacity(n);
-    let mut steps: Vec<u32> = Vec::with_capacity(n);
-    let mut mfma_passes: Vec<u32> = Vec::with_capacity(n);
-    let mut consumers: Vec<ConsumerInfo> = Vec::with_capacity(n);
-
-    for ins in &flow.instrs {
-        let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
-        let (reads, writes, ab, c) = asm_reg_sets(ins, spec);
-        let lane_sel = asm_lane_select_mask(ins);
-        let mut ev = Vec::new();
-        record_producer_compact(&mut ev, &ins.mnemonic, spec, writes);
-        events_at.push(ev);
-        let (step, mpasses) = asm_wait_states(ins, spec);
-        steps.push(step);
-        mfma_passes.push(mpasses);
-        consumers.push(ConsumerInfo {
-            reads,
-            writes,
-            lane_sel,
-            ab,
-            c,
-            spec,
-        });
-    }
-
-    let mut work: Vec<(usize, u32, u8)> = Vec::with_capacity(32);
-    let mut best_slot = vec![0usize; n];
-    let mut best_gen = vec![0u32; n];
-    let mut gen = 0u32;
-    let mut touched: Vec<(usize, u32)> = Vec::with_capacity(32);
-    let mut node_tables: Vec<[u32; 17]> = Vec::with_capacity(32);
-
-    for i in 0..n {
-        if !flow.reachable[i] {
-            continue;
-        }
-        let ConsumerInfo {
-            reads,
-            writes,
-            lane_sel,
-            ab,
-            c,
-            spec,
-        } = &consumers[i];
-        let mnemonic = flow.instrs[i].mnemonic.as_str();
-        gen = gen.wrapping_add(1);
-        if gen == 0 {
-            best_gen.fill(0);
-            gen = 1;
-        }
-        work.clear();
-        touched.clear();
-        node_tables.clear();
-        work.push((i, 0u32, NO_MFMA_GAP));
-        while let Some((at, elapsed, gap)) = work.pop() {
-            for &p in &flow.preds[at] {
-                if !flow.reachable[p] {
-                    continue;
-                }
-                let slot = if best_gen[p] == gen {
-                    best_slot[p]
-                } else {
-                    let s = touched.len();
-                    best_gen[p] = gen;
-                    best_slot[p] = s;
-                    touched.push((p, u32::MAX));
-                    node_tables.push([u32::MAX; 17]);
-                    s
-                };
-                if node_tables[slot][usize::from(gap)] <= elapsed {
-                    continue;
-                }
-                for cell in &mut node_tables[slot][..=usize::from(gap)] {
-                    *cell = (*cell).min(elapsed);
-                }
-                let (p_elapsed, next_elapsed, next_gap) =
-                    step_backward_node(elapsed, gap, steps[p], mfma_passes[p], 0);
-                touched[slot].1 = touched[slot].1.min(p_elapsed);
-                if next_elapsed <= MAX_HAZARD_WINDOW {
-                    work.push((p, next_elapsed, next_gap));
-                }
-            }
-        }
-        for &(p, p_elapsed) in &touched {
-            for &(kind, written) in &events_at[p] {
-                if producer_deficits(
-                    kind, &written, p_elapsed, mnemonic, *spec, target, reads, writes, lane_sel,
-                    ab, c,
-                )
-                .is_some()
-                {
-                    return false;
-                }
-            }
-        }
-    }
-    true
+    let mut model = HazardModel::new(flow);
+    (0..flow.instrs.len()).all(|i| !flow.reachable[i] || model.consumer_clean(i, target))
 }
 
 /// Check physical dependencies directly on an already-constructed CFG flow.
@@ -781,42 +675,6 @@ pub(super) fn asm_lane_select_mask(ins: &ParsedInstruction) -> RegMask {
     m
 }
 
-pub(super) fn record_producer_compact(
-    out: &mut Vec<(ProducerKind, RegMask)>,
-    mnemonic: &str,
-    spec: Option<&OpSpec>,
-    writes: RegMask,
-) {
-    let Some(s) = spec else { return };
-    if is_setreg_mnemonic(mnemonic) {
-        out.push((ProducerKind::SetReg, writes));
-    }
-    match s.class {
-        OpClass::Salu if writes.has_special(RegMask::M0) => {
-            out.push((ProducerKind::SaluM0, writes))
-        }
-        OpClass::Mfma => out.push((ProducerKind::Mfma(*s, mfma_accum_kind(mnemonic)), writes)),
-        OpClass::Valu => {
-            if writes.has_special(RegMask::VCC) {
-                out.push((ProducerKind::ValuVcc, writes));
-            }
-            if writes.has_special(RegMask::EXEC) {
-                out.push((ProducerKind::ValuExec, writes));
-            }
-            if writes.has_any_v() {
-                out.push((ProducerKind::ValuVgpr, writes));
-            }
-            if writes.has_any_a() {
-                out.push((ProducerKind::ValuAgpr, writes));
-            }
-            if writes.has_any_s() {
-                out.push((ProducerKind::ValuSgpr, writes));
-            }
-        }
-        _ => {}
-    }
-}
-
 pub(super) fn record_producer(
     history: &mut Vec<ProducerEvent>,
     line: Option<usize>,
@@ -825,8 +683,7 @@ pub(super) fn record_producer(
     writes: &RegMask,
     text: &str,
 ) {
-    let Some(s) = spec else { return };
-    let mut push = |kind| {
+    visit_producers(mnemonic, spec, writes, |kind| {
         history.push(ProducerEvent {
             kind,
             written: *writes,
@@ -834,7 +691,16 @@ pub(super) fn record_producer(
             producer_text: text.to_owned(),
             producer_line: line,
         })
-    };
+    });
+}
+
+fn visit_producers(
+    mnemonic: &str,
+    spec: Option<&OpSpec>,
+    writes: &RegMask,
+    mut push: impl FnMut(ProducerKind),
+) {
+    let Some(s) = spec else { return };
     if is_setreg_mnemonic(mnemonic) {
         push(ProducerKind::SetReg);
     }

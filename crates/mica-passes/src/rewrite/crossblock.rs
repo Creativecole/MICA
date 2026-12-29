@@ -1,6 +1,6 @@
 //! Cross-block binary rewrite passes: LICM, linear superblock scheduling, and branch sinking.
 //!
-//! Every transformation preserves wait/hazard validity via full CFG `is_verified_clean` checks
+//! Every transformation preserves wait/hazard validity via full CFG `is_flow_verified_clean` checks
 //! and avoids `s_clause` bundles and `s_set_gpr_idx_*` regions.
 
 use mica_isa::{
@@ -9,7 +9,7 @@ use mica_isa::{
 };
 
 use super::{
-    clause_protected, dep, is_verified_clean, items_to_flow,
+    clause_protected, dep, is_flow_verified_clean, items_to_flow,
     pressure::{self, RegBits},
     schedule, Item, WaitOptStats,
 };
@@ -136,26 +136,35 @@ fn instr_positions(items: &[Item]) -> Vec<usize> {
     out
 }
 
-fn move_item(items: &[Item], from: usize, insert_before: usize) -> Vec<Item> {
-    let moved = items[from].clone();
-    let mut out = Vec::with_capacity(items.len());
-    for (pos, it) in items.iter().enumerate() {
-        if pos == insert_before {
-            out.push(moved.clone());
-        }
-        if pos != from {
-            out.push(it.clone());
+// Keep the verified CFG for the next round. Only the moved span needs
+// restoring when the new order fails a wait or pipeline check.
+fn try_move(
+    items: &mut [Item],
+    from: usize,
+    before: usize,
+    target: Target,
+) -> Option<crate::flow::Flow> {
+    if from < before {
+        items[from..before].rotate_left(1);
+    } else {
+        items[before..=from].rotate_right(1);
+    }
+    let next = items_to_flow(items)
+        .ok()
+        .filter(|f| is_flow_verified_clean(f, target));
+    if next.is_none() {
+        if from < before {
+            items[from..before].rotate_right(1);
+        } else {
+            items[before..=from].rotate_left(1);
         }
     }
-    if insert_before == items.len() {
-        out.push(moved);
-    }
-    out
+    next
 }
 
 /// Hoists pure loop-invariant VALU/SALU ops from single-entry loop headers into unique preheaders.
 pub(super) fn hoist_loop_invariant_ops(
-    items: &mut Vec<Item>,
+    items: &mut [Item],
     target: Target,
     stats: &mut WaitOptStats,
 ) -> Result<bool, String> {
@@ -163,8 +172,8 @@ pub(super) fn hoist_loop_invariant_ops(
         return Ok(false);
     }
     let mut any_changed = false;
+    let mut cfg = items_to_flow(items)?;
     for _round in 0..8 {
-        let cfg = items_to_flow(items)?;
         if !cfg.succs.iter().enumerate().any(|(latch, edges)| {
             cfg.reachable[latch] && edges.iter().any(|&header| header != 0 && header <= latch)
         }) {
@@ -291,9 +300,8 @@ pub(super) fn hoist_loop_invariant_ops(
                         let no_prior_conflict = (header..cur)
                             .all(|p| !rws[p].is_fence && !dep::regs_conflict(&rws[p], rw));
                         if reads_inv && unique_def && not_live_in && exec_ok && no_prior_conflict {
-                            let trial = move_item(items, cur_pos, insert_pos);
-                            if is_verified_clean(&trial, target) {
-                                *items = trial;
+                            if let Some(next) = try_move(items, cur_pos, insert_pos, target) {
+                                cfg = next;
                                 stats.licm_ops_hoisted += 1;
                                 stats.cross_block_ops_moved += 1;
                                 hoisted = true;
@@ -505,7 +513,7 @@ pub(super) fn schedule_linear_superblocks(
 /// Sinks pure VALU/SALU ops before a conditional branch into the single-predecessor arm
 /// where their destination register is live when dead on the sibling arm.
 pub(super) fn sink_pure_ops_into_single_pred_arm(
-    items: &mut Vec<Item>,
+    items: &mut [Item],
     target: Target,
     stats: &mut WaitOptStats,
 ) -> Result<bool, String> {
@@ -519,8 +527,8 @@ pub(super) fn sink_pure_ops_into_single_pred_arm(
         return Ok(false);
     }
     let mut any_changed = false;
+    let mut cfg = items_to_flow(items)?;
     for _round in 0..8 {
-        let cfg = items_to_flow(items)?;
         let n = cfg.instrs.len();
         let rws: Vec<dep::FullRw> = cfg.instrs.iter().map(dep::full_rw).collect();
         let live_in = block_entry_liveness(&cfg, &rws);
@@ -580,9 +588,8 @@ pub(super) fn sink_pure_ops_into_single_pred_arm(
                             let dst_pos = positions[arm];
                             let src_pos = positions[prev];
                             if !protected.contains(&dst_pos) {
-                                let trial = move_item(items, src_pos, dst_pos);
-                                if is_verified_clean(&trial, target) {
-                                    *items = trial;
+                                if let Some(next) = try_move(items, src_pos, dst_pos, target) {
+                                    cfg = next;
                                     stats.cross_block_ops_moved += 1;
                                     sunk = true;
                                     any_changed = true;

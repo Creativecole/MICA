@@ -486,7 +486,16 @@ fn precompute_wait_meta(flow: &crate::flow::Flow) -> Vec<WaitMeta> {
                 };
             }
             let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
-            let (writes, _) = physical_rw_sets(ins, spec.map(|s| s.class));
+            let mut writes = Vec::new();
+            if let Some(op) =
+                spec.filter(|op| matches!(op.queue, WaitQueue::Vmcnt | WaitQueue::Lgkmcnt))
+            {
+                physical_accesses(ins, Some(op.class), |reg, _, write| {
+                    if write {
+                        writes.push(reg);
+                    }
+                });
+            }
             WaitMeta {
                 is_wait: false,
                 wait_vm: None,
@@ -529,7 +538,9 @@ fn analyze_asm_queues_with_meta(
     let nb = bcfg.blocks.len();
 
     // Forward RPO fixpoint over compressed basic blocks.
+    let mut in_q = vec![AsmQueueState::default(); n];
     let mut block_out: Vec<AsmQueueState> = vec![AsmQueueState::default(); nb];
+    let mut dirty = vec![true; nb];
     let mut changed = true;
     let mut passes = 0usize;
     let max_passes = nb.saturating_add(64).max(256);
@@ -540,6 +551,9 @@ fn analyze_asm_queues_with_meta(
             return Err("assembly wait analysis did not converge".into());
         }
         for &bid in &bcfg.rpo {
+            if !std::mem::take(&mut dirty[bid]) {
+                continue;
+            }
             let block = &bcfg.blocks[bid];
             let mut st = AsmQueueState::default();
             for &pb in &block.preds {
@@ -549,6 +563,11 @@ fn analyze_asm_queues_with_meta(
                 st.lgkm_saturated |= block_out[pb].lgkm_saturated;
             }
             for i in block.start..block.end {
+                // Every changed predecessor schedules another visit, even if
+                // a drain makes this block's exit state independent of entry.
+                if keep_text || meta[i].is_wait {
+                    in_q[i].clone_from(&st);
+                }
                 step_asm_queue_meta(
                     &flow.instrs[i],
                     &meta[i],
@@ -561,37 +580,14 @@ fn analyze_asm_queues_with_meta(
             }
             if st != block_out[bid] {
                 block_out[bid] = st;
+                for &succ in &block.succs {
+                    dirty[succ] = true;
+                }
                 changed = true;
             }
         }
     }
 
-    // Reconstruct per-instruction entry states in one linear sweep per reachable block.
-    let mut in_q: Vec<AsmQueueState> = vec![AsmQueueState::default(); n];
-    for &bid in &bcfg.rpo {
-        let block = &bcfg.blocks[bid];
-        let mut st = AsmQueueState::default();
-        for &pb in &block.preds {
-            merge_asm_queue(&mut st.vm, &block_out[pb].vm);
-            merge_asm_queue(&mut st.lgkm, &block_out[pb].lgkm);
-            st.vm_saturated |= block_out[pb].vm_saturated;
-            st.lgkm_saturated |= block_out[pb].lgkm_saturated;
-        }
-        for i in block.start..block.end {
-            if keep_text || meta[i].is_wait {
-                in_q[i] = st.clone();
-            }
-            step_asm_queue_meta(
-                &flow.instrs[i],
-                &meta[i],
-                i,
-                &mut st,
-                max_vm,
-                max_lgkm,
-                keep_text,
-            );
-        }
-    }
     Ok(in_q)
 }
 
@@ -904,26 +900,36 @@ pub(crate) fn physical_rw_sets(
 ) -> (Vec<PhysReg>, Vec<PhysReg>) {
     let mut writes = Vec::new();
     let mut reads = Vec::new();
-    crate::operands::asm_accesses(ins, class, |_, op, read, write| {
+    physical_accesses(ins, class, |reg, read, write| {
         if read {
-            expand_phys(op, &mut reads);
+            reads.push(reg);
         }
         if write {
-            expand_phys(op, &mut writes);
+            writes.push(reg);
         }
     });
     (writes, reads)
 }
 
-fn expand_phys(op: &ParsedOperand, out: &mut Vec<PhysReg>) {
-    if let ParsedOperand::Reg { file, start, count } = op {
-        for k in 0..*count {
-            out.push(PhysReg {
-                file: *file,
-                idx: start + k,
-            });
+fn physical_accesses(
+    ins: &ParsedInstruction,
+    class: Option<OpClass>,
+    mut visit: impl FnMut(PhysReg, bool, bool),
+) {
+    crate::operands::asm_accesses(ins, class, |_, op, read, write| {
+        if let ParsedOperand::Reg { file, start, count } = op {
+            for k in 0..*count {
+                visit(
+                    PhysReg {
+                        file: *file,
+                        idx: start + k,
+                    },
+                    read,
+                    write,
+                );
+            }
         }
-    }
+    });
 }
 
 /// Fold an uninterrupted run of explicit wait clauses. A raw immediate
