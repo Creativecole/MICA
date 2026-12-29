@@ -307,6 +307,7 @@ enum StallReason {
 
 struct SimWave {
     pc: usize,
+    ready: Option<(u64, StallReason)>,
     v_ready: [u64; 256],
     a_ready: [u64; 256],
     s_ready: [u64; 128],
@@ -336,6 +337,7 @@ impl SimWave {
             vm_done: VecDeque::new(),
             lgkm_done: VecDeque::new(),
             nop_until: 0,
+            ready: None,
             at_barrier: false,
             halted: false,
             backedge_counts: HashMap::new(),
@@ -409,16 +411,7 @@ fn attribute_stall(stalls: &mut StallBreakdown, reason: StallReason, delta: u64)
     }
 }
 
-fn next_ready(
-    w: &SimWave,
-    pi: &PreInstr,
-    t: u64,
-    pipe_free: &[u64; ExecPipe::PIPE_COUNT],
-    lds_pipe_extra: u64,
-) -> (u64, StallReason) {
-    if w.at_barrier {
-        return (u64::MAX, StallReason::Barrier);
-    }
+fn wave_ready(w: &SimWave, pi: &PreInstr, t: u64) -> (u64, StallReason) {
     let mut ready = t;
     let mut reason = StallReason::PipeContention;
 
@@ -480,6 +473,27 @@ fn next_ready(
         }
     }
 
+    (ready, reason)
+}
+
+fn next_ready(
+    w: &mut SimWave,
+    pi: &PreInstr,
+    t: u64,
+    pipe_free: &[u64; ExecPipe::PIPE_COUNT],
+    lds_pipe_extra: u64,
+) -> (u64, StallReason) {
+    if w.at_barrier {
+        return (u64::MAX, StallReason::Barrier);
+    }
+    // Only this wave can change its scoreboard. Other waves can still
+    // reserve its pipe while it waits for the same instruction.
+    let (due, mut reason) = w.ready.unwrap_or_else(|| wave_ready(w, pi, t));
+    w.ready = Some((due, reason));
+    let mut ready = t.max(due);
+    if let StallReason::LgkmWait(extra) = reason {
+        reason = StallReason::LgkmWait(extra.min(ready - t));
+    }
     let pf = pipe_free[pi.pipe.index()];
     if pf > ready {
         reason = match pi.pipe {
@@ -742,12 +756,12 @@ fn simulate_flow_perf_core(
         let mut soonest: Option<(u64, StallReason)> = None;
         for off in 0..n_waves {
             let wi = (rr_next + off) % n_waves;
-            let w = &waves[wi];
+            let w = &mut waves[wi];
             if w.halted || issued_this_tick & (1 << wi) != 0 {
                 continue;
             }
             if w.pc >= n_instrs {
-                waves[wi].halted = true;
+                w.halted = true;
                 continue;
             }
             // A capped wave must not release its peers from a barrier.
@@ -800,6 +814,7 @@ fn simulate_flow_perf_core(
         let w = &mut waves[wi];
         let pc = w.pc;
         let pi = &pre[pc];
+        w.ready = None;
         w.steps += 1;
         issued += 1;
         issued_this_tick |= 1 << wi;

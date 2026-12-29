@@ -10,6 +10,7 @@ use mica_isa::{
     lookup_op, Target,
 };
 use serde::{Deserialize, Serialize};
+use std::rc::Rc;
 
 use crate::{flow::Flow, waitcnt::physical_rw_sets};
 
@@ -75,12 +76,9 @@ impl AbsVal {
         (1..64).all(|i| a[i].wrapping_sub(b[i]) == diff)
     }
 
-    fn join(&self, other: &Self, is_sgpr: bool) -> Self {
+    fn join(&self, other: &Self) -> Self {
         if self == other {
             return self.clone();
-        }
-        if is_sgpr {
-            return Self::UniformUnknown;
         }
         match (self, other) {
             (Self::Exact(a), Self::Exact(b))
@@ -245,33 +243,43 @@ impl AbsVal {
 
 #[derive(Clone, PartialEq, Eq)]
 struct RegState {
-    vgpr: Vec<AbsVal>,
-    sgpr: Vec<AbsVal>,
+    // Only known vector registers carry lane data. Copies at CFG forks share
+    // immutable values, while scalar registers need at most one exact word.
+    vgpr: Vec<Option<Rc<AbsVal>>>,
+    sgpr: Vec<Option<u32>>,
 }
 
 impl RegState {
     fn entry() -> Self {
-        let mut vgpr = vec![AbsVal::Top; MAX_VGPRS];
-        vgpr[0] = AbsVal::lane_ids();
+        let mut vgpr = vec![None; MAX_VGPRS];
+        vgpr[0] = Some(Rc::new(AbsVal::lane_ids()));
         Self {
             vgpr,
-            sgpr: vec![AbsVal::UniformUnknown; MAX_SGPRS],
+            sgpr: vec![None; MAX_SGPRS],
         }
     }
 
     fn join_from(&mut self, other: &Self) -> bool {
         let mut changed = false;
         for (dst, src) in self.vgpr.iter_mut().zip(&other.vgpr) {
-            let joined = dst.join(src, false);
-            if joined != *dst {
-                *dst = joined;
+            let Some(value) = dst.as_ref() else { continue };
+            let Some(incoming) = src else {
+                *dst = None;
+                changed = true;
+                continue;
+            };
+            if Rc::ptr_eq(value, incoming) {
+                continue;
+            }
+            let joined = value.join(incoming);
+            if joined != **value {
+                *dst = (joined != AbsVal::Top).then(|| Rc::new(joined));
                 changed = true;
             }
         }
         for (dst, src) in self.sgpr.iter_mut().zip(&other.sgpr) {
-            let joined = dst.join(src, true);
-            if joined != *dst {
-                *dst = joined;
+            if dst.is_some() && dst != src {
+                *dst = None;
                 changed = true;
             }
         }
@@ -288,6 +296,7 @@ impl RegState {
             } => self
                 .vgpr
                 .get(usize::from(*start))
+                .and_then(Option::as_deref)
                 .cloned()
                 .unwrap_or(AbsVal::Top),
             ParsedOperand::Reg {
@@ -297,7 +306,9 @@ impl RegState {
             } => self
                 .sgpr
                 .get(usize::from(*start))
-                .cloned()
+                .copied()
+                .flatten()
+                .map(AbsVal::const_u32)
                 .unwrap_or(AbsVal::UniformUnknown),
             ParsedOperand::Named(name) if name == "vcc_lo" || name == "vcc_hi" => {
                 AbsVal::UniformUnknown
@@ -310,11 +321,13 @@ impl RegState {
         if let ParsedOperand::Reg { file, start, .. } = op {
             let idx = usize::from(*start);
             match file {
-                RegFile::V if idx < self.vgpr.len() => self.vgpr[idx] = val,
+                RegFile::V if idx < self.vgpr.len() => {
+                    self.vgpr[idx] = (val != AbsVal::Top).then(|| Rc::new(val))
+                }
                 RegFile::S if idx < self.sgpr.len() => {
                     self.sgpr[idx] = match val {
-                        AbsVal::Exact(a) if a.iter().all(|&x| x == a[0]) => AbsVal::Exact(a),
-                        _ => AbsVal::UniformUnknown,
+                        AbsVal::Exact(a) if a.iter().all(|&x| x == a[0]) => Some(a[0]),
+                        _ => None,
                     };
                 }
                 _ => {}
@@ -328,8 +341,8 @@ impl RegState {
         for w in writes {
             let idx = usize::from(w.idx);
             match w.file {
-                RegFile::V if idx < self.vgpr.len() => self.vgpr[idx] = AbsVal::Top,
-                RegFile::S if idx < self.sgpr.len() => self.sgpr[idx] = AbsVal::UniformUnknown,
+                RegFile::V if idx < self.vgpr.len() => self.vgpr[idx] = None,
+                RegFile::S if idx < self.sgpr.len() => self.sgpr[idx] = None,
                 _ => {}
             }
         }
@@ -585,8 +598,7 @@ pub(crate) fn analyze_flow_lds_conflicts_with_ops(
         return (report, per_op);
     }
 
-    // A Wave64 register state is about 92 KiB. Keep it only at joins and
-    // block entries, and snapshot DS addresses before overwriting their operands.
+    // Snapshot DS addresses before their operands are overwritten.
     let cfg = f.block_cfg();
     let mut entries = vec![None; cfg.blocks.len()];
     let mut dirty = vec![false; cfg.blocks.len()];
@@ -691,6 +703,35 @@ pub(crate) fn analyze_flow_lds_conflicts_with_ops(
 mod tests {
     use super::*;
     use crate::flow::flow;
+
+    #[test]
+    fn forked_registers_join_without_mutating_sibling_lanes() {
+        let mut left = RegState::entry();
+        let v = ParsedOperand::Reg {
+            file: RegFile::V,
+            start: 0,
+            count: 1,
+        };
+        let s = ParsedOperand::Reg {
+            file: RegFile::S,
+            start: 2,
+            count: 1,
+        };
+        left.write_op(&s, AbsVal::const_u32(16));
+        let mut right = left.clone();
+        right.write_op(&v, AbsVal::lane_ids().add(&AbsVal::const_u32(4)));
+        right.write_op(&s, AbsVal::const_u32(8));
+        assert_eq!(left.read_op(&v), AbsVal::lane_ids());
+        assert_eq!(left.read_op(&s), AbsVal::const_u32(16));
+        assert!(left.join_from(&right));
+        assert!(matches!(left.read_op(&v), AbsVal::PlusUniform(_)));
+        assert_eq!(left.read_op(&s), AbsVal::UniformUnknown);
+        assert!(!left.join_from(&right));
+        right.write_op(&v, AbsVal::Top);
+        assert!(left.join_from(&right));
+        assert_eq!(left.read_op(&v), AbsVal::Top);
+        assert!(!left.join_from(&RegState::entry()));
+    }
 
     #[test]
     fn narrow_stores_and_independent_dual_offsets() {

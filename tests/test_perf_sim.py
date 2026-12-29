@@ -388,3 +388,30 @@ def test_profile_is_reusable_without_leaking_wave_state(target):
         assert report["completed"] and report["stop_reason"] == "completed"
         assert sum(report["steps_per_wave"]) == report["issued_instructions"]
         assert report == simulate_perf(image, **opts) == profile.timeline(max_events=1, **opts)["summary"]
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_wave_readiness_keeps_shared_pipe_and_remaining_lds_delay(target):
+    from mica import simulate_perf_timeline
+    from tests.test_binary_rewrite import _splice_text, _template
+
+    # Four waves contend for one LDS pipe. A wave can spend part of its
+    # bank-conflict delay waiting while other waves issue instructions.
+    body = """v_lshlrev_b32 v1, 7, v0
+        ds_read_b32 v2, v1
+        s_waitcnt lgkmcnt(0)
+        s_barrier
+        v_add_u32 v3, v2, v1
+        s_nop 1
+        v_add_u32 v4, v3, v0
+        s_endpgm"""
+    image = _splice_text(_template(target), body, target)
+    trace = simulate_perf_timeline(image, waves=4)
+    report = trace["summary"]
+    assert report == simulate_perf(image, waves=4)
+    assert report["completed"] and report["steps_per_wave"] == [8] * 4
+    assert report["total_cycles"] == 316
+    assert report["stalls"]["lds_bank_conflict_cycles"] == 260
+    assert report["stalls"]["lgkm_wait_cycles"] == 2
+    assert report["stalls"]["pipe_contention_cycles"] == 23
+    assert sum(stall["duration"] for stall in trace["stalls"]) == report["stall_cycles"]
