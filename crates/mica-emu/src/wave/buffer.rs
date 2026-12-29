@@ -7,6 +7,32 @@ use crate::mem::MemSpace;
 use crate::trace;
 
 impl Wave {
+    // Two full dword MUBUF loads to the same lane retire in issue order.
+    // The older load keeps its counter position but must never publish
+    // the younger value on a partial wait. Other queues still conflict.
+    fn stage_buffer_word(
+        &mut self,
+        file: RegFile,
+        dst: usize,
+        lane: usize,
+        bits: u32,
+        single: bool,
+    ) -> Result<(), String> {
+        if single && matches!(self.vectors(file)[dst][lane], Word::Pending(_)) {
+            let bit = 1u64 << lane;
+            for op in self.vm.iter_mut().rev() {
+                if let VmOp::BufferDword(d, mask, f) = op {
+                    if *d == dst && *f == file && *mask & bit != 0 {
+                        *mask &= !bit;
+                        self.vectors(file)[dst][lane] = Word::Pending(bits);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        self.vectors(file)[dst][lane].write(Word::Pending(bits))
+    }
+
     pub(super) fn buffer(
         &mut self,
         op: &str,
@@ -386,7 +412,7 @@ impl Wave {
                     if dma {
                         writes.push((start + lane * dma_dw + j, LdsWord::Value(0)))
                     } else if let Some((file, d)) = data.filter(|_| load) {
-                        self.vectors(file)[d + j][lane].write(Word::Pending(0))?;
+                        self.stage_buffer_word(file, d + j, lane, 0, width == 1)?;
                     }
                     continue;
                 }
@@ -399,7 +425,7 @@ impl Wave {
                         format!("lane {lane}: buffer {index} out of bounds at {addr}")
                     })?;
                     if let Some((file, d)) = data {
-                        self.vectors(file)[d + j][lane].write(Word::Pending(bits))?
+                        self.stage_buffer_word(file, d + j, lane, bits, width == 1)?
                     } else {
                         writes.push((start + lane * dma_dw + j, LdsWord::Value(bits)))
                     }
@@ -433,6 +459,9 @@ impl Wave {
         }
         self.vm.push_back(match data {
             None => VmOp::ToLds(writes),
+            Some((file, d)) if load && elem_bytes == 4 && width == 1 => {
+                VmOp::BufferDword(d, self.exec, file)
+            }
             Some((file, d)) if load => VmOp::Load(d..d + usize::from(width), self.exec, file),
             Some(_) => VmOp::Store,
         });

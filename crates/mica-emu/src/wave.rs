@@ -88,6 +88,7 @@ fn reg(op: &Op, file: RegFile, width: u16) -> Result<usize, String> {
 }
 
 enum VmOp {
+    BufferDword(usize, u64, RegFile),
     Load(std::ops::Range<usize>, u64, RegFile),
     AtomicLoad(std::ops::Range<usize>, u64, RegFile),
     Store,

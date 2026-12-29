@@ -1,5 +1,7 @@
 //! AMDHSA kernel launch, workgroup scheduling, and parallel wave execution.
 
+mod slots;
+
 use std::sync::{Arc, Barrier, Mutex};
 
 use mica_audit::{read_code_object, select_bundle_slice, KernelEntry, MpValue};
@@ -39,7 +41,8 @@ fn launch(
     let size = field(meta, ".kernarg_segment_size")?;
     // Some COV4 (EI_ABIVERSION=2) and COV6 (EI_ABIVERSION=4) assembly objects leave
     // KERNARG_SIZE zero in the KD; metadata still describes every argument and fills the segment.
-    let metadata_size = matches!(abi, 2 | 4) && kd[8..12] == [0; 4] && size != 0;
+    let padded_v5 = abi == 3 && kd[8..12] == [0; 4] && slots::padded_slots(meta, size);
+    let metadata_size = padded_v5 || (matches!(abi, 2 | 4) && kd[8..12] == [0; 4] && size != 0);
     let rsrc2 = u32::from_le_bytes(kd[52..56].try_into().unwrap());
     let props = u16::from_le_bytes(kd[56..58].try_into().unwrap());
     let props_hi = u16::from_le_bytes(kd[58..60].try_into().unwrap());
@@ -81,6 +84,9 @@ fn launch(
     };
     let is_pad = |spec: &MpValue| -> bool {
         // Native MICA COV5 (EI_ABIVERSION=3) arguments may use the same suffix as external pad slots.
+        if padded_v5 {
+            return spec.get(".name").and_then(MpValue::as_str) == Some("pad");
+        }
         if !matches!(abi, 2 | 4) {
             return false;
         }

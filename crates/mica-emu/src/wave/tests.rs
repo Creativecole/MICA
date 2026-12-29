@@ -695,3 +695,50 @@ fn milestone5_math_fp16_bitfield_ballot_and_scalar_ops() {
     assert_eq!(w.s[4].read().unwrap(), 6);
     assert_eq!(w.scc, Some(true));
 }
+
+#[test]
+fn ordered_dword_loads_keep_younger_lanes_pending_until_their_own_wait() {
+    for target in [mica_isa::Target::Gfx942, mica_isa::Target::Gfx950] {
+        let mut w = Wave::new(target, 0, None, None, 0, 64, 0);
+        issue(&mut w, "v_mov_b32 v1, 0\ns_mov_b32 s4, 0\ns_mov_b32 s5, 2\ns_mov_b32 s6, 8\ns_mov_b32 s7, 0x20000").unwrap();
+        let mut buf = vec![vec![1, 0, 0, 0, 2, 0, 0, 0]];
+        let mut mem = MemSpace::Direct(&mut buf);
+        let load = |w: &mut Wave, mem: &mut MemSpace, offset| {
+            w.buffer_raw(
+                true,
+                1,
+                4,
+                false,
+                Some((RegFile::V, 2)),
+                1,
+                4,
+                0,
+                offset,
+                0,
+                mem,
+                &mut Report::default(),
+            )
+        };
+        load(&mut w, &mut mem, 0).unwrap();
+        w.exec = 3;
+        load(&mut w, &mut mem, 4).unwrap();
+        w.exec = 1;
+        load(&mut w, &mut mem, 8).unwrap();
+        assert_eq!(w.vm.len(), 3);
+        w.retire_vm(2, &mut mem);
+        assert_eq!(w.v[2][63].read().unwrap(), 1);
+        assert!(w.v[2][1].read().is_err());
+        w.retire_vm(1, &mut mem);
+        assert_eq!(w.v[2][1].read().unwrap(), 2);
+        assert!(w.v[2][0].read().is_err());
+        w.retire_vm(0, &mut mem);
+        assert_eq!(w.v[2][0].read().unwrap(), 0);
+
+        // A pending DS read has no matching ordered VMEM writer.
+        w.v[2][0] = Word::Pending(17);
+        w.ds_reads.push_back((2..3, 1, RegFile::V));
+        assert!(load(&mut w, &mut mem, 0)
+            .unwrap_err()
+            .contains("overwrite before"));
+    }
+}

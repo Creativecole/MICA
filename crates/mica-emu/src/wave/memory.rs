@@ -271,6 +271,7 @@ impl Wave {
     pub(super) fn retire_vm(&mut self, n: usize, buffers: &mut MemSpace<'_>) {
         while self.vm.len() > n {
             match self.vm.pop_front() {
+                Some(VmOp::BufferDword(d, mask, file)) => self.retire(d..d + 1, mask, file),
                 Some(VmOp::Load(range, mask, file)) => self.retire(range, mask, file),
                 Some(VmOp::AtomicLoad(range, mask, file)) => {
                     self.retire(range, mask, file);
