@@ -594,7 +594,7 @@ fn analyze_asm_queues_with_meta(
 /// Independently verifies `s_waitcnt` coverage across every reachable CFG path of raw AMDGCN
 /// assembly text (`vmcnt` and `lgkmcnt` RAW, WAW, and unwaited LDS-DMA-before-barrier bugs).
 pub fn verify_asm_waits(asm_text: &str, target: Target) -> Vec<Diag> {
-    let flow = match crate::flow::flow(asm_text) {
+    let flow = match crate::flow::wait_flow(asm_text) {
         Ok(f) => f,
         Err(msg) => return vec![flow_error(msg)],
     };

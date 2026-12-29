@@ -49,6 +49,88 @@ fn catches_dpp_two_wait_state_hazard() {
 }
 
 #[test]
+fn packed_leaf_waits_follow_the_callers_own_return() {
+    let asm = "s_cbranch_scc0 second
+        global_load_dword v9, v1, s[4:5]
+        s_getpc_b64 vcc
+        s_add_i32 vcc_lo, vcc_lo, 8
+        s_branch leaf
+        s_waitcnt vmcnt(0)
+        s_branch exit
+    second:
+        s_getpc_b64 vcc
+        s_add_i32 vcc_lo, vcc_lo, 8
+        s_branch tail
+        v_mov_b32 v1, v9
+        s_branch exit
+    leaf:
+        v_pk_mul_f32 v[2:3], v[2:3], v[2:3]
+    tail:
+        v_pk_mul_f32 v[4:5], v[4:5], v[4:5]
+        s_setpc_b64 vcc
+    exit:
+        v_mov_b32 v0, v9
+        s_endpgm";
+    let physical = flow::flow(asm).unwrap();
+    assert_eq!(physical.succs[14], [5, 10]);
+    let queues = flow::wait_flow(asm).unwrap();
+    assert_eq!(queues.preds[5], [4]);
+    assert_eq!(queues.preds[10], [9]);
+    assert!(queues.reachable.iter().all(|v| *v));
+    for target in [Target::Gfx942, Target::Gfx950] {
+        assert!(verify_asm_waits(asm, target).is_empty());
+        for (bad, site) in [
+            (asm.replace("s_waitcnt vmcnt(0)", "s_nop 0"), 15),
+            (
+                asm.replace("global_load_dword v9", "global_load_dword v2"),
+                12,
+            ),
+            (
+                asm.replace("global_load_dword v9", "global_load_dword v4"),
+                13,
+            ),
+        ] {
+            let errors = verify_asm_waits(&bad, target);
+            assert!(
+                errors
+                    .iter()
+                    .any(|d| d.kind == DiagKind::WaitCount && d.instr_index == Some(site)),
+                "{errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reject_branches_bypassing_the_saved_pc() {
+    let asm = "s_cbranch_scc0 exit
+        s_getpc_b64 vcc
+        s_add_i32 vcc_lo, vcc_lo, 8
+        s_branch leaf
+        s_branch exit
+    leaf:
+        v_pk_mul_f32 v[2:3], v[2:3], v[2:3]
+        s_setpc_b64 vcc
+    exit:
+        s_endpgm";
+    assert!(flow::wait_flow(asm).is_ok());
+    for invalid in [
+        asm.replace("lo, 8", "lo, 4"),
+        asm.replace("scc0 exit", "scc0 1"),
+        asm.replace("scc0 exit", "scc0 2"),
+        asm.replace("scc0 exit", "scc0 4"),
+        asm.replace("scc0 exit", "scc0 leaf"),
+        asm.replace("v_pk_mul_f32", "v_mul_f32"),
+    ] {
+        assert!(flow::flow(&invalid).is_err(), "{invalid}");
+        assert_eq!(
+            verify_asm_waits(&invalid, Target::Gfx950)[0].kind,
+            DiagKind::DataflowError
+        );
+    }
+}
+
+#[test]
 fn catches_valu_to_mfma_two_wait_state_hazard() {
     for (gap, expected_need) in [("", Some(2)), ("s_nop 0\n", Some(1)), ("s_nop 1\n", None)] {
         let asm = format!(

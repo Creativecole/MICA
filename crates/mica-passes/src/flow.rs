@@ -169,6 +169,50 @@ pub(crate) fn flow(text: &str) -> Result<Flow, String> {
     flow_from_items(parsed)
 }
 
+/// Packed multiplies neither enqueue memory operations nor retire them.
+/// Check the leaf with all incoming queues, but propagate each caller's
+/// own queue to its continuation. This shortcut is invalid for latency
+/// analysis, which needs the actual instructions between call and return.
+pub(crate) fn wait_flow(text: &str) -> Result<Flow, String> {
+    let cfg = flow(text)?;
+    if !text.contains("s_setpc_b64") {
+        return Ok(cfg);
+    }
+    let mut resume = vec![false; cfg.instrs.len()];
+    let mut stop = vec![false; cfg.instrs.len()];
+    for (i, ins) in cfg.instrs.iter().enumerate() {
+        if ins.text != "s_setpc_b64 vcc" {
+            continue;
+        }
+        let start = packed_leaf_start(&cfg.instrs, i);
+        if cfg.instrs[start..i]
+            .iter()
+            .all(|op| op.mnemonic == "v_pk_mul_f32")
+        {
+            stop[i] = true;
+            for &next in &cfg.succs[i] {
+                resume[next - 1] = true;
+            }
+        }
+    }
+    if !stop.contains(&true) {
+        return Ok(cfg);
+    }
+    let mut targets = Vec::with_capacity(cfg.succs.targets.len());
+    let mut offsets = Vec::with_capacity(cfg.succs.offsets.len());
+    offsets.push(0);
+    for (i, edges) in cfg.succs.iter().enumerate() {
+        if !stop[i] {
+            targets.extend_from_slice(edges);
+        }
+        if resume[i] {
+            targets.push(i + 1);
+        }
+        offsets.push(targets.len());
+    }
+    Ok(connect(cfg.instrs, Edges { offsets, targets }))
+}
+
 pub(crate) fn flow_from_items(items: impl IntoIterator<Item = AsmItem>) -> Result<Flow, String> {
     let items = items.into_iter();
     let mut instrs = Vec::with_capacity(items.size_hint().0);
@@ -194,6 +238,7 @@ pub(crate) fn flow_from_instructions(
     let n = instrs.len();
     let mut offsets = Vec::with_capacity(n + 1);
     let mut targets = Vec::with_capacity(n);
+    let mut returns = Vec::new();
     offsets.push(0);
     for (i, ins) in instrs.iter().enumerate() {
         // Only scalar instructions can change the program counter.
@@ -206,6 +251,9 @@ pub(crate) fn flow_from_instructions(
             encode_instruction(ins, None).map_err(|e| format!("line {}: {e}", ins.line))?;
         }
         if ins.mnemonic == "s_setpc_b64" {
+            if ins.text == "s_setpc_b64 vcc" {
+                returns.push(i);
+            }
             let destinations = pc_targets(&instrs, &labels, i)
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| format!("line {}: unresolved branch {}", ins.line, ins.text))?;
@@ -239,7 +287,34 @@ pub(crate) fn flow_from_instructions(
         }
         offsets.push(targets.len());
     }
-    let succs = Edges { offsets, targets };
+    let cfg = connect(instrs, Edges { offsets, targets });
+    // Symbol checks alone miss numeric branches and resolved PC thunks
+    // entering the leaf or bypassing part of the saved-PC sequence.
+    for ret in returns {
+        let start = packed_leaf_start(&cfg.instrs, ret);
+        for dst in start..=ret {
+            for &src in &cfg.preds[dst] {
+                if dst > start && src + 1 == dst {
+                    continue;
+                }
+                if src < 2
+                    || cfg.succs[ret].binary_search(&(src + 1)).is_err()
+                    || cfg.preds[src] != [src - 1]
+                    || cfg.preds[src - 1] != [src - 2]
+                {
+                    return Err(format!(
+                        "line {}: unresolved leaf entry",
+                        cfg.instrs[src].line
+                    ));
+                }
+            }
+        }
+    }
+    Ok(cfg)
+}
+
+fn connect(instrs: Vec<Instruction>, succs: Edges) -> Flow {
+    let n = instrs.len();
     let preds = succs.reversed();
     let mut reachable = vec![false; n];
     let mut work = Vec::new();
@@ -252,12 +327,20 @@ pub(crate) fn flow_from_instructions(
             work.extend(succs[i].iter().copied());
         }
     }
-    Ok(Flow {
+    Flow {
         instrs,
         preds,
         succs,
         reachable,
-    })
+    }
+}
+
+fn packed_leaf_start(code: &[Instruction], end: usize) -> usize {
+    let mut start = end;
+    while start > 0 && code[start - 1].mnemonic.starts_with("v_pk_") {
+        start -= 1;
+    }
+    start
 }
 
 // Resolve only straight-line PC-relative thunks and leaf calls saving PC in VCC.
@@ -270,9 +353,7 @@ fn pc_targets(
     use ParsedOperand::{Int, Reg};
     let set = &code[i];
     if set.text.trim() == "s_setpc_b64 vcc" {
-        let start = 1 + code[..i]
-            .iter()
-            .rposition(|s| !s.mnemonic.starts_with("v_pk_"))?;
+        let start = packed_leaf_start(code, i);
         if start == 0
             || code[start - 1].mnemonic != "s_branch"
             || code[start..i]
