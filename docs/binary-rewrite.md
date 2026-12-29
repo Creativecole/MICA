@@ -83,11 +83,18 @@ Raw wait immediates and waits containing `expcnt` remain fences for rewriting.
 `repair_waits` is a separate, explicit operation for rejected inputs. It can
 strengthen counter fields or replace an existing `s_nop 0` at a fixed offset.
 With `repair_waits(image, allow_repack=True)`, a failed fixed-offset attempt
-can use one dword saved by encoding a plain `v_add_u32_e64 vD, vA, sB` as
-`v_add_u32 vD, sB, vA`. The shorter add funds an M0 delay before LDS DMA or
-an LGKM drain before a barrier following DS operations. Both edits must fit
-in the same straight-line region. Instruction offsets within it may change.
-Branch targets, kernel size and non-code bytes stay fixed.
+can shorten a plain integer add to make room for an M0 delay before LDS DMA
+or an LGKM drain before a barrier following DS operations. For M0 delays it
+can also shorten a positive scalar literal move or encode
+`v_sub_u32_e64 vD, vA, sB` as `v_subrev_u32 vD, sB, vA` to preserve the
+subtraction order. Both edits must fit in the same straight-line region.
+
+If the block lacks space for every M0 delay, the scheduler tries independent
+register operations within 128 instructions of each gap. It keeps memory
+order and stops at control flow, synchronization and EXEC writes. The verifier
+compares the result with the same block in its original order, padded with
+explicit delays and the strengthened waits. Branch offsets, kernel size and
+non-code bytes stay fixed.
 
 The repaired image must pass a fresh decode and wait and hazard checks.
 Only that image can serve as the baseline for a subsequent rewrite.
@@ -144,7 +151,8 @@ The two renormalization settings of a top-k kernel count as two launches.
 The full-cache check returns 1 if any image is rejected and writes the
 reasons to `results`. The pinned CPU run accepted 35 of 80 originals.
 `--analyze-repairs` reports the other 45 separately. Seven passed after
-fixed-offset repairs and four after repacking. The remaining 34 were blocked.
+fixed-offset repairs and 21 after repacking. Of the 17 still blocked, five
+lack a safe local M0 delay and one lacks a DS drain before a barrier.
 `--analyze-barriers` limits the analysis to fixed-offset repairs on inputs
 with barrier diagnostics. Neither option writes a modified binary.
 

@@ -898,3 +898,98 @@ def test_repack_refuses_cross_block_partial_and_noncommutative_edits(prefix):
     damaged = _splice_text(_template("gfx942"), body, "gfx942")
     with pytest.raises(ValueError, match="insufficient local space"):
         repair_waits(damaged, allow_repack=True)
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+@pytest.mark.parametrize("before, after", [
+    ("s_mov_b32 s9, 0x200", "s_movk_i32 s9, 512"),
+    ("v_sub_u32_e64 v2, v2, s8", "v_subrev_u32 v2, s8, v2"),
+])
+def test_repack_can_fund_a_delay_from_a_later_literal_or_subtract(target, before, after):
+    from mica import repair_waits
+
+    dma = "buffer_load_dword v0, s[4:7], 0 offen lds"
+    body = f"s_mov_b32 m0, s8\n{dma}\n{before}\ns_waitcnt vmcnt(0)\ns_endpgm"
+    expected = body.replace(before, after).replace(dma, f"s_nop 0\n{dma}")
+    template = _template(target)
+    damaged = _splice_text(template, body, target)
+    fixed = repair_waits(damaged, allow_repack=True)
+    assert fixed == _splice_text(template, expected, target)
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+@pytest.mark.parametrize("from_after", [False, True])
+def test_schedule_m0_delay_and_strengthen_counter_without_padding(target, from_after):
+    from mica import repair_waits, verify_equivalence
+
+    independent = "v_mov_b32 v2, 42"
+    producer = "s_add_u32 m0, 0, s8"
+    dma = "buffer_load_dword v0, s[4:7], 0 offen lds"
+    tail = "s_waitcnt vmcnt(1)\ns_barrier\ns_endpgm"
+    order = [producer, dma, independent] if from_after else [independent, producer, dma]
+    template = _template(target)
+    damaged = _splice_text(template, "\n".join([*order, tail]), target)
+    with pytest.raises(ValueError, match="pipeline hazard"):
+        repair_waits(damaged)
+    fixed = repair_waits(damaged, allow_repack=True)
+    drained = tail.replace("vmcnt(1)", "vmcnt(0)")
+    expected = "\n".join((producer, independent, dma, drained))
+    assert fixed == _splice_text(template, expected, target)
+    reference = "\n".join([*order, drained]).replace(dma, f"s_nop 0\n{dma}")
+    assert verify_equivalence(_splice_text(template, reference, target), fixed)["verified"]
+
+
+@pytest.mark.parametrize("prefix", [
+    "s_mov_b32 s8, s0",
+    "s_mov_b32 s9, 0x8000\ns_barrier",
+    "v_mov_b32 v2, 42\ns_mov_b64 exec, s[10:11]",
+    "v_mov_b32 v2, 42\ns_waitcnt vmcnt(0)",
+    "v_mov_b32 v2, 42\ns_branch .L8\n.L8:",
+    "v_mov_b32 v2, 42\ns_cbranch_scc1 .L8\n.L8:",
+])
+def test_schedule_m0_refuses_dependencies_fences_and_overflow(prefix):
+    from mica import repair_waits
+
+    body = f"""{prefix}
+        s_add_u32 m0, 0, s8
+        buffer_load_dword v0, s[4:7], 0 offen lds
+        s_waitcnt vmcnt(0)
+        s_endpgm"""
+    damaged = _splice_text(_template("gfx942"), body, "gfx942")
+    with pytest.raises(ValueError, match="insufficient local space"):
+        repair_waits(damaged, allow_repack=True)
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+@pytest.mark.parametrize("donor", ["s_mov_b32 s10, 0x200", "v_sub_u32_e64 v3, v0, s10", "v_mov_b32 v3, 42"])
+def test_repacked_dma_and_integer_result_on_four_waves(target, donor):
+    from mica import repair_waits
+
+    body = f"""s_load_dwordx2 s[4:5], s[0:1], 0x0
+        s_load_dwordx2 s[8:9], s[0:1], 0x8
+        s_mov_b32 s6, -1
+        s_mov_b32 s7, 0x20000
+        s_mov_b32 s10, 13
+        v_lshlrev_b32 v1, 2, v0
+        v_readfirstlane_b32 s11, v0
+        s_lshl_b32 s11, s11, 2
+        s_waitcnt lgkmcnt(0)
+        {donor}
+        s_mov_b32 m0, s11
+        buffer_load_dword v1, s[4:7], 0 offen lds
+        s_waitcnt vmcnt(0)
+        s_barrier
+        ds_read_b32 v2, v1
+        s_waitcnt lgkmcnt(0)
+        {"v_mov_b32 v3, s10" if donor.startswith("s_") else ""}
+        v_add_u32 v2, v2, v3
+        global_store_dword v1, v2, s[8:9]
+        s_waitcnt vmcnt(0)
+        s_endpgm"""
+    fixed = repair_waits(_splice_text(_template(target), body, target), allow_repack=True)
+    lanes = np.arange(256, dtype=np.uint32)
+    src, out = lanes * 3, np.zeros_like(lanes)
+    emulate_co(fixed, symbol="gemm_v2_lds_mfma", grid=(1, 1, 1), check_async=True, async_schedules=3,
+               args=(src, out, out.copy(), 0, 0, 0, 0))
+    delta = 512 if donor.startswith("s_") else lanes - 13 if donor.startswith("v_sub") else 42
+    np.testing.assert_array_equal(out, src + delta)

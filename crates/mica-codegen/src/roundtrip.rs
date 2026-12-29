@@ -316,9 +316,9 @@ fn repack_for_waits(bytes: &[u8], original: &VerifiedText) -> Result<Vec<u8>, St
     for (i, word) in words.iter().enumerate() {
         if let Some(edit) = edits.get(&i) {
             let text: &str = match edit {
-                Repack::Compact(add) if word.size == 8 => add,
+                Repack::Compact(text) if word.size == 8 => text,
                 Repack::Before(text) => text,
-                _ => return Err("invalid compact add width".into()),
+                _ => return Err("invalid compact instruction width".into()),
             };
             let encoded = assemble_text_body_for_target(text, target)?;
             let check = decode_text_section(&encoded, target).map_err(|e| e.to_string())?;
@@ -344,7 +344,7 @@ pub fn repair_waits(image: &[u8]) -> Result<Vec<u8>, String> {
     repair_waits_with_options(image, false)
 }
 
-/// Optionally use compact integer adds to fund missing waits in the same block.
+/// Optionally compact integer instructions or schedule independent work within a block.
 /// Instruction offsets inside a block may change. Branches and labels stay fixed.
 pub fn repair_waits_with_options(image: &[u8], allow_repack: bool) -> Result<Vec<u8>, String> {
     let mut result = image.to_vec();
@@ -353,21 +353,42 @@ pub fn repair_waits_with_options(image: &[u8], allow_repack: bool) -> Result<Vec
         let bytes = &image[start..start + slice.len];
         let target = slice.target;
         let original = verify(bytes, target, start)?;
+        let mut reference = None;
         let plan = match repair::plan(&original.assembly, target) {
             Ok(plan) => plan,
             Err(_) if allow_repack => {
                 let repacked = repack_for_waits(bytes, &original)?;
-                let checked = verify(&repacked, target, start)?;
-                result[start..start + slice.len].copy_from_slice(&repacked);
-                repair::plan(&checked.assembly, target)?
+                let base = verify(&repacked, target, start)?;
+                let dst = &mut result[start..start + slice.len];
+                if let Some(order) = repair::schedule_delays(&base.assembly, target)? {
+                    let words =
+                        decode_text_section(&repacked, target).map_err(|e| e.to_string())?;
+                    let mut reordered = Vec::with_capacity(repacked.len());
+                    for i in order {
+                        let word = words.get(i).ok_or("invalid pipeline repair source")?;
+                        reordered
+                            .extend_from_slice(&repacked[word.offset..word.offset + word.size]);
+                    }
+                    if reordered.len() != dst.len() {
+                        return Err("pipeline scheduling changed kernel size".into());
+                    }
+                    let scheduled = verify(&reordered, target, start)?;
+                    let plan = repair::plan(&scheduled.assembly, target)?;
+                    reference = Some(repair::padded_reference(&base.assembly, target, &plan)?);
+                    dst.copy_from_slice(&reordered);
+                    plan
+                } else {
+                    dst.copy_from_slice(&repacked);
+                    repair::plan(&base.assembly, target)?
+                }
             }
             Err(err) => return Err(err),
         };
         let words = decode_text_section(&result[start..start + slice.len], target)
             .map_err(|e| e.to_string())?;
-        for (idx, wait) in plan {
+        for (&idx, wait) in &plan {
             let word = words.get(idx).ok_or("invalid wait repair index")?;
-            let patch = assemble_text_body_for_target(&wait, target)?;
+            let patch = assemble_text_body_for_target(wait, target)?;
             if word.size != 4 || patch.len() != 4 || !wait.starts_with("s_waitcnt ") {
                 return Err("invalid wait repair instruction".into());
             }
@@ -391,6 +412,13 @@ pub fn repair_waits_with_options(image: &[u8], allow_repack: bool) -> Result<Vec
                 .is_empty()
         {
             return Err("post-repair wait or hazard diagnostic".into());
+        }
+        if let Some(reference) = reference {
+            mica_passes::rewrite::equiv::verify_asm_equivalence(
+                &reference,
+                &checked.assembly,
+                target,
+            )?;
         }
     }
     Ok(result)

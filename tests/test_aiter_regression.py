@@ -411,3 +411,73 @@ def test_repair_benchmark_does_not_reclassify_rejected_originals(tmp_path):
     row, = report["results"]
     assert row["status"] == "rejected"
     assert row["repair"]["rewrite_from_repaired"]["status"] == "verified"
+
+
+@pytest.mark.parametrize("path", [
+    "hsa/gfx942/fmoe_2stages/fmoe_stage1_bf16_pertokenFp8_doweight_g1u1_16x64_6tg_pf2.co",
+    "hsa/gfx942/fmoe_2stages/fmoe_stage1_bf16_pertokenFp8_g1u1_16x64_6tg_pf2.co",
+    "hsa/gfx942/i8gemm/I8gemm_bf16_perTokenI8_BpreShuffle_16x128.co",
+    "hsa/gfx942/i8gemm/I8gemm_bf16_perTokenI8_BpreShuffle_32x128.co",
+    "hsa/gfx950/f4f6gemm/f4f6gemm_bf16_per1x32Fp4Fp6_m32_s0_a4_t.co",
+    "hsa/gfx950/f4f6gemm/f4f6gemm_bf16_per1x32Fp4Fp6_m32_s0_a5_nt.co",
+    "hsa/gfx950/f4gemm/f4gemm_bf16_per1x32Fp4_BpreShuffle_32x128.co",
+    "hsa/gfx950/f4gemm/f4gemm_bf16_per1x32Fp4_BpreShuffle_32x256.co",
+    "hsa/gfx950/f6f4gemm/f6f4gemm_bf16_per1x32Fp6Fp4_m32_s0_a4_nt.co",
+    "hsa/gfx950/f6f4gemm/f6f4gemm_bf16_per1x32Fp6Fp4_m32_s0_a4_t.co",
+    "hsa/gfx950/f6gemm/f6gemm_bf16_per1x32Fp6_dmabig.co",
+    "hsa/gfx950/f6gemm/f6gemm_bf16_per1x32Fp6_dmabig_swz0.co",
+    "hsa/gfx950/fmha_v4_fwd/fwd_hd128_bf16fp8_sparse_64x64.co",
+    "hsa/gfx950/fmoe_2stages/fmoe_stage1_bf16_pertokenFp8_doweight_g1u1_16x64_6tg_pf2.co",
+    "hsa/gfx950/fmoe_2stages/fmoe_stage1_bf16_pertokenFp8_g1u1_16x64_6tg_pf2.co",
+    "hsa/gfx950/i8gemm/I8gemm_bf16_perTokenI8_BpreShuffle_16x128.co",
+    "hsa/gfx950/i8gemm/I8gemm_bf16_perTokenI8_BpreShuffle_32x128.co",
+])
+def test_aiter_m0_repair_preserves_layout_and_memory_order(path):
+    from mica import audit_code_object, optimize_binary, repair_waits, roundtrip_co, verify_equivalence
+
+    cache, online = _require_aiter_source()
+    image = run_aiter_kernels._load_image(path, cache_dir=cache, download=online)
+    with pytest.raises(ValueError):
+        optimize_binary(image)
+    with pytest.raises(ValueError):
+        repair_waits(image)
+    fixed = repair_waits(image, allow_repack=True)
+    assert fixed != image and repair_waits(fixed) == fixed
+    before, after = map(roundtrip_co, (image, fixed))
+    assert len(before.text) == len(after.text)
+    assert image[:before.offset] + after.text + image[before.offset + len(before.text):] == fixed
+
+    def boundaries(assembly):
+        for line in assembly.splitlines():
+            op = line.split("//", 1)[0].strip()
+            if ".L" in op:
+                yield line
+            elif op.startswith(("buffer_", "global_", "flat_", "ds_", "s_load", "s_barrier")):
+                yield op
+
+    assert list(boundaries(before.assembly)) == list(boundaries(after.assembly))
+    assert not [f for r in audit_code_object(fixed) for f in r["findings"] if f["severity"] == "Error"]
+    assert verify_equivalence(fixed, optimize_binary(fixed).rebuilt)["verified"]
+
+
+@pytest.mark.parametrize("path, reason", [
+    ("hsa/gfx942/bf16gemm/bf16gemm_fp32bf16_tn_32x64_bshuffle_splitk.co",
+     "insufficient local space"),
+    ("hsa/gfx942/bf16gemm/bf16gemm_fp32bf16_tn_32x64_bshuffle_splitk_clean.co",
+     "insufficient local space"),
+    ("hsa/gfx942/mla/MLA_A16W16_1TG_4W_32mx1_16nx1_Coex0_Msk1_QH16_Q1.co",
+     "insufficient local space"),
+    ("hsa/gfx950/bf16gemm/bf16gemm_fp32bf16_tn_32x64_bshuffle_splitk.co",
+     "insufficient local space"),
+    ("hsa/gfx950/bf16gemm/bf16gemm_fp32bf16_tn_32x64_bshuffle_splitk_clean.co",
+     "insufficient local space"),
+    ("hsa/gfx950/fmoe/swiglu_oai/fmoe_bf16_pertokenMXfp4_g1u1_flat_vs_swiglu_oai_16x32.co",
+     "insufficient wait slots"),
+])
+def test_aiter_repack_rejects_unfilled_m0_gaps_or_missing_ds_drains(path, reason):
+    from mica import repair_waits
+
+    cache, online = _require_aiter_source()
+    image = run_aiter_kernels._load_image(path, cache_dir=cache, download=online)
+    with pytest.raises(ValueError, match=reason):
+        repair_waits(image, allow_repack=True)

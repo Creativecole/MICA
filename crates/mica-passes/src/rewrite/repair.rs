@@ -1,13 +1,13 @@
 //! Opt-in repair of wait and pipeline diagnostics.
 //! The input can already be racy, so this is separate from equivalence-preserving optimization.
-use super::{explicit_vm_lgkm_wait, is_flow_verified_clean, make_wait_instr};
+use super::{dep, explicit_vm_lgkm_wait, is_flow_verified_clean, make_wait_instr};
 use crate::{
     flow::flow,
     hazards::audit_flow_hazards,
     waitcnt::{analyze_asm_queues, physical_rw_sets, verify_flow_waits},
 };
 use mica_isa::{asm::RegFile, lookup_op, OpClass, ParsedInstruction, ParsedOperand, Target};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 fn checked_flow(assembly: &str) -> Result<crate::flow::Flow, String> {
     let cfg = flow(assembly)?;
@@ -67,7 +67,7 @@ pub fn plan(assembly: &str, target: Target) -> Result<BTreeMap<usize, String>, S
             }
             // Follow each incoming path only while an offending producer is pending.
             // Never spend a slot before that producer or weaken a multi-state NOP.
-            let mut work = cfg.preds[idx].clone();
+            let mut work = cfg.preds[idx].to_vec();
             let mut seen = HashSet::new();
             while let Some(i) = work.pop() {
                 if !seen.insert(i) || !queue(i).iter().any(|p| writers.contains(&p.producer_idx)) {
@@ -107,24 +107,38 @@ pub fn plan(assembly: &str, target: Target) -> Result<BTreeMap<usize, String>, S
     Ok(patches)
 }
 
-/// One dword saved or spent at an original instruction index.
+/// One edit at an original instruction index.
 pub enum Repack {
-    /// Replace an unmodified integer add with its compact encoding.
+    /// Replace a plain integer instruction with its compact encoding.
     Compact(String),
     /// Insert a single delay or drain before the original instruction.
     Before(&'static str),
 }
 
-// Both forms wrap modulo 2^32 without updating VCC. The scalar operand
-// must occupy src0 in VOP2. Never commute indexed or modified operands.
-fn compact_add(ins: &ParsedInstruction) -> Option<String> {
+fn compact_instruction(ins: &ParsedInstruction) -> Option<String> {
     use ParsedOperand::Reg;
-    if ins.mnemonic != "v_add_u32_e64"
-        || !ins.mods.is_empty()
-        || ins.op_abs | ins.op_neg | ins.op_sext != 0
-    {
+    if !ins.mods.is_empty() || ins.op_abs | ins.op_neg | ins.op_sext != 0 {
         return None;
     }
+    // MOVK writes a sign-extended immediate without updating SCC. Restrict
+    // this conversion to positive literals that need a second SOP1 dword.
+    if let [Reg {
+        file: RegFile::S,
+        start,
+        count: 1,
+    }, ParsedOperand::Int(k)] = ins.operands.as_slice()
+    {
+        if ins.mnemonic == "s_mov_b32" && *start < 102 && (65..=32767).contains(k) {
+            return Some(format!("s_movk_i32 s{start}, {k}"));
+        }
+    }
+    // VOP2 requires the scalar in src0. SUBREV keeps v - s in that
+    // operand order. Neither form touches VCC.
+    let op = match ins.mnemonic.as_str() {
+        "v_add_u32_e64" => "v_add_u32",
+        "v_sub_u32_e64" => "v_subrev_u32",
+        _ => return None,
+    };
     match ins.operands.as_slice() {
         [Reg {
             file: RegFile::V,
@@ -138,15 +152,15 @@ fn compact_add(ins: &ParsedInstruction) -> Option<String> {
             file: RegFile::S,
             start: s,
             count: 1,
-        }] if *s < 102 && *dst < 256 && *v < 256 => Some(format!("v_add_u32 v{dst}, s{s}, v{v}")),
+        }] if *s < 102 && *dst < 256 && *v < 256 => Some(format!("{op} v{dst}, s{s}, v{v}")),
         _ => None,
     }
 }
 
-/// Fund missing M0 issue delays or DS drains from shorter adds in the same
-/// straight-line region. The caller must re-decode, run the counter plan and
-/// audit the final image. No part of a failed plan is usable.
-pub fn repack(assembly: &str, target: Target) -> Result<BTreeMap<usize, Repack>, String> {
+fn repair_region(
+    assembly: &str,
+    target: Target,
+) -> Result<(crate::flow::Flow, BTreeSet<usize>), String> {
     let cfg = checked_flow(assembly)?;
     if cfg
         .instrs
@@ -156,7 +170,7 @@ pub fn repack(assembly: &str, target: Target) -> Result<BTreeMap<usize, Repack>,
         return Err("cannot repack indexed registers".into());
     }
     let class = |i: &ParsedInstruction| lookup_op(&i.mnemonic, i.has_lds_mod()).map(|s| s.class);
-    let mut inserts = BTreeMap::new();
+    let mut inserts = BTreeSet::new();
     for d in audit_flow_hazards(&cfg, target) {
         let i = d.instr_index.ok_or("inconclusive hazard analysis")?;
         if i == 0
@@ -169,9 +183,18 @@ pub fn repack(assembly: &str, target: Target) -> Result<BTreeMap<usize, Repack>,
         {
             return Err(format!("unsupported pipeline repair: {}", d.message));
         }
-        inserts.insert(i, "s_nop 0");
+        inserts.insert(i);
     }
-    if inserts.is_empty() {
+    Ok((cfg, inserts))
+}
+
+/// Fund M0 delays or DS drains with shorter instructions. Any remaining
+/// M0 hazards must be scheduled and audited after re-decoding the image.
+pub fn repack(assembly: &str, target: Target) -> Result<BTreeMap<usize, Repack>, String> {
+    let (cfg, mut inserts) = repair_region(assembly, target)?;
+    let class = |i: &ParsedInstruction| lookup_op(&i.mnemonic, i.has_lds_mod()).map(|s| s.class);
+    let dma = !inserts.is_empty();
+    if !dma {
         // A DS read may first be diagnosed at a later use. Drain at the
         // barrier that immediately follows the DS burst, before LDS reuse.
         for (i, pair) in cfg.instrs.windows(2).enumerate() {
@@ -179,32 +202,190 @@ pub fn repack(assembly: &str, target: Target) -> Result<BTreeMap<usize, Repack>,
                 && pair[1].mnemonic == "s_barrier"
                 && matches!(class(&pair[0]), Some(OpClass::DsWrite | OpClass::DsRead))
             {
-                inserts.insert(i + 1, "s_waitcnt lgkmcnt(0)");
+                inserts.insert(i + 1);
             }
         }
     }
+    let delay = if dma {
+        "s_nop 0"
+    } else {
+        "s_waitcnt lgkmcnt(0)"
+    };
     let mut edits = BTreeMap::new();
-    let mut slots = Vec::new();
-    for (i, ins) in cfg.instrs.iter().enumerate() {
-        if i == 0
-            || cfg.preds[i] != [i - 1]
-            || cfg.succs[i - 1] != [i]
-            || class(&cfg.instrs[i - 1]) == Some(OpClass::Branch)
+    // Branch offsets and destinations must stay byte-identical, even
+    // for a branch whose target happens to be the next instruction.
+    let mut start = 0;
+    for end in 1..=cfg.instrs.len() {
+        if cfg.succs[end - 1] == [end]
+            && cfg.preds[end] == [end - 1]
+            && class(&cfg.instrs[end - 1]) != Some(OpClass::Branch)
         {
-            slots.clear();
+            continue;
         }
-        if let Some(&text) = inserts.get(&i) {
-            let (j, add) = slots
-                .pop()
+        let range = start..end;
+        start = end;
+        let need = inserts.range(range.clone());
+        let count = need.clone().count();
+        if count == 0 {
+            continue;
+        }
+        let mut adds = BTreeMap::new();
+        let mut extra = Vec::new();
+        for j in range {
+            let ins = &cfg.instrs[j];
+            if let Some(op) = compact_instruction(ins) {
+                if ins.mnemonic == "v_add_u32_e64" {
+                    adds.insert(j, op);
+                } else if dma {
+                    extra.push((j, op));
+                }
+            }
+        }
+        // Partial NOP insertion can split a schedulable region. Try
+        // scheduling the intact block if it cannot cover every gap.
+        if dma && adds.len() + extra.len() < count {
+            continue;
+        }
+        for &i in need {
+            // Keep previously repairable images byte-stable by preferring
+            // the closest preceding add before trying new M0 alternatives.
+            let prior = adds.range(..i).next_back().map(|(&j, _)| j);
+            let (j, op) = prior
+                .and_then(|j| adds.remove_entry(&j))
+                .or_else(|| {
+                    if dma {
+                        adds.pop_first().or_else(|| extra.pop())
+                    } else {
+                        None
+                    }
+                })
                 .ok_or("insufficient local space for pipeline repair")?;
-            edits.insert(j, Repack::Compact(add));
-            edits.insert(i, Repack::Before(text));
-        } else if let Some(add) = compact_add(ins) {
-            slots.push((i, add));
+            edits.insert(j, Repack::Compact(op));
+            edits.insert(i, Repack::Before(delay));
         }
     }
-    if edits.is_empty() {
+    if inserts.is_empty() {
         return Err("no eligible local pipeline repair".into());
     }
     Ok(edits)
+}
+
+/// Fill remaining M0 gaps with independent instructions in the same
+/// straight-line region, keeping all memory and synchronization order fixed.
+/// The result indexes the input, including occurrences of repeated opcodes.
+pub fn schedule_delays(assembly: &str, target: Target) -> Result<Option<Vec<usize>>, String> {
+    let (cfg, inserts) = repair_region(assembly, target)?;
+    if inserts.is_empty() {
+        return Ok(None);
+    }
+    let n = cfg.instrs.len();
+    let rws: Vec<_> = cfg.instrs.iter().map(dep::full_rw).collect();
+    let movable = |i: usize| {
+        let ins = &cfg.instrs[i];
+        let rw = &rws[i];
+        rw.spec_writes == 0
+            && !rw.writes.is_empty()
+            && (matches!(
+                ins.mnemonic.as_str(),
+                "s_mov_b32"
+                    | "s_mul_i32"
+                    | "v_add_u32"
+                    | "v_add_u32_e64"
+                    | "v_mov_b32"
+                    | "v_accvgpr_write"
+                    | "v_lshlrev_b32"
+                    | "v_lshrrev_b32"
+            ) || lookup_op(&ins.mnemonic, false).is_some_and(|s| s.class == OpClass::Mfma))
+    };
+    let mut order: Vec<_> = (0..n).collect();
+    let mut used = vec![false; n];
+    let fence = |i: usize| rws[i].is_fence || rws[i].spec_writes & dep::SPEC_EXEC != 0;
+    let mut start = 0;
+    while start < n {
+        if fence(start) {
+            start += 1;
+            continue;
+        }
+        let mut end = start + 1;
+        while end < n && !fence(end) && cfg.succs[end - 1] == [end] && cfg.preds[end] == [end - 1] {
+            end += 1;
+        }
+        let mut cursor = start;
+        for &dma in inserts.range(start..end) {
+            let pos = cursor
+                + order[cursor..end]
+                    .iter()
+                    .position(|&idx| idx == dma)
+                    .ok_or("missing DMA instruction")?;
+            cursor = pos;
+            if pos == start || order[pos - 1] != dma - 1 {
+                return Err("M0 delay crosses a block boundary".into());
+            }
+            // Try both directions, nearest first. A moved instruction
+            // cannot also provide the gap for another M0 write.
+            let source = (1..=128)
+                .flat_map(|d| [pos.checked_sub(d + 1), pos.checked_add(d)])
+                .flatten()
+                .filter(|j| (start..end).contains(j))
+                .find(|&j| {
+                    let src = order[j];
+                    if used[src] || !movable(src) {
+                        return false;
+                    }
+                    let crossed = if j < pos {
+                        &order[j + 1..pos]
+                    } else {
+                        &order[pos..j]
+                    };
+                    !crossed
+                        .iter()
+                        .any(|&q| dep::regs_conflict(&rws[src], &rws[q]))
+                })
+                .ok_or_else(|| {
+                    format!("insufficient local space for pipeline repair at instruction {dma}")
+                })?;
+            used[order[source]] = true;
+            if source < pos {
+                order[source..pos].rotate_left(1);
+            } else {
+                order[pos..=source].rotate_right(1);
+            }
+        }
+        start = end;
+    }
+    Ok(Some(order))
+}
+
+/// Build an unbounded reference in the original order with explicit delays
+/// and exactly the same stronger counters as the encoded repair. The unsafe
+/// input itself is never used as the equivalence baseline.
+pub fn padded_reference(
+    assembly: &str,
+    target: Target,
+    changes: &BTreeMap<usize, String>,
+) -> Result<String, String> {
+    use std::fmt::Write;
+    let (_, delayed) = repair_region(assembly, target)?;
+    let mut out = String::new();
+    let mut i = 0;
+    for item in mica_isa::parse_asm(assembly).map_err(|e| e.to_string())? {
+        match item {
+            mica_isa::AsmItem::Label { name, .. } => writeln!(out, "{name}:").unwrap(),
+            mica_isa::AsmItem::Instruction(ins) => {
+                if delayed.contains(&i) {
+                    out.push_str("s_nop 0\n");
+                }
+                if changes.contains_key(&i)
+                    && explicit_vm_lgkm_wait(&ins).is_none()
+                    && ins.text.trim() != "s_nop 0"
+                {
+                    return Err("wait patch does not match the reference slot".into());
+                }
+                writeln!(out, "{}", changes.get(&i).unwrap_or(&ins.text)).unwrap();
+                i += 1;
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
 }
