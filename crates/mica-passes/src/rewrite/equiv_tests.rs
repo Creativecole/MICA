@@ -783,3 +783,42 @@ fn verification_retains_consecutive_labels_and_wait_only_arms_after_audit() {
             .contains("CFG successors mismatch"));
     }
 }
+
+#[test]
+fn sinking_repeated_address_updates_preserves_each_store_operand() {
+    let input = r#"
+        s_mul_i32 s31, s30, 4
+        s_cmp_lt_i32 s33, s55
+        s_cbranch_scc0 .Lexit
+        global_atomic_add_f32 v4, v24, s[16:17]
+        v_add_u32_e64 v4, v4, s31
+        s_addk_i32 s33, 1
+        s_cmp_lt_i32 s33, s55
+        s_cbranch_scc0 .Lexit
+        global_atomic_add_f32 v4, v25, s[16:17]
+        v_add_u32_e64 v4, v4, s31
+        s_addk_i32 s33, 1
+        s_cmp_lt_i32 s33, s55
+        s_cbranch_scc0 .Lexit
+        global_atomic_add_f32 v4, v26, s[16:17]
+        .Lexit:
+        s_endpgm
+    "#;
+    let mut items: Vec<_> = mica_isa::parse_asm(input)
+        .unwrap()
+        .into_iter()
+        .map(|item| match item {
+            mica_isa::AsmItem::Instruction(ins) => super::Item::Instr(ins.into()),
+            mica_isa::AsmItem::Label { name, .. } => super::Item::Label(name),
+            _ => unreachable!(),
+        })
+        .collect();
+    let mut stats = super::WaitOptStats::default();
+    assert!(super::crossblock::sink_pure_ops_into_single_pred_arm(
+        &mut items,
+        Target::Gfx942,
+        &mut stats,
+    )
+    .unwrap());
+    verify_asm_equivalence(input, &super::render_items(&items), Target::Gfx942).unwrap();
+}

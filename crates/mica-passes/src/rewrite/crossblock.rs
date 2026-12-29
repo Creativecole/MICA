@@ -587,7 +587,20 @@ pub(super) fn sink_pure_ops_into_single_pred_arm(
                         if let Some(arm) = target_arm {
                             let dst_pos = positions[arm];
                             let src_pos = positions[prev];
-                            if !protected.contains(&dst_pos) {
+                            // Sinking identical read-modify-writes along an unrolled
+                            // chain can cancel the per-block multiset differences
+                            // needed to prove the order of intervening uses.
+                            // Barriers end verifier blocks even on fallthrough.
+                            let same_region =
+                                |i: &&crate::flow::Instruction| i.mnemonic != "s_barrier";
+                            let repeated_update = rw.read_mask.intersects(&rw.write_mask)
+                                && cfg.instrs[..prev]
+                                    .iter()
+                                    .rev()
+                                    .take_while(same_region)
+                                    .chain(cfg.instrs[prev + 1..].iter().take_while(same_region))
+                                    .any(|op| op.text == ins.text);
+                            if !repeated_update && !protected.contains(&dst_pos) {
                                 if let Some(next) = try_move(items, src_pos, dst_pos, target) {
                                     cfg = next;
                                     stats.cross_block_ops_moved += 1;
