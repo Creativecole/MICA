@@ -109,9 +109,13 @@ def main(argv: list[str]) -> int:
     return 0
 
 
-def repair_waits(image: bytes) -> bytes:
-    """Strengthen waits at fixed offsets. This cannot prove equivalence to a racy input."""
-    return _native.repair_waits(bytes(image))
+def repair_waits(image: bytes, *, allow_repack: bool = False) -> bytes:
+    """Strengthen waits at fixed offsets, without claiming equivalence to a racy input.
+
+    With allow_repack, compact plain integer adds within a basic block if a
+    delay or drain needs space. Branch offsets and kernel size stay fixed.
+    """
+    return _native.repair_waits(bytes(image), allow_repack=allow_repack)
 
 
 def compact_waits(image: bytes) -> bytes:

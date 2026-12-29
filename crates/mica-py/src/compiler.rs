@@ -124,9 +124,14 @@ fn optimize_waits<'py>(
     ))
 }
 
-#[pyfunction]
-fn repair_waits<'py>(py: Python<'py>, image: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
-    let repaired = mica_codegen::roundtrip::repair_waits(image).map_err(to_py_err)?;
+#[pyfunction(signature = (image, *, allow_repack=false))]
+fn repair_waits<'py>(
+    py: Python<'py>,
+    image: &[u8],
+    allow_repack: bool,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let repaired = mica_codegen::roundtrip::repair_waits_with_options(image, allow_repack)
+        .map_err(to_py_err)?;
     Ok(PyBytes::new(py, &repaired))
 }
 

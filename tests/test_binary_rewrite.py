@@ -837,3 +837,64 @@ def test_cli_reports_final_bytes_without_rechecking(tmp_path, capsys, monkeypatc
     if not waits_only:
         assert result["hazard_slots_filled"] > 1
     assert result["equivalence"] == verify_equivalence(original, dst.read_bytes())
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_fixed_repair_covers_load_overwritten_without_a_read(target):
+    from mica import repair_waits
+
+    body = """buffer_load_dword v2, v0, s[4:7], 0 offen
+        s_waitcnt vmcnt(1)
+        v_mov_b32 v2, v3
+        s_endpgm"""
+    template = _template(target)
+    damaged = _splice_text(template, body, target)
+    fixed = _splice_text(template, body.replace("vmcnt(1)", "vmcnt(0)"), target)
+    assert repair_waits(damaged) == fixed
+    assert repair_waits(damaged, allow_repack=True) == fixed
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+@pytest.mark.parametrize("producer, delay, consumer", [
+    ("s_add_u32 m0, 0, s8", "s_nop 0", "buffer_load_dword v0, s[4:7], 0 offen lds"),
+    ("ds_write_b32 v0, v1", "s_waitcnt lgkmcnt(0)", "s_barrier"),
+])
+def test_repack_preserves_branches_and_ordinary_instruction_bytes(target, producer, delay, consumer):
+    from mica import optimize_binary, repair_waits
+
+    wide = "v_add_u32_e64 v3, v3, s8"
+    narrow = "v_add_u32 v3, s8, v3"
+    body = f"""s_branch .L4
+.L4:
+        {wide}
+        s_nop 2
+        {producer}
+        {consumer}
+        s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+        s_endpgm"""
+    expected = body.replace(wide, narrow).replace(consumer, f"{delay}\n{consumer}")
+    template = _template(target)
+    damaged = _splice_text(template, body, target)
+    with pytest.raises(ValueError):
+        optimize_binary(damaged)
+    with pytest.raises(ValueError):
+        repair_waits(damaged)
+    fixed = repair_waits(damaged, allow_repack=True)
+    assert fixed == _splice_text(template, expected, target)
+    assert repair_waits(fixed, allow_repack=True) == fixed
+
+
+@pytest.mark.parametrize("prefix", [
+    "v_add_u32_e64 v3, v3, s8\ns_branch .Lc\n.Lc:",
+    "v_add_u32_e64 v3, v3, s8\ns_cbranch_scc0 .Lc\n.Lc:",
+    "v_add_u32_e64 v3, v3, s8\nds_write_b32 v0, v1\ns_barrier",
+    "v_add_u32 v3, s8, v3",
+    "v_sub_u32_e64 v3, v3, s8",
+])
+def test_repack_refuses_cross_block_partial_and_noncommutative_edits(prefix):
+    from mica import repair_waits
+
+    body = f"{prefix}\nds_write_b32 v2, v3\ns_barrier\ns_endpgm"
+    damaged = _splice_text(_template("gfx942"), body, "gfx942")
+    with pytest.raises(ValueError, match="insufficient local space"):
+        repair_waits(damaged, allow_repack=True)

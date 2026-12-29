@@ -8,6 +8,7 @@ use crate::elf::assemble_text_body_for_target;
 use mica_passes::rewrite::perf::{
     CycleStallReport, CycleTimelineReport, PerfConfig, PreparedKernel,
 };
+use mica_passes::rewrite::repair;
 
 /// A listing is returned only after re-parsing and re-encoding its instructions.
 pub struct VerifiedText {
@@ -306,17 +307,64 @@ pub fn optimize_binary(image: &[u8]) -> Result<WaitOptArtifact, String> {
     rewrite_image(image, mica_passes::rewrite::optimize_binary_asm)
 }
 
+fn repack_for_waits(bytes: &[u8], original: &VerifiedText) -> Result<Vec<u8>, String> {
+    use repair::Repack;
+    let target = original.target;
+    let edits = repair::repack(&original.assembly, target)?;
+    let words = decode_text_section(bytes, target).map_err(|e| e.to_string())?;
+    let mut output = Vec::with_capacity(bytes.len());
+    for (i, word) in words.iter().enumerate() {
+        if let Some(edit) = edits.get(&i) {
+            let text: &str = match edit {
+                Repack::Compact(add) if word.size == 8 => add,
+                Repack::Before(text) => text,
+                _ => return Err("invalid compact add width".into()),
+            };
+            let encoded = assemble_text_body_for_target(text, target)?;
+            let check = decode_text_section(&encoded, target).map_err(|e| e.to_string())?;
+            if encoded.len() != 4 || check.len() != 1 || check[0].text != text {
+                return Err("unexpected pipeline repair encoding".into());
+            }
+            output.extend(encoded);
+            if matches!(edit, Repack::Compact(_)) {
+                continue;
+            }
+        }
+        output.extend_from_slice(&bytes[word.offset..word.offset + word.size]);
+    }
+    if output.len() != bytes.len() {
+        return Err("pipeline repair changed kernel size".into());
+    }
+    Ok(output)
+}
+
 /// Strengthen explicit counters or replace one-state NOPs at fixed offsets.
 /// This repairs a rejected baseline and makes no equivalence claim about its original races.
 pub fn repair_waits(image: &[u8]) -> Result<Vec<u8>, String> {
+    repair_waits_with_options(image, false)
+}
+
+/// Optionally use compact integer adds to fund missing waits in the same block.
+/// Instruction offsets inside a block may change. Branches and labels stay fixed.
+pub fn repair_waits_with_options(image: &[u8], allow_repack: bool) -> Result<Vec<u8>, String> {
     let mut result = image.to_vec();
     for slice in mica_audit::elf::rewritable_kernel_slices(image).map_err(|e| e.0)? {
         let start = slice.file_offset;
         let bytes = &image[start..start + slice.len];
         let target = slice.target;
         let original = verify(bytes, target, start)?;
-        let plan = mica_passes::rewrite::repair::plan(&original.assembly, target)?;
-        let words = decode_text_section(bytes, target).map_err(|e| e.to_string())?;
+        let plan = match repair::plan(&original.assembly, target) {
+            Ok(plan) => plan,
+            Err(_) if allow_repack => {
+                let repacked = repack_for_waits(bytes, &original)?;
+                let checked = verify(&repacked, target, start)?;
+                result[start..start + slice.len].copy_from_slice(&repacked);
+                repair::plan(&checked.assembly, target)?
+            }
+            Err(err) => return Err(err),
+        };
+        let words = decode_text_section(&result[start..start + slice.len], target)
+            .map_err(|e| e.to_string())?;
         for (idx, wait) in plan {
             let word = words.get(idx).ok_or("invalid wait repair index")?;
             let patch = assemble_text_body_for_target(&wait, target)?;
@@ -326,7 +374,7 @@ pub fn repair_waits(image: &[u8]) -> Result<Vec<u8>, String> {
             let pos = start + word.offset;
             if word.text != "s_nop 0" {
                 // Only VM and LGKM bits may be cleared. Preserve EXP and reserved fields.
-                let before = u32::from_le_bytes(image[pos..pos + 4].try_into().unwrap());
+                let before = u32::from_le_bytes(result[pos..pos + 4].try_into().unwrap());
                 let after = u32::from_le_bytes(patch[..].try_into().unwrap());
                 if !word.text.starts_with("s_waitcnt ")
                     || after & !before != 0
