@@ -764,3 +764,22 @@ fn large_pair_checks_both_sides_and_reports_original_errors_first() {
         .starts_with("candidate wait"));
     assert!(verify(&bad, &bad).unwrap_err().starts_with("original wait"));
 }
+
+#[test]
+fn verification_retains_consecutive_labels_and_wait_only_arms_after_audit() {
+    let original = "s_cbranch_scc0 join\nfirst:\nsecond:\ns_waitcnt vmcnt(0)\njoin:\ns_endpgm";
+    for prefix in [String::new(), "s_nop 0\n".repeat(8192)] {
+        let body = format!("{prefix}{original}");
+        let report = verify_asm_equivalence(&body, &body, Target::Gfx942).unwrap();
+        assert_eq!(report.blocks_checked, 4);
+        assert_eq!(report.waits_before, 1);
+        let missing = body.replace("second:\n", "");
+        assert!(verify_asm_equivalence(&body, &missing, Target::Gfx942)
+            .unwrap_err()
+            .contains("block count mismatch"));
+        let redirected = body.replace("s_cbranch_scc0 join", "s_cbranch_scc0 first");
+        assert!(verify_asm_equivalence(&body, &redirected, Target::Gfx942)
+            .unwrap_err()
+            .contains("CFG successors mismatch"));
+    }
+}

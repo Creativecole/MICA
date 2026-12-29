@@ -196,14 +196,9 @@ fn strip_comment(text: &str) -> &str {
     text.split("//").next().unwrap_or(text).trim()
 }
 
-fn extract_clause_bundles(items: &[AsmItem]) -> Result<Vec<(i64, Vec<String>)>, String> {
-    let instrs: Vec<&ParsedInstruction> = items
-        .iter()
-        .filter_map(|it| match it {
-            AsmItem::Instruction(ins) => Some(ins),
-            _ => None,
-        })
-        .collect();
+type ClauseBundles = Vec<(i64, Vec<String>)>;
+
+fn extract_clause_bundles(instrs: &[flow::Instruction]) -> Result<ClauseBundles, String> {
     let mut bundles = Vec::new();
     for (i, ins) in instrs.iter().enumerate() {
         if ins.mnemonic == "s_clause" {
@@ -250,19 +245,6 @@ fn wait_drains_lgkm0(ins: &ParsedInstruction) -> bool {
     ins.mnemonic == "s_waitcnt" && ins.wait_counts().1 == Some(0)
 }
 
-fn extract_special_waits(items: &[AsmItem]) -> Vec<String> {
-    let mut special_waits = Vec::new();
-    for item in items {
-        let AsmItem::Instruction(ins) = item else {
-            continue;
-        };
-        if has_raw_or_exp_wait(ins) {
-            special_waits.push(strip_comment(&ins.text).to_owned());
-        }
-    }
-    special_waits
-}
-
 #[derive(Default)]
 struct RawBlock {
     label: Option<String>,
@@ -278,7 +260,10 @@ struct Normalized {
     nops: usize,
 }
 
-fn parse_normalized_cfg(items: Vec<AsmItem>, target: Target) -> Result<Normalized, String> {
+fn parse_normalized_cfg(
+    items: impl Iterator<Item = AsmItem>,
+    target: Target,
+) -> Result<Normalized, String> {
     let mut raw_blocks: Vec<RawBlock> = Vec::new();
     let mut cur = RawBlock::default();
     let mut pending_waits: Vec<(bool, bool)> = Vec::new();
@@ -727,18 +712,17 @@ fn global_multiset_eq(oblocks: &[NormBlock], cblocks: &[NormBlock]) -> bool {
     counts.values().all(|&v| v == 0)
 }
 
-fn audit_side(items: &[AsmItem], target: Target, side: &str) -> Result<(), String> {
+fn audit_side(cfg: &flow::Flow, target: Target, side: &str) -> Result<(), String> {
     // Keep diagnostic reconstruction off the successful path.
-    let cfg = flow::flow_from_items(items.iter().cloned())?;
-    if !verify_flow_waits_clean(&cfg, target) {
-        let msg = verify_flow_waits(&cfg, target)
+    if !verify_flow_waits_clean(cfg, target) {
+        let msg = verify_flow_waits(cfg, target)
             .into_iter()
             .next()
             .map_or_else(|| "inconclusive queue analysis".to_string(), |d| d.message);
         return Err(format!("{side} wait diagnostic: {msg}"));
     }
-    if !audit_flow_hazards_clean(&cfg, target) {
-        let msg = audit_flow_hazards(&cfg, target)
+    if !audit_flow_hazards_clean(cfg, target) {
+        let msg = audit_flow_hazards(cfg, target)
             .into_iter()
             .next()
             .map_or_else(|| "inconclusive hazard analysis".to_string(), |d| d.message);
@@ -748,14 +732,51 @@ fn audit_side(items: &[AsmItem], target: Target, side: &str) -> Result<(), Strin
 }
 
 struct ParsedSide {
-    items: Vec<AsmItem>,
-    audit: Result<(), String>,
+    clauses: Result<ClauseBundles, String>,
+    special_waits: Vec<String>,
+    normalized: Result<Normalized, String>,
 }
 
-fn parse_side(assembly: &str, target: Target, side: &str) -> Result<ParsedSide, String> {
-    let items = parse_asm(assembly).map_err(|e| e.to_string())?;
-    let audit = audit_side(&items, target, side);
-    Ok(ParsedSide { items, audit })
+// Retain source label order independently of the audit CFG. Adjacent labels
+// can name distinct empty blocks at the very same instruction index.
+fn prepare_side(items: Vec<AsmItem>, target: Target, side: &str) -> Result<ParsedSide, String> {
+    let mut labels = Vec::new();
+    let mut index = 0;
+    let cfg = flow::flow_from_items(items.into_iter().inspect(|item| match item {
+        AsmItem::Instruction(_) => index += 1,
+        AsmItem::Label { .. } => labels.push((index, item.clone())),
+        AsmItem::Directive { .. } => {}
+    }))?;
+    audit_side(&cfg, target, side)?;
+    let clauses = extract_clause_bundles(&cfg.instrs);
+    let special_waits = cfg
+        .instrs
+        .iter()
+        .filter(|ins| has_raw_or_exp_wait(ins))
+        .map(|ins| strip_comment(&ins.text).to_owned())
+        .collect();
+
+    // The audit has finished. Move the instructions back out of its
+    // snapshot without copying the operands, modifiers or text.
+    let mut labels = labels.into_iter().peekable();
+    let mut code = cfg.instrs.into_iter();
+    let mut pos = 0;
+    let ordered = std::iter::from_fn(|| {
+        if let Some((_, label)) = labels.next_if(|(at, _)| *at == pos) {
+            return Some(label);
+        }
+        let ins = code.next()?;
+        pos += 1;
+        Some(AsmItem::Instruction(flow::Instruction::unwrap_or_clone(
+            ins,
+        )))
+    });
+    let normalized = parse_normalized_cfg(ordered, target);
+    Ok(ParsedSide {
+        clauses,
+        special_waits,
+        normalized,
+    })
 }
 
 fn parse_pair(
@@ -763,23 +784,33 @@ fn parse_pair(
     candidate: &str,
     target: Target,
 ) -> Result<(ParsedSide, ParsedSide), String> {
-    let left = || parse_side(original, target, "original");
-    let right = || parse_side(candidate, target, "candidate");
-    // Amortize one worker over large kernels. Preserve parse-before-audit
-    // diagnostic order even when the candidate finishes first.
-    if original.len().min(candidate.len()) >= 64 * 1024
+    // Report parse errors before audit errors, original before candidate,
+    // regardless of the order in which the workers finish.
+    let parse = |asm: &str, side| {
+        parse_asm(asm)
+            .map(|items| prepare_side(items, target, side))
+            .map_err(|e| e.to_string())
+    };
+    let left = || parse(original, "original");
+    let right = || parse(candidate, "candidate");
+    let (a, b) = if original.len().min(candidate.len()) >= 64 * 1024
         && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
     {
-        return std::thread::scope(|scope| {
+        std::thread::scope(|scope| {
             let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, right) else {
-                return Ok((left()?, right()?));
+                return (left(), right());
             };
-            let original = left();
-            let candidate = worker.join().map_err(|_| "candidate audit worker failed")?;
-            Ok((original?, candidate?))
-        });
-    }
-    Ok((left()?, right()?))
+            let a = left();
+            let b = worker
+                .join()
+                .unwrap_or_else(|_| Err("candidate audit worker failed".into()));
+            (a, b)
+        })
+    } else {
+        (left(), right())
+    };
+    let (a, b) = (a?, b?);
+    Ok((a?, b?))
 }
 
 /// Independently verifies that `candidate_asm` preserves the CFG, non-sync instruction
@@ -791,23 +822,15 @@ pub fn verify_asm_equivalence(
     target: Target,
 ) -> Result<EquivalenceReport, String> {
     let (orig, cand) = parse_pair(original_asm, candidate_asm, target)?;
-    orig.audit?;
-    cand.audit?;
-    let (orig_items, cand_items) = (orig.items, cand.items);
-
-    let orig_clauses = extract_clause_bundles(&orig_items)?;
-    let cand_clauses = extract_clause_bundles(&cand_items)?;
-    if orig_clauses != cand_clauses {
+    if orig.clauses? != cand.clauses? {
         return Err("s_clause bundle contiguity or contents changed".into());
     }
-    let orig_special_waits = extract_special_waits(&orig_items);
-    let cand_special_waits = extract_special_waits(&cand_items);
-    if orig_special_waits != cand_special_waits {
+    if orig.special_waits != cand.special_waits {
         return Err("raw s_waitcnt immediate or expcnt wait sequence changed".into());
     }
 
-    let original = parse_normalized_cfg(orig_items, target)?;
-    let candidate = parse_normalized_cfg(cand_items, target)?;
+    let original = orig.normalized?;
+    let candidate = cand.normalized?;
     let (oblocks, cblocks) = (original.blocks, candidate.blocks);
     let (waits_before, nops_before) = (original.waits, original.nops);
     let (waits_after, nops_after) = (candidate.waits, candidate.nops);
