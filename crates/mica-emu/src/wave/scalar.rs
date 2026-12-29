@@ -592,7 +592,12 @@ impl Wave {
             ("s_addk_i32", [dst, Op::Int(imm)]) => {
                 let (sum, overflow) =
                     (self.scalar(dst)? as i32).overflowing_add(*imm as i16 as i32);
-                self.s[reg(dst, S, 1)?].write(Word::Ready(sum as u32))?;
+                let value = Word::Ready(sum as u32);
+                if matches!(dst, Op::Named(n) if n == "m0") {
+                    self.m0.write(value)?;
+                } else {
+                    self.s[reg(dst, S, 1)?].write(value)?;
+                }
                 self.scc = Some(overflow);
             }
             ("s_mov_b32", [dst, a]) => {

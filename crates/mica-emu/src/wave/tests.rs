@@ -15,6 +15,19 @@ fn issue(w: &mut Wave, code: &str) -> Result<(), String> {
 }
 
 #[test]
+fn addk_updates_m0_and_reports_signed_overflow() {
+    for target in [mica_isa::Target::Gfx942, mica_isa::Target::Gfx950] {
+        let mut wave = Wave::new(target, 0, None, None, 0, 64, 0);
+        issue(&mut wave, "s_mov_b32 m0, 0x7fffffff\ns_addk_i32 m0, 1").unwrap();
+        assert_eq!(wave.m0.read().unwrap(), 0x8000_0000);
+        assert_eq!(wave.scc, Some(true));
+        issue(&mut wave, "s_mov_b32 m0, -1\ns_addk_i32 m0, 1").unwrap();
+        assert_eq!(wave.m0.read().unwrap(), 0);
+        assert_eq!(wave.scc, Some(false));
+    }
+}
+
+#[test]
 fn directed_rounding_handles_overflow_underflow_and_tiny_fma_addends() {
     let up = FpMode {
         denorm: 3,
