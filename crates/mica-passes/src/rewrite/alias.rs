@@ -70,7 +70,7 @@ pub(crate) struct MemoryAccess {
 }
 
 /// Returns true if kernel entry `s[0:1]` still holds the read-only ABI kernarg pointer.
-pub(crate) fn kernarg_base_unmodified(instrs: &[ParsedInstruction]) -> bool {
+pub(crate) fn kernarg_base_unmodified(instrs: &[crate::flow::Instruction]) -> bool {
     // Even an aperture mask can change the address without an ABI proof of the high bits.
     instrs.iter().all(|ins| {
         let class = lookup_op(&ins.mnemonic, ins.has_lds_mod()).map(|s| s.class);

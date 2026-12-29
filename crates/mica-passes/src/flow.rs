@@ -4,8 +4,12 @@ use mica_isa::{
 };
 use std::collections::HashMap;
 
+// Rewrite snapshots share immutable instructions. Only a replacement
+// wait or NOP needs fresh operands and text.
+pub(crate) type Instruction = std::sync::Arc<ParsedInstruction>;
+
 pub(crate) struct Flow {
-    pub instrs: Vec<ParsedInstruction>,
+    pub instrs: Vec<Instruction>,
     pub preds: Edges,
     pub succs: Edges,
     pub reachable: Vec<bool>,
@@ -162,11 +166,12 @@ impl Flow {
 
 pub(crate) fn flow(text: &str) -> Result<Flow, String> {
     let parsed = parse_asm(text).map_err(|e| e.to_string())?;
-    flow_from_items(&parsed)
+    flow_from_items(parsed)
 }
 
-pub(crate) fn flow_from_items(items: &[AsmItem]) -> Result<Flow, String> {
-    let mut instrs = Vec::new();
+pub(crate) fn flow_from_items(items: impl IntoIterator<Item = AsmItem>) -> Result<Flow, String> {
+    let items = items.into_iter();
+    let mut instrs = Vec::with_capacity(items.size_hint().0);
     let mut labels = HashMap::new();
     for item in items {
         match item {
@@ -175,7 +180,7 @@ pub(crate) fn flow_from_items(items: &[AsmItem]) -> Result<Flow, String> {
                     return Err(format!("line {line}: duplicate label {name}"));
                 }
             }
-            AsmItem::Instruction(ins) => instrs.push(ins.clone()),
+            AsmItem::Instruction(ins) => instrs.push(Instruction::new(ins)),
             _ => {}
         }
     }
@@ -183,7 +188,7 @@ pub(crate) fn flow_from_items(items: &[AsmItem]) -> Result<Flow, String> {
 }
 
 pub(crate) fn flow_from_instructions(
-    instrs: Vec<ParsedInstruction>,
+    instrs: Vec<Instruction>,
     labels: HashMap<String, usize>,
 ) -> Result<Flow, String> {
     let n = instrs.len();
@@ -257,7 +262,7 @@ pub(crate) fn flow_from_instructions(
 
 // Resolve only straight-line PC-relative thunks and leaf calls saving PC in VCC.
 fn pc_targets(
-    code: &[ParsedInstruction],
+    code: &[Instruction],
     labels: &HashMap<String, usize>,
     i: usize,
 ) -> Option<Vec<usize>> {
@@ -336,7 +341,7 @@ fn pc_targets(
     Some(vec![find_by_byte_offset(code, target)?])
 }
 
-fn find_by_byte_offset(code: &[ParsedInstruction], target: u64) -> Option<usize> {
+fn find_by_byte_offset(code: &[Instruction], target: u64) -> Option<usize> {
     // Disassembled code has strictly increasing byte offsets; binary search when possible.
     if code.first().and_then(|i| i.byte_offset).is_some()
         && code.last().and_then(|i| i.byte_offset).is_some()
@@ -349,7 +354,7 @@ fn find_by_byte_offset(code: &[ParsedInstruction], target: u64) -> Option<usize>
 }
 
 // SOPP displacements count dwords from the end of the branch, not instructions.
-fn numeric(code: &[ParsedInstruction], i: usize, d: i64) -> Option<usize> {
+fn numeric(code: &[Instruction], i: usize, d: i64) -> Option<usize> {
     let mut delta = 4 + 4 * i64::from(i16::try_from(d).ok()?);
     if let Some(pc) = code[i].byte_offset {
         let target = pc.checked_add_signed(delta)?;

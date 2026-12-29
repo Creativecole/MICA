@@ -729,7 +729,7 @@ fn global_multiset_eq(oblocks: &[NormBlock], cblocks: &[NormBlock]) -> bool {
 
 fn audit_side(items: &[AsmItem], target: Target, side: &str) -> Result<(), String> {
     // Keep diagnostic reconstruction off the successful path.
-    let cfg = flow::flow_from_items(items)?;
+    let cfg = flow::flow_from_items(items.iter().cloned())?;
     if !verify_flow_waits_clean(&cfg, target) {
         let msg = verify_flow_waits(&cfg, target)
             .into_iter()

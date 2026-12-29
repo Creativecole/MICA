@@ -129,7 +129,7 @@ pub struct WaitRewrite {
 #[derive(Clone, Debug)]
 enum Item {
     Label(String),
-    Instr(ParsedInstruction),
+    Instr(flow::Instruction),
 }
 
 fn render_items(items: &[Item]) -> String {
@@ -175,7 +175,7 @@ fn explicit_vm_lgkm_wait(ins: &ParsedInstruction) -> Option<(Option<u8>, Option<
     Some((vm, lgkm))
 }
 
-fn make_wait_instr(vm: Option<u8>, lgkm: Option<u8>) -> Option<ParsedInstruction> {
+fn make_wait_instr(vm: Option<u8>, lgkm: Option<u8>) -> Option<flow::Instruction> {
     let mut mods = Vec::with_capacity(2);
     let mut parts = Vec::with_capacity(2);
     if let Some(v) = vm {
@@ -195,7 +195,7 @@ fn make_wait_instr(vm: Option<u8>, lgkm: Option<u8>) -> Option<ParsedInstruction
     if mods.is_empty() {
         return None;
     }
-    Some(ParsedInstruction {
+    Some(flow::Instruction::new(ParsedInstruction {
         line: 0,
         byte_offset: None,
         mnemonic: "s_waitcnt".to_owned(),
@@ -205,11 +205,11 @@ fn make_wait_instr(vm: Option<u8>, lgkm: Option<u8>) -> Option<ParsedInstruction
         op_neg: 0,
         op_sext: 0,
         text: format!("s_waitcnt {}", parts.join(" ")),
-    })
+    }))
 }
 
-fn make_nop_instr(imm: u8) -> ParsedInstruction {
-    ParsedInstruction {
+fn make_nop_instr(imm: u8) -> flow::Instruction {
+    flow::Instruction::new(ParsedInstruction {
         line: 0,
         byte_offset: None,
         mnemonic: "s_nop".to_owned(),
@@ -219,10 +219,10 @@ fn make_nop_instr(imm: u8) -> ParsedInstruction {
         op_neg: 0,
         op_sext: 0,
         text: format!("s_nop {imm}"),
-    }
+    })
 }
 
-fn parse_wait_instr(text: &str) -> Result<ParsedInstruction, String> {
+fn parse_wait_instr(text: &str) -> Result<flow::Instruction, String> {
     if let Some(rest) = text.trim().strip_prefix("s_nop ") {
         if let Ok(imm) = rest.trim().parse::<u8>() {
             return Ok(make_nop_instr(imm));
@@ -259,7 +259,7 @@ fn parse_wait_instr(text: &str) -> Result<ParsedInstruction, String> {
     let parsed = parse_asm(text).map_err(|e| e.to_string())?;
     for item in parsed {
         if let AsmItem::Instruction(ins) = item {
-            return Ok(ins);
+            return Ok(ins.into());
         }
     }
     Err(format!("failed to parse rewritten wait `{text}`"))
@@ -306,7 +306,7 @@ fn items_to_flow(items: &[Item]) -> Result<flow::Flow, String> {
                     return Err(format!("duplicate label {name}"));
                 }
             }
-            Item::Instr(ins) => instrs.push(ins.clone()),
+            Item::Instr(ins) => instrs.push(flow::Instruction::clone(ins)),
         }
     }
     flow::flow_from_instructions(instrs, labels)
@@ -393,7 +393,7 @@ fn rewrite(asm_text: &str, target: Target, schedule: bool) -> Result<WaitRewrite
                 if ended {
                     saw_endpgm = true;
                 }
-                items.push(Item::Instr(ins));
+                items.push(Item::Instr(ins.into()));
             }
         }
     }

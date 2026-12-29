@@ -75,7 +75,7 @@ pub(super) fn build_item_to_instr(items: &[Item]) -> Vec<Option<usize>> {
 }
 
 pub(super) fn schedule_region(
-    region: &[mica_isa::asm::ParsedInstruction],
+    region: &[crate::flow::Instruction],
     rws: &[dep::FullRw],
     target: Target,
     kernarg_ok: bool,
@@ -85,7 +85,7 @@ pub(super) fn schedule_region(
     if n < 2 {
         return None;
     }
-    let refs: Vec<_> = region.iter().collect();
+    let refs: Vec<_> = region.iter().map(AsRef::as_ref).collect();
     let mems = alias::analyze_block_memory(&refs, kernarg_ok);
     let specs: Vec<_> = region
         .iter()
@@ -445,7 +445,7 @@ pub(super) fn schedule_blocks(
     let mut haz_model = HazardModel::new(&flow);
     let protected = clause_protected(items);
     let item_to_instr = build_item_to_instr(items);
-    let all_rws: Vec<dep::FullRw> = flow.instrs.iter().map(dep::full_rw).collect();
+    let all_rws: Vec<dep::FullRw> = flow.instrs.iter().map(|ins| dep::full_rw(ins)).collect();
 
     for block in collect_blocks(items) {
         let mut r_start = block.start;
@@ -628,7 +628,7 @@ pub(super) fn fill_nop_slots(
                 let block_refs: Vec<&mica_isa::asm::ParsedInstruction> = items[block.clone()]
                     .iter()
                     .filter_map(|it| match it {
-                        Item::Instr(ins) => Some(ins),
+                        Item::Instr(ins) => Some(ins.as_ref()),
                         Item::Label(_) => None,
                     })
                     .collect();

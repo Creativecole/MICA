@@ -245,7 +245,7 @@ fn conditional_branch_wait_moves_into_needed_arm() {
     for item in parse_asm(asm).unwrap() {
         match item {
             AsmItem::Label { name, .. } => items.push(Item::Label(name)),
-            AsmItem::Instruction(ins) => items.push(Item::Instr(ins)),
+            AsmItem::Instruction(ins) => items.push(Item::Instr(ins.into())),
             AsmItem::Directive { .. } => {}
         }
     }
@@ -916,7 +916,7 @@ fn only_linear_labels_enable_superblock_analysis() {
             .unwrap()
             .into_iter()
             .map(|item| match item {
-                AsmItem::Instruction(ins) => Item::Instr(ins),
+                AsmItem::Instruction(ins) => Item::Instr(ins.into()),
                 AsmItem::Label { name, .. } => Item::Label(name),
                 AsmItem::Directive { .. } => unreachable!(),
             })
@@ -970,4 +970,23 @@ fn dense_nop_compaction_preserves_labels_and_required_delays() {
     assert!(out.assembly.contains(".dma:"));
     assert_eq!(out.assembly.matches("s_nop 0").count(), 1);
     assert!(audit_asm_hazards_for_target(&out.assembly, Target::Gfx942).is_empty());
+}
+
+#[test]
+fn flow_snapshots_share_unchanged_instructions_and_isolate_wait_edits() {
+    let mut items = vec![
+        Item::Label("entry".into()),
+        Item::Instr(make_nop_instr(1)),
+        Item::Instr(make_wait_instr(Some(2), None).unwrap()),
+    ];
+    let before = items_to_flow(&items).unwrap().instrs;
+    items[2] = Item::Instr(make_wait_instr(Some(0), None).unwrap());
+    let after = items_to_flow(&items).unwrap().instrs;
+    assert!(flow::Instruction::ptr_eq(&before[0], &after[0]));
+    assert_eq!(before[1].text, "s_waitcnt vmcnt(2)");
+    assert_eq!(after[1].text, "s_waitcnt vmcnt(0)");
+    items.swap(1, 2);
+    let moved = items_to_flow(&items).unwrap().instrs;
+    assert!(flow::Instruction::ptr_eq(&before[0], &moved[1]));
+    assert!(flow::Instruction::ptr_eq(&after[1], &moved[0]));
 }

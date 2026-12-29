@@ -180,7 +180,7 @@ pub(super) fn hoist_loop_invariant_ops(
             break;
         }
         let n = cfg.instrs.len();
-        let rws: Vec<dep::FullRw> = cfg.instrs.iter().map(dep::full_rw).collect();
+        let rws: Vec<dep::FullRw> = cfg.instrs.iter().map(|ins| dep::full_rw(ins)).collect();
         let live_in = block_entry_liveness(&cfg, &rws);
         let positions = instr_positions(items);
         let protected = clause_protected(items);
@@ -365,7 +365,7 @@ pub(super) fn schedule_linear_superblocks(
     let bcfg = cfg.block_cfg();
     let protected = clause_protected(items);
     let item_to_instr = schedule::build_item_to_instr(items);
-    let all_rws: Vec<dep::FullRw> = cfg.instrs.iter().map(dep::full_rw).collect();
+    let all_rws: Vec<dep::FullRw> = cfg.instrs.iter().map(|ins| dep::full_rw(ins)).collect();
     let liveness = pressure::analyze_flow_liveness(&cfg, target);
     let max_v = liveness.report.peak_live_vgprs;
     let max_s = liveness.report.peak_live_sgprs;
@@ -530,7 +530,7 @@ pub(super) fn sink_pure_ops_into_single_pred_arm(
     let mut cfg = items_to_flow(items)?;
     for _round in 0..8 {
         let n = cfg.instrs.len();
-        let rws: Vec<dep::FullRw> = cfg.instrs.iter().map(dep::full_rw).collect();
+        let rws: Vec<dep::FullRw> = cfg.instrs.iter().map(|ins| dep::full_rw(ins)).collect();
         let live_in = block_entry_liveness(&cfg, &rws);
         let positions = instr_positions(items);
         let protected = clause_protected(items);

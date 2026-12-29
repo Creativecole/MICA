@@ -305,7 +305,7 @@ pub fn schedule_delays(assembly: &str, target: Target) -> Result<Option<Vec<usiz
         return Ok(None);
     }
     let n = cfg.instrs.len();
-    let rws: Vec<_> = cfg.instrs.iter().map(dep::full_rw).collect();
+    let rws: Vec<_> = cfg.instrs.iter().map(|ins| dep::full_rw(ins)).collect();
     let movable = |i: usize| {
         let ins = &cfg.instrs[i];
         let rw = &rws[i];

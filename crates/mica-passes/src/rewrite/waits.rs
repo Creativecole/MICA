@@ -139,7 +139,7 @@ pub(super) fn sink_waits_in_blocks(
         let block_refs: Vec<&ParsedInstruction> = items[block.clone()]
             .iter()
             .filter_map(|it| match it {
-                Item::Instr(ins) => Some(ins),
+                Item::Instr(ins) => Some(ins.as_ref()),
                 Item::Label(_) => None,
             })
             .collect();
