@@ -82,7 +82,15 @@ Raw wait immediates and waits containing `expcnt` remain fences for rewriting.
 
 `repair_waits` is a separate, explicit operation for rejected inputs. It can
 strengthen counter fields or replace an existing `s_nop 0` at a fixed offset.
-Only the repaired image can serve as the baseline for a subsequent rewrite.
+With `repair_waits(image, allow_repack=True)`, a failed fixed-offset attempt
+can use one dword saved by encoding a plain `v_add_u32_e64 vD, vA, sB` as
+`v_add_u32 vD, sB, vA`. The shorter add funds an M0 delay before LDS DMA or
+an LGKM drain before a barrier following DS operations. Both edits must fit
+in the same straight-line region. Instruction offsets within it may change.
+Branch targets, kernel size and non-code bytes stay fixed.
+
+The repaired image must pass a fresh decode and wait and hazard checks.
+Only that image can serve as the baseline for a subsequent rewrite.
 Repair makes no equivalence claim about the original.
 
 ## Independent equivalence verifier
@@ -123,7 +131,7 @@ every cached file, including images the optimizer must reject.
 
 ```sh
 uv run --no-sync python -m tools.optimize_waits_eval --binary --seed 7 --aiter-cache target/aiter -o target/replay.json
-uv run --no-sync python -m tools.bench_rewrite --repeat 3 --analyze-barriers --aiter-cache target/aiter -o target/rewrite.json
+uv run --no-sync python -m tools.bench_rewrite --repeat 3 --analyze-repairs --aiter-cache target/aiter -o target/rewrite.json
 ```
 
 The reports record Git revision and working-tree state, the native module
@@ -134,9 +142,20 @@ input and `summary.aiter.dynamic` for instruction counts across all launches.
 The two renormalization settings of a top-k kernel count as two launches.
 
 The full-cache check returns 1 if any image is rejected and writes the
-reasons to `results`. The CPU baseline accepted 35 of 80 originals. The four
-successful optional repairs remain separate. `optimize_ms` and `verify_ms`
-are median host processing times. Use `--filter` to time a subset.
+reasons to `results`. The pinned CPU run accepted 35 of 80 originals.
+`--analyze-repairs` reports the other 45 separately. Seven passed after
+fixed-offset repairs and four after repacking. The remaining 34 were blocked.
+`--analyze-barriers` limits the analysis to fixed-offset repairs on inputs
+with barrier diagnostics. Neither option writes a modified binary.
+
+The cache-gated regressions replay MHC Seam v4s, two FMHA dQ conversions
+and two FMoE SiLU kernels against CPU references before and after scheduling
+the repaired images. The FMoE case covers one expert with 32 tokens and
+eight extra input rows for prefetch. It does not establish bounds for a
+tightly allocated input or cover other routing patterns.
+
+`optimize_ms` and `verify_ms` are median host processing times. Use
+`--filter` to time a subset.
 
 ## Timing limits
 

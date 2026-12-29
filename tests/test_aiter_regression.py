@@ -6,6 +6,7 @@ import os
 import re
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from kernels.decode_gemv import build_decode_gemv
@@ -145,6 +146,9 @@ def test_sparse_fmha_binary_rewrite(dtype):
 
 
 @pytest.mark.parametrize("path", [
+    "hsa/gfx942/mhc_seam/mhc_seam_v3_b2.co",
+    "hsa/gfx942/mhc_seam/mhc_seam_v3_b2_stnt.co",
+    "hsa/gfx942/mhc_seam/mhc_seam_v4s.co",
     "hsa/gfx950/fmoe/swiglu_oai/fmoe_bf16_pertokenMXfp4_g1u1_flat_novs_swiglu_oai_16x128.co",
     "hsa/gfx950/mla/mla_a8w8_qh16_qseqlen1_gqaratio16_msk0.co",
     "hsa/gfx950/mla/mla_a8w8_qh16_qseqlen1_gqaratio16_msk0_lse_ps.co",
@@ -167,7 +171,7 @@ def test_aiter_fixed_offset_wait_repair(path):
             assert old.strip().startswith(("s_waitcnt ", "s_nop 0 "))
             assert new.strip().startswith("s_waitcnt ")
             assert old.split("//")[-1] == new.split("//")[-1]
-    assert not [f for r in audit_code_object(fixed, target_hint="gfx950") for f in r["findings"] if f["severity"] == "Error"]
+    assert not [f for r in audit_code_object(fixed, target_hint=path.split("/")[1]) for f in r["findings"] if f["severity"] == "Error"]
     assert verify_equivalence(fixed, optimize_binary(fixed).rebuilt)["verified"]
 
 
@@ -280,3 +284,130 @@ def test_nested_mla_uses_complete_scoreboard_runs():
     assert min(before["steps_per_wave"]) > 6_000
     assert after["total_cycles"] < before["total_cycles"]
     assert simulate_perf(image, loop_iters=8)["stop_reason"] == "step_limit"
+
+
+@pytest.mark.parametrize("path, inserted, count", [
+    ("fmha_v3_bwd/bwd_hd64_dq_convert_bf16_rtz.co", "s_waitcnt lgkmcnt(0)", 8),
+    ("fmha_v3_bwd/bwd_hd64_dq_convert_fp16.co", "s_waitcnt lgkmcnt(0)", 8),
+    ("fmoe/silu/fmoe_fp16_pertokenInt8_g1u0_vs_silu_1tg_32x128.co", "s_nop 0", 14),
+    ("fmoe/silu/fmoe_fp16_pertokenInt8_g1u0_vs_silu_1tg_ps_32x128.co", "s_nop 0", 14),
+])
+def test_aiter_repacking_preserves_original_rejection_and_branch_targets(path, inserted, count):
+    from mica import audit_code_object, optimize_binary, repair_waits, roundtrip_co, verify_equivalence
+
+    cache, online = _require_aiter_source()
+    image = run_aiter_kernels._load_image("hsa/gfx942/" + path, cache_dir=cache, download=online)
+    with pytest.raises(ValueError, match="baseline wait diagnostic"):
+        optimize_binary(image)
+    with pytest.raises(ValueError):
+        repair_waits(image)
+    fixed = repair_waits(image, allow_repack=True)
+    assert fixed != image and repair_waits(fixed) == fixed
+    before, after = map(roundtrip_co, (image, fixed))
+    assert image[:before.offset] + after.text + image[before.offset + len(before.text):] == fixed
+    assert len(before.text) == len(after.text)
+    assert before.assembly.count("v_add_u32_e64") - after.assembly.count("v_add_u32_e64") == count
+    assert after.assembly.count(inserted) - before.assembly.count(inserted) == count
+    assert [s for s in before.assembly.splitlines() if ".L" in s] == [
+        s for s in after.assembly.splitlines() if ".L" in s
+    ]
+    assert not [f for r in audit_code_object(fixed) for f in r["findings"] if f["severity"] == "Error"]
+    optimized = optimize_binary(fixed).rebuilt
+    assert verify_equivalence(fixed, optimized)["verified"]
+    symbol = audit_code_object(image)[0]["kernel"]
+    cases = _dq_case if path.startswith("fmha") else _moe_case
+    with pytest.raises(ValueError, match="pending LDS write at barrier"):
+        cases(image, symbol)
+    np.testing.assert_array_equal(cases(fixed, symbol), cases(optimized, symbol))
+
+
+def _dq_case(image, symbol):
+    from mica.emu import emulate_co
+
+    # Each wave converts sixteen rows. Both packed conversions round toward zero.
+    src = np.random.default_rng(7).uniform(-8, 8, (64, 64)).astype("f")
+    saved = src.copy()
+    if "bf16" in symbol:
+        expected = (src.view(np.uint32) >> 16).astype(np.uint16)
+    else:
+        half = src.astype(np.float16)
+        rounded = np.where(np.abs(half.astype("f")) > np.abs(src),
+                           np.nextafter(half, np.float16(0)), half)
+        expected = rounded.view(np.uint16)
+    out = np.full(src.size + 32, 65535, dtype=np.uint16)
+    args = (src, out, 16384, 16384, 256, 8192, 8192, 128, 64, 64, 0, 0)
+    emulate_co(image, symbol=symbol, grid=(1, 1, 1), args=args,
+               check_async=True, async_seed=17, async_schedules=2)
+    np.testing.assert_array_equal(out[:-32], expected.ravel())
+    np.testing.assert_array_equal(src, saved)
+    assert np.all(out[-32:] == 65535)
+    return out
+
+
+def _moe_case(image, symbol):
+    from mica.emu import emulate_co
+
+    # Single expert with per-token routing weights and unit int8 operands.
+    # The final prefetched tile reads beyond the logical input rows.
+    m, k, h = 32, 512, 128
+    x = np.ones((m + 8, k), dtype=np.int8)
+    x[m:] = 17
+    gate_up = np.ones((2, h, k), dtype=np.int8)
+    down = np.ones((k, h), dtype=np.int8)
+    out = np.zeros(m * k + 64, dtype=np.float16)
+    out[-64:] = 99
+    route = np.arange(1, m + 1, dtype="f") / 8
+
+    def scale(n):
+        return np.full(n, 1 / 8, dtype="f")
+
+    args = (out, x, gate_up, np.array([m, m], dtype="i"), down,
+            scale(m), scale(h), scale(k), scale(h), np.arange(m, dtype="i"),
+            route, np.array([0], dtype="i"), k, h, m, 1, k, k, h, 2 * k,
+            2 * h * k, h * k, 4 * h, 4 * k, 4 * h, 1, 1, 1)
+    saved = [a.copy() for a in args[1:12]]
+    emulate_co(image, symbol=symbol, grid=(1, 1, 1), args=args,
+               check_async=True, async_seed=17, async_schedules=2)
+    # SiLU(k / 64) projected through h unit weights, both down scales 1/8.
+    gate = k / 64
+    reference = route * (gate / (1 + np.exp(-gate))) * (h / 64)
+    np.testing.assert_allclose(out[:-64], np.repeat(reference, k), rtol=1e-3)
+    for original, after in zip(saved, args[1:12], strict=True):
+        np.testing.assert_array_equal(original, after)
+    assert np.all(out[-64:] == 99)
+    return out
+
+
+@pytest.mark.parametrize("seed", [7, 11])
+def test_mhc_v4s_fixed_and_rescheduled_match_reference(seed):
+    from mica import optimize_binary, repair_waits
+    from tools.aiter_seam import FILE, run
+
+    cache, online = _require_aiter_source()
+    image = run_aiter_kernels._load_image(FILE, cache_dir=cache, download=online)
+    assert "read before s_waitcnt" in run(image, seed)["error"]
+    for transform in (repair_waits, lambda data: optimize_binary(repair_waits(data)).rebuilt):
+        result = run(image, seed, transform=transform, async_schedules=2)
+        assert result["passed"] and result["guard_ok"]
+        assert result["mismatched_halfwords"] == [0, 0, 0]
+
+
+def test_repair_benchmark_does_not_reclassify_rejected_originals(tmp_path):
+    from tools import bench_rewrite
+
+    cache, online = _require_aiter_source()
+    path = "hsa/gfx942/mhc_seam/mhc_seam_v3_b2.co"
+    copy = tmp_path / path
+    copy.parent.mkdir(parents=True)
+    copy.write_bytes(run_aiter_kernels._load_image(path, cache_dir=cache, download=online))
+    out = tmp_path / "repairs.json"
+    args = ["--aiter-cache", str(tmp_path), "--filter", path, "--repeat", "1", "-o", str(out)]
+    assert bench_rewrite.main([*args, "--analyze-barriers"]) == 1
+    assert json.loads(out.read_text())["barrier_repairs"] == {}
+    assert bench_rewrite.main([*args, "--analyze-repairs"]) == 1
+    report = json.loads(out.read_text())
+    assert (report["verified"], report["rejected"]) == (0, 1)
+    assert report["repairs"] == {"fixed_offset": 1}
+    row, = report["results"]
+    assert row["status"] == "rejected"
+    assert row["repair"]["rewrite_from_repaired"]["status"] == "verified"

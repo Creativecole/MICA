@@ -37,13 +37,13 @@ def measure(image: bytes, repeat: int) -> dict:
                 candidate_sha256=report["candidate_sha256"])
 
 
-def analyze_barriers(image: bytes, target: str, repeat: int) -> dict:
+def analyze_repair(image: bytes, target: str, repeat: int, *, barriers_only: bool) -> dict:
     """Keep repair evidence separate from equivalence to the original input."""
     errors = [
         finding for kernel in audit_code_object(image, target_hint=target)
         for finding in kernel["findings"] if finding["severity"] == "Error"
     ]
-    if not any(f["instr_text"] == "s_barrier" for f in errors):
+    if barriers_only and not any(f["instr_text"] == "s_barrier" for f in errors):
         return {}
     counts = Counter()
     for finding in errors:
@@ -54,16 +54,24 @@ def analyze_barriers(image: bytes, target: str, repeat: int) -> dict:
             counts[message.partition("`")[0].strip()] += 1
         else:
             counts[finding["kind"]] += 1
+    mode = "fixed_offset"
     try:
         fixed = repair_waits(image)
     except ValueError as exc:
-        return dict(errors=counts, status="blocked", reason=str(exc))
+        if barriers_only:
+            return dict(errors=counts, status="blocked", reason=str(exc))
+        mode = "repacked"
+        try:
+            fixed = repair_waits(image, allow_repack=True)
+        except ValueError as fallback:
+            return dict(errors=counts, status="blocked", reason=str(fallback),
+                        fixed_offset_reason=str(exc))
     if len(image) != len(fixed) or fixed == image or repair_waits(fixed) != fixed:
         raise RuntimeError("invalid or unstable wait repair")
     if any(f["severity"] == "Error" for r in audit_code_object(fixed, target_hint=target)
            for f in r["findings"]):
         raise RuntimeError("post-repair audit failed")
-    result = dict(errors=counts, status="repaired", sha256=hashlib.sha256(fixed).hexdigest(),
+    result = dict(errors=counts, status="repaired", mode=mode, sha256=hashlib.sha256(fixed).hexdigest(),
                   changed_bytes=sum(a != b for a, b in zip(image, fixed, strict=True)))
     try:
         result["rewrite_from_repaired"] = measure(fixed, repeat)
@@ -76,8 +84,11 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aiter-cache", type=Path, required=True)
     parser.add_argument("--filter", default="", help="substring of a manifest path")
-    parser.add_argument("--analyze-barriers", action="store_true",
-                        help="audit rejected inputs and try fixed-offset repairs in memory")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--analyze-repairs", action="store_true",
+                       help="try fixed-offset and local repacking repairs on every rejected image")
+    modes.add_argument("--analyze-barriers", action="store_true",
+                       help="audit rejected inputs and try fixed-offset repairs in memory")
     parser.add_argument("--repeat", type=int, default=3, help="runs per image, report median")
     parser.add_argument("-o", "--output", type=Path, required=True)
     args = parser.parse_args(argv)
@@ -95,10 +106,11 @@ def main(argv=None) -> int:
             result = measure(image, args.repeat)
         except ValueError as exc:
             result = dict(status="rejected", reason=str(exc))
-            if args.analyze_barriers:
-                target = name.split("/")[1]
-                if repair := analyze_barriers(image, target, args.repeat):
-                    result["barrier_repair"] = repair
+            if args.analyze_barriers or args.analyze_repairs:
+                repair = analyze_repair(image, name.split("/")[1], args.repeat,
+                                        barriers_only=args.analyze_barriers)
+                if repair:
+                    result["barrier_repair" if args.analyze_barriers else "repair"] = repair
         rows.append(dict(file=name, sha256=sha, **result))
     if not rows:
         parser.error("no matching samples")
@@ -108,6 +120,8 @@ def main(argv=None) -> int:
         options.extend(["--filter", args.filter])
     if args.analyze_barriers:
         options.append("--analyze-barriers")
+    if args.analyze_repairs:
+        options.append("--analyze-repairs")
     repair_counts = Counter(row["barrier_repair"]["status"] for row in rows if "barrier_repair" in row)
     payload = {
         "provenance": provenance("tools.bench_rewrite", options, manifest["revision"]),
@@ -120,6 +134,10 @@ def main(argv=None) -> int:
         "hardware": "NOT_RUN",
         "results": rows,
     }
+    if args.analyze_repairs:
+        payload["repairs"] = dict(Counter(
+            row["repair"].get("mode", "blocked") for row in rows if "repair" in row
+        ))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(payload, indent=2) + "\n")
     print(f"{verified}/{len(rows)} statically verified, {len(rows) - verified} rejected")

@@ -15,8 +15,13 @@ FILE = "hsa/gfx942/mhc_seam/mhc_seam_v4s.co"
 SYMBOL = "_ZN5aiter12mhc_seam_v4sE"
 
 
-def run(image, seed, tokens=2, *, drain=False):
+def run(image, seed, tokens=2, *, drain=False, transform=None, async_schedules=0):
     digest, listing = _verify_image(FILE, image)
+    if transform is not None:
+        if drain:
+            raise ValueError("choose either a transform or a manual drain")
+        image = transform(image)
+        listing = roundtrip_co(image)
     if drain:
         # Only edit decoded wait instructions in this SHA-pinned listing.
         text = reencode_text(
@@ -50,7 +55,9 @@ def run(image, seed, tokens=2, *, drain=False):
     args = (*inputs[:2], *outputs[:2], *inputs[2:], outputs[2], tokens, 1)
     grid = (40, tokens, 1)
     try:
-        report = emulate_co(image, symbol=SYMBOL, grid=grid, args=args)
+        report = emulate_co(image, symbol=SYMBOL, grid=grid, args=args,
+                            check_async=bool(async_schedules), async_schedules=async_schedules,
+                            async_seed=seed)
     except ValueError as exc:
         return dict(file=FILE, drain=drain, passed=False, error=str(exc),
                     seed=seed, tokens=tokens, original_sha256=digest,
