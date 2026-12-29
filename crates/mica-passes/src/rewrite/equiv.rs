@@ -3,7 +3,7 @@
 //! Uses `equiv_indep` (backed by AMD XML ISA operand directions and an independent conservative
 //! alias checker) with zero shared dependency/alias code from the optimizer passes.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 use mica_isa::{
     asm::{ParsedInstruction, ParsedMod, ParsedOperand},
@@ -271,14 +271,17 @@ struct RawBlock {
     waits_tail: Vec<(bool, bool)>,
 }
 
-fn parse_normalized_cfg(
-    items: &[AsmItem],
-    target: Target,
-) -> Result<(Vec<NormBlock>, Vec<ParsedInstruction>, usize, usize), String> {
+struct Normalized {
+    blocks: Vec<NormBlock>,
+    kernarg_ok: bool,
+    waits: usize,
+    nops: usize,
+}
+
+fn parse_normalized_cfg(items: Vec<AsmItem>, target: Target) -> Result<Normalized, String> {
     let mut raw_blocks: Vec<RawBlock> = Vec::new();
     let mut cur = RawBlock::default();
     let mut pending_waits: Vec<(bool, bool)> = Vec::new();
-    let mut all_instrs: Vec<ParsedInstruction> = Vec::new();
     let mut waits = 0usize;
     let mut nops = 0usize;
     let mut saw_endpgm = false;
@@ -297,7 +300,7 @@ fn parse_normalized_cfg(
                     cur.waits_tail.append(&mut pending_waits);
                     raw_blocks.push(std::mem::take(&mut cur));
                 }
-                cur.label = Some(name.clone());
+                cur.label = Some(name);
             }
             AsmItem::Instruction(ins) => {
                 if ins.mnemonic == "s_code_end" && closed_tail {
@@ -312,9 +315,9 @@ fn parse_normalized_cfg(
                 }
                 if ins.mnemonic == "s_waitcnt" {
                     waits += 1;
-                    pending_waits.push((wait_drains_lgkm0(ins), wait_drains_vm0(ins)));
+                    pending_waits.push((wait_drains_lgkm0(&ins), wait_drains_vm0(&ins)));
                     // Preserve opaque waits as DAG fences, including their block and position.
-                    if !has_raw_or_exp_wait(ins) {
+                    if !has_raw_or_exp_wait(&ins) {
                         continue;
                     }
                 }
@@ -327,10 +330,9 @@ fn parse_normalized_cfg(
                 if ended {
                     saw_endpgm = true;
                 }
-                let is_term = is_terminator(ins);
+                let is_term = is_terminator(&ins);
                 cur.waits_before.push(std::mem::take(&mut pending_waits));
-                cur.ops.push(ins.clone());
-                all_instrs.push(ins.clone());
+                cur.ops.push(ins);
                 if is_term {
                     raw_blocks.push(std::mem::take(&mut cur));
                 }
@@ -354,7 +356,7 @@ fn parse_normalized_cfg(
 
     let n_blocks = raw_blocks.len();
     let mut blocks = Vec::with_capacity(n_blocks);
-    for (bid, rb) in raw_blocks.iter().enumerate() {
+    for (bid, rb) in raw_blocks.iter_mut().enumerate() {
         let mut succs = Vec::new();
         let mut norm_text = Vec::with_capacity(rb.ops.len());
         for (k, ins) in rb.ops.iter().enumerate() {
@@ -391,14 +393,16 @@ fn parse_normalized_cfg(
         }
         let n_ops = rb.ops.len();
         blocks.push(NormBlock {
-            ops: rb.ops.clone(),
+            ops: std::mem::take(&mut rb.ops),
             norm_text,
             succs,
             pending: vec![PendingMemBits::default(); n_ops],
         });
     }
 
-    let kernarg_ok = indep_kernarg_unmodified(&all_instrs, target);
+    let kernarg_ok = blocks
+        .iter()
+        .all(|b| indep_kernarg_unmodified(&b.ops, target));
     // Compute CFG reachability from block 0 so dead blocks after mid-function `s_endpgm`
     // cannot poison pending-memory dataflow on live blocks.
     let mut reachable = vec![false; n_blocks];
@@ -416,11 +420,14 @@ fn parse_normalized_cfg(
     }
     // Forward OR-join dataflow tracking pending RAW/WAR/WAW memory operations across the CFG.
     let mut in_state = vec![PendingMemBits::default(); n_blocks];
+    // Every reachable block runs once, even with an empty input. Revisit
+    // it only if a predecessor contributes a new pending bit.
+    let mut dirty = reachable;
     let mut changed = true;
     while changed {
         changed = false;
         for (bid, rb) in raw_blocks.iter().enumerate() {
-            if !reachable[bid] {
+            if !std::mem::take(&mut dirty[bid]) {
                 continue;
             }
             let mut st = in_state[bid];
@@ -441,6 +448,7 @@ fn parse_normalized_cfg(
                 let next = prev.join(&st);
                 if next != prev {
                     in_state[succ] = next;
+                    dirty[succ] = true;
                     changed = true;
                 }
             }
@@ -453,7 +461,12 @@ fn parse_normalized_cfg(
         }
     }
 
-    Ok((blocks, all_instrs, waits, nops))
+    Ok(Normalized {
+        blocks,
+        kernarg_ok,
+        waits,
+        nops,
+    })
 }
 
 pub(super) fn verify_block_pair(
@@ -481,16 +494,35 @@ pub(super) fn verify_block_pair(
 
     let mut reordered_ops = 0usize;
     let mut dep_edges_checked = 0usize;
-    let mut buckets: HashMap<&str, VecDeque<usize>> = HashMap::new();
-    for (cpos, text) in cb.norm_text.iter().enumerate() {
-        buckets.entry(text.as_str()).or_default().push_back(cpos);
+    // Link equal occurrences in candidate order. Repeated instructions
+    // must match FIFO, including duplicates on either side of a fence.
+    let unchanged = ob.norm_text == cb.norm_text;
+    let mut heads = HashMap::new();
+    let mut next = Vec::new();
+    if !unchanged {
+        heads.reserve(cb.ops.len());
+        next.resize(cb.ops.len(), None);
+        for (pos, text) in cb.norm_text.iter().enumerate().rev() {
+            next[pos] = heads.insert(text.as_str(), pos);
+        }
     }
     let mut orig_to_cand = Vec::with_capacity(ob.ops.len());
     for (opos, text) in ob.norm_text.iter().enumerate() {
-        let Some(cpos) = buckets.get_mut(text.as_str()).and_then(VecDeque::pop_front) else {
-            return Err(format!(
-                "block {bid} instruction mismatch at op {opos}: `{text}`"
-            ));
+        let cpos = if unchanged {
+            opos
+        } else {
+            let Some(pos) = heads.get_mut(text.as_str()) else {
+                return Err(format!(
+                    "block {bid} instruction mismatch at op {opos}: `{text}`"
+                ));
+            };
+            let current = *pos;
+            if let Some(n) = next[current] {
+                *pos = n;
+            } else {
+                heads.remove(text.as_str());
+            }
+            current
         };
         if cpos != opos {
             if has_gpr_idx {
@@ -695,6 +727,61 @@ fn global_multiset_eq(oblocks: &[NormBlock], cblocks: &[NormBlock]) -> bool {
     counts.values().all(|&v| v == 0)
 }
 
+fn audit_side(items: &[AsmItem], target: Target, side: &str) -> Result<(), String> {
+    // Keep diagnostic reconstruction off the successful path.
+    let cfg = flow::flow_from_items(items)?;
+    if !verify_flow_waits_clean(&cfg, target) {
+        let msg = verify_flow_waits(&cfg, target)
+            .into_iter()
+            .next()
+            .map_or_else(|| "inconclusive queue analysis".to_string(), |d| d.message);
+        return Err(format!("{side} wait diagnostic: {msg}"));
+    }
+    if !audit_flow_hazards_clean(&cfg, target) {
+        let msg = audit_flow_hazards(&cfg, target)
+            .into_iter()
+            .next()
+            .map_or_else(|| "inconclusive hazard analysis".to_string(), |d| d.message);
+        return Err(format!("{side} hazard diagnostic: {msg}"));
+    }
+    Ok(())
+}
+
+struct ParsedSide {
+    items: Vec<AsmItem>,
+    audit: Result<(), String>,
+}
+
+fn parse_side(assembly: &str, target: Target, side: &str) -> Result<ParsedSide, String> {
+    let items = parse_asm(assembly).map_err(|e| e.to_string())?;
+    let audit = audit_side(&items, target, side);
+    Ok(ParsedSide { items, audit })
+}
+
+fn parse_pair(
+    original: &str,
+    candidate: &str,
+    target: Target,
+) -> Result<(ParsedSide, ParsedSide), String> {
+    let left = || parse_side(original, target, "original");
+    let right = || parse_side(candidate, target, "candidate");
+    // Amortize one worker over large kernels. Preserve parse-before-audit
+    // diagnostic order even when the candidate finishes first.
+    if original.len().min(candidate.len()) >= 64 * 1024
+        && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+    {
+        return std::thread::scope(|scope| {
+            let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, right) else {
+                return Ok((left()?, right()?));
+            };
+            let original = left();
+            let candidate = worker.join().map_err(|_| "candidate audit worker failed")?;
+            Ok((original?, candidate?))
+        });
+    }
+    Ok((left()?, right()?))
+}
+
 /// Independently verifies that `candidate_asm` preserves the CFG, non-sync instruction
 /// multiset, and sound register/memory dependency order of `original_asm`, and passes both
 /// wait-count and pipeline hazard audits.
@@ -703,27 +790,10 @@ pub fn verify_asm_equivalence(
     candidate_asm: &str,
     target: Target,
 ) -> Result<EquivalenceReport, String> {
-    let orig_items = parse_asm(original_asm).map_err(|e| e.to_string())?;
-    let cand_items = parse_asm(candidate_asm).map_err(|e| e.to_string())?;
-
-    // Keep diagnostic reconstruction off the successful path.
-    for (side, items) in [("original", &orig_items), ("candidate", &cand_items)] {
-        let cfg = flow::flow_from_items(items)?;
-        if !verify_flow_waits_clean(&cfg, target) {
-            let msg = verify_flow_waits(&cfg, target)
-                .into_iter()
-                .next()
-                .map_or_else(|| "inconclusive queue analysis".to_string(), |d| d.message);
-            return Err(format!("{side} wait diagnostic: {msg}"));
-        }
-        if !audit_flow_hazards_clean(&cfg, target) {
-            let msg = audit_flow_hazards(&cfg, target)
-                .into_iter()
-                .next()
-                .map_or_else(|| "inconclusive hazard analysis".to_string(), |d| d.message);
-            return Err(format!("{side} hazard diagnostic: {msg}"));
-        }
-    }
+    let (orig, cand) = parse_pair(original_asm, candidate_asm, target)?;
+    orig.audit?;
+    cand.audit?;
+    let (orig_items, cand_items) = (orig.items, cand.items);
 
     let orig_clauses = extract_clause_bundles(&orig_items)?;
     let cand_clauses = extract_clause_bundles(&cand_items)?;
@@ -736,8 +806,11 @@ pub fn verify_asm_equivalence(
         return Err("raw s_waitcnt immediate or expcnt wait sequence changed".into());
     }
 
-    let (oblocks, oinstrs, waits_before, nops_before) = parse_normalized_cfg(&orig_items, target)?;
-    let (cblocks, cinstrs, waits_after, nops_after) = parse_normalized_cfg(&cand_items, target)?;
+    let original = parse_normalized_cfg(orig_items, target)?;
+    let candidate = parse_normalized_cfg(cand_items, target)?;
+    let (oblocks, cblocks) = (original.blocks, candidate.blocks);
+    let (waits_before, nops_before) = (original.waits, original.nops);
+    let (waits_after, nops_after) = (candidate.waits, candidate.nops);
     if oblocks.len() != cblocks.len() {
         return Err(format!(
             "basic block count mismatch: original {} vs candidate {}",
@@ -745,15 +818,18 @@ pub fn verify_asm_equivalence(
             cblocks.len()
         ));
     }
-    let has_gpr_idx = oinstrs.iter().chain(&cinstrs).any(|ins| {
-        matches!(
-            ins.mnemonic.as_str(),
-            "s_set_gpr_idx_on" | "s_set_gpr_idx_mode"
-        )
-    });
+    let has_gpr_idx = oblocks
+        .iter()
+        .chain(&cblocks)
+        .flat_map(|b| &b.ops)
+        .any(|ins| {
+            matches!(
+                ins.mnemonic.as_str(),
+                "s_set_gpr_idx_on" | "s_set_gpr_idx_mode"
+            )
+        });
 
-    let kernarg_ok =
-        indep_kernarg_unmodified(&oinstrs, target) && indep_kernarg_unmodified(&cinstrs, target);
+    let kernarg_ok = original.kernarg_ok && candidate.kernarg_ok;
 
     for (bid, (ob, cb)) in oblocks.iter().zip(&cblocks).enumerate() {
         if ob.succs != cb.succs {

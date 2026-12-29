@@ -736,3 +736,31 @@ fn dep_and_independent_verifier_agree_across_cdna_isa_tables() {
         );
     }
 }
+
+#[test]
+fn repeated_instructions_keep_occurrence_order_and_dependency_checks() {
+    let original = "v_mov_b32 v1, 1\nv_mov_b32 v2, 2\nv_mov_b32 v1, 1\ns_endpgm";
+    let reordered = "v_mov_b32 v2, 2\nv_mov_b32 v1, 1\nv_mov_b32 v1, 1\ns_endpgm";
+    let report = verify_asm_equivalence(original, reordered, Target::Gfx942).unwrap();
+    assert_eq!(report.reordered_ops, 2);
+    let same = verify_asm_equivalence(original, original, Target::Gfx942).unwrap();
+    assert_eq!(same.dep_edges_checked, report.dep_edges_checked);
+    assert!(same.dep_edges_checked > 0);
+    let wrong = reordered.replacen("v2, 2", "v1, 1", 1);
+    assert!(verify_asm_equivalence(original, &wrong, Target::Gfx942).is_err());
+}
+
+#[test]
+fn large_pair_checks_both_sides_and_reports_original_errors_first() {
+    let padding = "s_nop 0\n".repeat(8192);
+    let load = "ds_read_b32 v1, v0";
+    let use_value = "v_add_f32 v2, v1, v1\ns_endpgm";
+    let good = format!("{padding}{load}\ns_waitcnt lgkmcnt(0)\n{use_value}");
+    let bad = format!("{padding}{load}\n{use_value}");
+    let verify = |a: &str, b: &str| verify_asm_equivalence(a, b, Target::Gfx950);
+    assert_eq!(verify(&good, &good).unwrap().nops_after, 8192);
+    assert!(verify(&good, &bad)
+        .unwrap_err()
+        .starts_with("candidate wait"));
+    assert!(verify(&bad, &bad).unwrap_err().starts_with("original wait"));
+}
