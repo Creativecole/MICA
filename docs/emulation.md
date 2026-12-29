@@ -180,7 +180,9 @@ Measured across the 80 pinned ROCm/aiter code objects in [`tools/aiter_samples.j
 | Unique mnemonics fully covered | 50 / 287 | 327 / 327 |
 | Static audit `decoded_ok` | 76 / 80 | 80 / 80 |
 
-Two reduce kernels branch outside the entry symbol; the audit resolves the PC-relative `add`/`addc` sequence inside the enclosing `.text`. Two MLA kernels store a return address in `VCC` before jumping into a packed VALU leaf; CFG recovery includes matching return sites. Unknown indirect targets still fail recovery.
+Two reduce kernels branch outside the entry symbol. The audit resolves the PC-relative `add`/`addc` sequence inside the enclosing `.text`.
+
+Two MLA kernels save the PC in `VCC` and add eight bytes to `vcc_lo` before branching to a shared sequence of `v_pk_mul_f32` instructions. The emulator preserves `vcc_hi` even when the low word wraps. The wait audit checks reads inside the leaf against all incoming paths. Since the multiplies leave the memory queues unchanged, each caller resumes with its own pending loads. Pipeline hazard analysis still traverses the physical instructions. Unknown indirect targets fail recovery.
 
 ## Schedule and Seam Diagnostics
 

@@ -184,7 +184,12 @@ reasons to `results`. The pinned CPU run accepted 37 of 80 originals,
 including the BF16 and FP16 split-dispatch reducers. Of the other 43,
 seven passed after fixed-offset repairs and 34 after repacking. The two
 remaining MLA v4 kernels each have 70 PC-relative call sites and a shared
-indirect return. The verifier cannot reconstruct those return edges.
+indirect return. The wait audit matches each call to its continuation.
+The rewriter still rejects these kernels because it cannot certify changes
+to PC-relative calls. Even replacing every wait and NOP with a full drain
+in a diagnostic listing leaves 149 LDS read dependencies per kernel.
+Each original also has 190 pipeline hazard findings.
+
 `--analyze-barriers` limits the analysis to fixed-offset repairs on inputs
 with barrier diagnostics. Neither option writes a modified binary.
 

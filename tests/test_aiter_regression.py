@@ -473,9 +473,34 @@ def test_aiter_m0_repair_preserves_layout_and_memory_order(path):
     assert verify_equivalence(fixed, optimize_binary(fixed).rebuilt)["verified"]
 
 
+def _mla_inlined_wait_sites(asm):
+    """Use a separate copy of the packed suffix at each call as the oracle."""
+    from mica import _native
+
+    lines = asm.splitlines()
+    labels = {s.strip()[:-1]: i for i, s in enumerate(lines) if s.strip().endswith(":")}
+    ret, = (i for i, s in enumerate(lines) if "s_setpc_b64 vcc" in s)
+    origin = []
+    for i, line in enumerate(lines):
+        if i == ret:
+            continue
+        if i >= 2 and "s_getpc_b64 vcc" in lines[i - 2]:
+            assert line.strip().startswith("s_branch ")
+            start = labels[line.split()[1]]
+            body = [j for j in range(start + 1, ret) if not lines[j].strip().endswith(":")]
+            assert body and all("v_pk_mul_f32" in lines[j] for j in body)
+            origin.extend(body)
+        else:
+            origin.append(i)
+    expanded = "\n".join(lines[i] for i in origin)
+    findings = json.loads(_native.verify_asm_waits_json(expanded, "gfx950"))
+    assert all(d["kind"] == "WaitCount" for d in findings)
+    return {origin[d["line"] - 1] + 1 for d in findings}
+
+
 @pytest.mark.parametrize("suffix", ["", "_ps"])
 def test_aiter_mla_shared_indirect_return_stays_blocked(suffix):
-    from mica import optimize_binary, repair_waits, roundtrip_co
+    from mica import audit_asm, optimize_binary, repair_waits, roundtrip_co
 
     cache, online = _require_aiter_source()
     path = f"hsa/gfx950/mla_v4/mla_a8w8_qh64_qseqlen1_gqaratio64_nm{suffix}.co"
@@ -483,6 +508,12 @@ def test_aiter_mla_shared_indirect_return_stays_blocked(suffix):
     asm = roundtrip_co(image).assembly
     assert asm.count("s_getpc_b64 vcc") == 70
     assert asm.count("s_setpc_b64 vcc") == 1
+    findings = audit_asm(asm, target="gfx950")["findings"]
+    waits = [d for d in findings if d["kind"] == "WaitCount"]
+    assert {d["line"] for d in waits} == _mla_inlined_wait_sites(asm)
+    assert any(d["instr_text"].startswith("v_pk_mul_f32") for d in waits)
+    assert any(d["instr_text"] == "s_barrier" for d in waits)
+    assert sum(d["kind"] == "Hazard" for d in findings) == 190
     with pytest.raises(ValueError, match="unsupported control flow"):
         optimize_binary(image)
     with pytest.raises(ValueError, match="unsupported control flow"):
