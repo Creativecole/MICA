@@ -39,9 +39,13 @@ See [replay options](emulation.md#asynchronous-replay-check_asynctrue).
 The [ELF reader](../crates/mica-audit/src/elf.rs) locates disjoint, word-aligned
 kernel ranges in a linked ELF or an uncompressed Clang offload bundle.
 Multi-kernel images need descriptors with matching entry addresses. Text
-outside the ranges must be recognized padding. Relocations affecting code,
-additional entry points, unsupported indirect control flow or a rejected
-kernel stop the entire rewrite.
+outside the ranges must be recognized padding, with one exception. For
+gfx950 split dispatch, the reader reconstructs the loader, selector and
+PC-relative jump to the second entry. Every byte of that prefix must
+match, including the load drain, carry and branch displacements. These
+bytes stay fixed. Only the two bodies contribute to rewrite statistics.
+Relocations affecting code, additional entry points, unsupported indirect
+control flow or a rejected kernel stop the entire rewrite.
 
 Each kernel stays at its original offset. Shorter code receives trailing
 `s_code_end` words. Growth fails. The verifier compares every byte outside
@@ -88,6 +92,15 @@ or an LGKM drain before a barrier following DS operations. For M0 delays it
 can also shorten a positive scalar literal move or encode
 `v_sub_u32_e64 vD, vA, sB` as `v_subrev_u32 vD, sB, vA` to preserve the
 subtraction order. Both edits must fit in the same straight-line region.
+An M0 subtraction before a direct LDS load keeps its original operands
+and carry result. The repair inserts the same delay as for an M0 addition.
+
+In a store loop, a repeated scalar comparison can provide a slot for the
+LDS address calculation. The repair checks that both incoming paths
+preserve SCC and that the bypass arms overwrite the temporary before
+reading it. The loop must preserve the shift source, address and EXEC on
+every backedge. Each removed shift pays for an LGKM drain between a
+128-bit DS write and its barrier. Store order and branch offsets stay fixed.
 
 Repeated LDS DMA addresses can use a signed 16-bit increment of M0.
 For alternating scalar bases the repair walks all incoming paths, including
@@ -167,11 +180,11 @@ input and `summary.aiter.dynamic` for instruction counts across all launches.
 The two renormalization settings of a top-k kernel count as two launches.
 
 The full-cache check returns 1 if any image is rejected and writes the
-reasons to `results`. The pinned CPU run accepted 35 of 80 originals.
-`--analyze-repairs` reports the other 45 separately. Seven passed after
-fixed-offset repairs and 32 after repacking. The latter include four BF16
-Split-K GEMMs, two MI308 FMHA variants and an MLA kernel that previously
-lacked local instruction space. Six images remain blocked.
+reasons to `results`. The pinned CPU run accepted 37 of 80 originals,
+including the BF16 and FP16 split-dispatch reducers. Of the other 43,
+seven passed after fixed-offset repairs and 34 after repacking. The two
+remaining MLA v4 kernels each have 70 PC-relative call sites and a shared
+indirect return. The verifier cannot reconstruct those return edges.
 `--analyze-barriers` limits the analysis to fixed-offset repairs on inputs
 with barrier diagnostics. Neither option writes a modified binary.
 
