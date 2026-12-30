@@ -22,6 +22,8 @@ pub(crate) enum FastScalarSrc {
     VccHi,
     ExecLo,
     ExecHi,
+    Vccz,
+    Execz,
     Scc,
 }
 
@@ -45,6 +47,8 @@ pub(crate) enum FastVecSrc {
     VccHi,
     ExecLo,
     ExecHi,
+    Vccz,
+    Execz,
     Scc,
 }
 
@@ -276,7 +280,9 @@ fn scalar_src(op: &Op) -> Option<FastScalarSrc> {
         Op::Named(n) if n == "exec_lo" => FastScalarSrc::ExecLo,
         Op::Named(n) if n == "exec_hi" => FastScalarSrc::ExecHi,
         Op::Named(n) if n == "m0" => FastScalarSrc::M0,
-        Op::Named(n) if n == "scc" => FastScalarSrc::Scc,
+        Op::Named(n) if matches!(n.as_str(), "vccz" | "src_vccz") => FastScalarSrc::Vccz,
+        Op::Named(n) if matches!(n.as_str(), "execz" | "src_execz") => FastScalarSrc::Execz,
+        Op::Named(n) if matches!(n.as_str(), "scc" | "src_scc") => FastScalarSrc::Scc,
         Op::Reg {
             file: RegFile::S,
             start,
@@ -317,6 +323,8 @@ fn vec_src(op: &Op) -> Option<FastVecSrc> {
             FastScalarSrc::VccHi => Some(FastVecSrc::VccHi),
             FastScalarSrc::ExecLo => Some(FastVecSrc::ExecLo),
             FastScalarSrc::ExecHi => Some(FastVecSrc::ExecHi),
+            FastScalarSrc::Vccz => Some(FastVecSrc::Vccz),
+            FastScalarSrc::Execz => Some(FastVecSrc::Execz),
             FastScalarSrc::Scc => Some(FastVecSrc::Scc),
         },
     }

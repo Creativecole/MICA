@@ -18,6 +18,8 @@ impl Wave {
             FastScalarSrc::VccHi => self.vcc[1].read(),
             FastScalarSrc::ExecLo => Ok(self.exec as u32),
             FastScalarSrc::ExecHi => Ok((self.exec >> 32) as u32),
+            FastScalarSrc::Vccz => Ok(u32::from(self.read_vcc()? == 0)),
+            FastScalarSrc::Execz => Ok(u32::from(self.exec == 0)),
             FastScalarSrc::Scc => Ok(u32::from(self.scc.ok_or("undefined SCC")?)),
         }
     }
@@ -51,6 +53,8 @@ impl Wave {
             FastVecSrc::VccHi => self.vcc[1].read(),
             FastVecSrc::ExecLo => Ok(self.exec as u32),
             FastVecSrc::ExecHi => Ok((self.exec >> 32) as u32),
+            FastVecSrc::Vccz => Ok(u32::from(self.read_vcc()? == 0)),
+            FastVecSrc::Execz => Ok(u32::from(self.exec == 0)),
             FastVecSrc::Scc => Ok(u32::from(self.scc.ok_or("undefined SCC")?)),
         }
     }

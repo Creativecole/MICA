@@ -443,6 +443,32 @@ def test_a3_vop3sd_fp64_and_bit_ops(tmp_path: Path, target: str) -> None:
 
 
 @pytest.mark.parametrize("target", ["gfx942", "gfx950"])
+def test_wave64_zero_predicates_read_both_words(tmp_path: Path, target: str) -> None:
+    asm = """
+    s_load_dwordx2 s[4:5], s[0:1], 8
+    v_lshlrev_b32 v1, 4, v0
+    s_mov_b64 exec, 0
+    s_mov_b32 s8, src_execz
+    s_mov_b32 exec_hi, 1
+    s_mov_b32 s9, src_execz
+    s_mov_b64 exec, -1
+    v_mov_b32 v4, s8
+    v_mov_b32 v5, s9
+    s_mov_b64 vcc, 0
+    v_mov_b32 v6, src_vccz
+    s_mov_b32 vcc_hi, 1
+    v_mov_b32 v7, src_vccz
+    s_waitcnt lgkmcnt(0)
+    global_store_dwordx4 v1, v[4:7], s[4:5]
+    s_endpgm
+    """
+    co = _build_co(tmp_path, target, asm)
+    out = np.full(64 * 4, 2, dtype=np.uint32)
+    emulate_co(co, symbol="tier_a_probe", grid=(1, 1, 1), args=(out.copy(), out, 64))
+    np.testing.assert_array_equal(out, np.tile([1, 0, 1, 0], 64))
+
+
+@pytest.mark.parametrize("target", ["gfx942", "gfx950"])
 def test_packed_leaf_returns_to_each_vcc_caller(tmp_path: Path, target: str) -> None:
     asm = """
     s_load_dwordx2 s[4:5], s[0:1], 8

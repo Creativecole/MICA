@@ -435,7 +435,15 @@ impl Wave {
                 Ok(PRIVATE_APERTURE_HI)
             }
             Op::Named(n) if n == "m0" => self.m0.read(),
-            Op::Named(n) if n == "scc" => Ok(u32::from(self.scc.ok_or("undefined SCC")?)),
+            Op::Named(n) if matches!(n.as_str(), "vccz" | "src_vccz") => {
+                Ok(u32::from(self.read_vcc()? == 0))
+            }
+            Op::Named(n) if matches!(n.as_str(), "execz" | "src_execz") => {
+                Ok(u32::from(self.exec == 0))
+            }
+            Op::Named(n) if matches!(n.as_str(), "scc" | "src_scc") => {
+                Ok(u32::from(self.scc.ok_or("undefined SCC")?))
+            }
             _ => self.s[reg(op, RegFile::S, 1)?].read(),
         }
     }

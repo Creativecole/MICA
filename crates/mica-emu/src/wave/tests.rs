@@ -15,6 +15,29 @@ fn issue(w: &mut Wave, code: &str) -> Result<(), String> {
 }
 
 #[test]
+fn condition_sources_read_live_masks_and_propagate_undefined_words() {
+    for target in [mica_isa::Target::Gfx942, mica_isa::Target::Gfx950] {
+        let mut w = Wave::new(target, 0, None, None, 0, 64, 0);
+        assert!(issue(&mut w, "s_mov_b32 s9, src_scc").is_err());
+        issue(&mut w, "s_mov_b32 vcc_lo, 1").unwrap();
+        assert!(issue(&mut w, "s_mov_b32 s9, vccz").is_err());
+        for mask in [0, 1, 1_u64 << 32, u64::MAX, 0] {
+            w.write_vcc(mask).unwrap();
+            w.exec = mask;
+            w.scc = Some(mask == 0);
+            for name in ["vccz", "execz", "scc", "src_vccz", "src_execz", "src_scc"] {
+                issue(&mut w, &format!("s_mov_b32 s9, {name}")).unwrap();
+                assert_eq!(w.s[9].read().unwrap(), u32::from(mask == 0), "{name}");
+            }
+        }
+        w.vcc[1] = Word::Pending(0);
+        assert!(issue(&mut w, "s_mov_b32 s9, src_vccz")
+            .unwrap_err()
+            .contains("waitcnt"));
+    }
+}
+
+#[test]
 fn addk_updates_m0_and_reports_signed_overflow() {
     for target in [mica_isa::Target::Gfx942, mica_isa::Target::Gfx950] {
         let mut wave = Wave::new(target, 0, None, None, 0, 64, 0);
