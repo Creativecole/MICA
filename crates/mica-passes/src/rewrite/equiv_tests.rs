@@ -822,3 +822,82 @@ fn sinking_repeated_address_updates_preserves_each_store_operand() {
     .unwrap());
     verify_asm_equivalence(input, &super::render_items(&items), Target::Gfx942).unwrap();
 }
+
+const PACKED_CALL: &str = "
+    s_waitcnt vmcnt(0)
+    s_waitcnt vmcnt(0) lgkmcnt(0)
+    s_getpc_b64 vcc
+    s_add_i32 vcc_lo, vcc_lo, 8
+    s_branch leaf
+    s_branch done
+leaf:
+    v_pk_mul_f32 v[2:3], v[2:3], v[4:5]
+    s_setpc_b64 vcc
+done:
+    s_endpgm";
+
+#[test]
+fn packed_leaf_equivalence_requires_a_surviving_drain_and_fixed_pc() {
+    let check = |a: &str, b: &str| verify_asm_equivalence(a, b, Target::Gfx950);
+    let candidate = PACKED_CALL.replacen("s_waitcnt vmcnt(0)", "s_nop 0", 1);
+    let report = check(PACKED_CALL, &candidate).unwrap();
+    assert_eq!((report.waits_before, report.waits_after), (2, 1));
+    for bad in [
+        candidate.replace("s_waitcnt vmcnt(0) lgkmcnt(0)", "s_nop 0"),
+        candidate.replace("v[4:5]", "v[6:7]"),
+        candidate.replace("vcc_lo, 8", "vcc_lo, 12"),
+        candidate.replace("s_nop 0", ""),
+        candidate.replace("s_branch leaf", "s_branch done"),
+        candidate.replace("s_branch done", "s_branch leaf"),
+        candidate.replace("s_setpc_b64 vcc", "s_setpc_b64 s[2:3]"),
+    ] {
+        assert!(check(PACKED_CALL, &bad).is_err(), "{bad}");
+    }
+    for extra in [
+        "s_waitcnt expcnt(0)",
+        "s_waitcnt 0",
+        "s_waitcnt vmcnt(0)\nv_mov_b32 v6, v0",
+    ] {
+        let asm = PACKED_CALL.replacen("s_waitcnt vmcnt(0)", extra, 1);
+        let changed = asm.replacen(
+            extra,
+            &extra.replacen(extra.lines().next().unwrap(), "s_nop 0", 1),
+            1,
+        );
+        assert!(check(&asm, &changed).is_err(), "{asm}");
+    }
+}
+
+#[test]
+fn packed_leaf_order_checks_dependencies_and_memory_order() {
+    for pair in [
+        "ds_read_b64 v[4:5], v1\nv_cmp_neq_f32 vcc, 1.0, v5",
+        "ds_read_b64 v[4:5], v1\nds_read_b64 v[6:7], v1",
+        "v_mov_b32 v6, v8\nv_mov_b32 v8, v3",
+        "s_waitcnt vmcnt(0)\nv_mov_b32 v1, v0",
+    ] {
+        let cfg = crate::flow::flow(pair).unwrap();
+        for order in [&[1, 0][..], &[0, 0], &[0], &[2, 0]] {
+            assert!(
+                super::equiv_leaf::check_order(&cfg, order, Target::Gfx950).is_err(),
+                "{pair}"
+            );
+        }
+    }
+}
+
+#[test]
+fn packed_leaf_m0_compaction_needs_dead_carry_and_local_space() {
+    let asm=format!("s_add_u32 m0, m0, 0x410\nglobal_load_lds_dwordx4 v[6:7], off\ns_cmp_eq_u32 s8, 1\n{PACKED_CALL}");
+    let repair = |s: &str| super::leaf::repair(s, Target::Gfx950, true);
+    let fixed = repair(&asm).unwrap();
+    assert!(fixed.contains("s_addk_i32 m0, 1040\ns_nop 0\nglobal_load_lds"));
+    for bad in [
+        asm.replace("s_cmp_eq_u32 s8, 1", "s_addc_u32 s8, s8, 1"),
+        asm.replace("0x410", "0x8000"),
+        asm.replace("global_load", "entry:\nglobal_load"),
+        asm.replace("s_cmp_eq", "s_cbranch_scc0 done\ns_cmp_eq"),
+    ] {
+        assert!(repair(&bad).is_err(), "{bad}");
+    }
+}

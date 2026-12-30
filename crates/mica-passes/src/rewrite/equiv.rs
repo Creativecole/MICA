@@ -821,6 +821,9 @@ pub fn verify_asm_equivalence(
     candidate_asm: &str,
     target: Target,
 ) -> Result<EquivalenceReport, String> {
+    if super::leaf::applies(original_asm, target) {
+        return super::equiv_leaf::verify(original_asm, candidate_asm, target);
+    }
     let (orig, cand) = parse_pair(original_asm, candidate_asm, target)?;
     if orig.clauses? != cand.clauses? {
         return Err("s_clause bundle contiguity or contents changed".into());

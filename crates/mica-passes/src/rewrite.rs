@@ -17,8 +17,10 @@ pub mod equiv;
 mod equiv_alias;
 mod equiv_cross;
 mod equiv_indep;
+mod equiv_leaf;
 pub mod latency;
 pub mod lds;
+pub mod leaf;
 pub mod metrics;
 pub mod perf;
 pub mod pressure;
@@ -365,6 +367,9 @@ pub fn optimize_binary_asm(asm_text: &str, target: Target) -> Result<WaitRewrite
 }
 
 fn rewrite(asm_text: &str, target: Target, schedule: bool) -> Result<WaitRewrite, String> {
+    if leaf::applies(asm_text, target) {
+        return leaf::optimize(asm_text, target);
+    }
     let mut items = Vec::new();
     let mut ended = false;
     let mut closed_tail = false;

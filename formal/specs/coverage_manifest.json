@@ -219,6 +219,8 @@
     "crates/mica-passes/src/rewrite/equiv_alias.rs": "verifier",
     "crates/mica-passes/src/rewrite/equiv_cross.rs": "verifier",
     "crates/mica-passes/src/rewrite/equiv_indep.rs": "verifier",
+    "crates/mica-passes/src/rewrite/equiv_leaf.rs": "verifier",
+    "crates/mica-passes/src/rewrite/leaf.rs": "verifier",
     "crates/mica-passes/src/rewrite/repair.rs": "verifier",
     "crates/mica-passes/src/rewrite/waits.rs": "verifier",
     "crates/mica-passes/src/waitcnt.rs": "verifier",
