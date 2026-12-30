@@ -499,8 +499,8 @@ def _mla_inlined_wait_sites(asm):
 
 
 @pytest.mark.parametrize("suffix", ["", "_ps"])
-def test_aiter_mla_shared_indirect_return_stays_blocked(suffix):
-    from mica import audit_asm, optimize_binary, repair_waits, roundtrip_co
+def test_aiter_mla_shared_return_keeps_call_sites_and_memory_order(suffix):
+    from mica import audit_asm, audit_code_object, optimize_binary, repair_waits, roundtrip_co, verify_equivalence
 
     cache, online = _require_aiter_source()
     path = f"hsa/gfx950/mla_v4/mla_a8w8_qh64_qseqlen1_gqaratio64_nm{suffix}.co"
@@ -514,10 +514,31 @@ def test_aiter_mla_shared_indirect_return_stays_blocked(suffix):
     assert any(d["instr_text"].startswith("v_pk_mul_f32") for d in waits)
     assert any(d["instr_text"] == "s_barrier" for d in waits)
     assert sum(d["kind"] == "Hazard" for d in findings) == 190
-    with pytest.raises(ValueError, match="unsupported control flow"):
+    with pytest.raises(ValueError, match="hazard"):
         optimize_binary(image)
-    with pytest.raises(ValueError, match="unsupported control flow"):
-        repair_waits(image, allow_repack=True)
+    with pytest.raises(ValueError, match="repack"):
+        repair_waits(image)
+    fixed = repair_waits(image, allow_repack=True)
+    assert repair_waits(fixed) == fixed
+    optimized = optimize_binary(fixed)
+    assert optimized.after_waits < optimized.before_waits
+    assert verify_equivalence(fixed, optimized.rebuilt)["verified"]
+
+    def boundaries(text):
+        for line in text.splitlines():
+            op = line.partition("//")[0].strip()
+            if ".L" in op or op.startswith(("s_getpc", "s_add_i32 vcc_lo", "s_setpc", "s_endpgm")):
+                yield line
+            elif op.startswith(("ds_", "buffer_", "global_", "flat_", "s_load", "s_barrier")):
+                yield op
+
+    for candidate in (fixed, optimized.rebuilt):
+        rt = roundtrip_co(candidate)
+        assert len(candidate) == len(image)
+        assert image[:rt.offset] + rt.text + image[rt.offset + len(rt.text):] == candidate
+        assert list(boundaries(asm)) == list(boundaries(rt.assembly))
+        assert not _mla_inlined_wait_sites(rt.assembly)
+        assert not [d for k in audit_code_object(candidate) for d in k["findings"] if d["severity"] == "Error"]
 
 
 @pytest.mark.parametrize("target", ["gfx942", "gfx950"])

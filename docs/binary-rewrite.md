@@ -131,6 +131,20 @@ The repaired image must pass a fresh decode and wait and hazard checks.
 Only that image can serve as the baseline for a subsequent rewrite.
 Repair makes no equivalence claim about the original.
 
+For gfx950 kernels that save the return PC in VCC, the rewriter accepts
+one shared leaf of packed multiplies. Every caller must save the PC,
+add eight to its low word and branch into the leaf. Repacking keeps
+all call sites, branch destinations and the return at their byte offsets.
+The audit assumes the low-word addition does not wrap at load time.
+
+The repair strengthens waits before barriers and checks every instruction
+pair that changes order against XML operand directions. It preserves memory
+issue order. A dead carry can fund a shorter M0 increment. At a VCC branch,
+three or five independent LDS reads can fill the corresponding delay after
+the comparison, freeing one word for a drain before it. The subsequent
+optimizer can replace an explicit VM/LGKM wait with a one-state NOP only
+when the next instruction still drains both queues.
+
 ## Independent equivalence verifier
 
 [The verifier](../crates/mica-passes/src/rewrite/equiv.rs) reconstructs the CFG,
@@ -182,13 +196,11 @@ The two renormalization settings of a top-k kernel count as two launches.
 The full-cache check returns 1 if any image is rejected and writes the
 reasons to `results`. The pinned CPU run accepted 37 of 80 originals,
 including the BF16 and FP16 split-dispatch reducers. Of the other 43,
-seven passed after fixed-offset repairs and 34 after repacking. The two
-remaining MLA v4 kernels each have 70 PC-relative call sites and a shared
-indirect return. The wait audit matches each call to its continuation.
-The rewriter still rejects these kernels because it cannot certify changes
-to PC-relative calls. Even replacing every wait and NOP with a full drain
-in a diagnostic listing leaves 149 LDS read dependencies per kernel.
-Each original also has 190 pipeline hazard findings.
+seven passed after fixed-offset repairs and 36 after repacking. The latter
+include both MLA v4 images with 70 calls each. Their 190 pipeline hazard
+findings per image clear after repair. These are static checks. The CPU
+replay test exercises both paths of a smaller packed leaf, and neither
+full MLA image has been validated on a GPU.
 
 `--analyze-barriers` limits the analysis to fixed-offset repairs on inputs
 with barrier diagnostics. Neither option writes a modified binary.
