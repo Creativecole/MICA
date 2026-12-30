@@ -871,6 +871,7 @@ fn packed_leaf_equivalence_requires_a_surviving_drain_and_fixed_pc() {
 #[test]
 fn packed_leaf_order_checks_dependencies_and_memory_order() {
     for pair in [
+        "v_mad_u64_u32 v[2:3], vcc, v0, 0, v[14:15]\ns_mov_b32 m0, vccz",
         "ds_read_b64 v[4:5], v1\nv_cmp_neq_f32 vcc, 1.0, v5",
         "ds_read_b64 v[4:5], v1\nds_read_b64 v[6:7], v1",
         "v_mov_b32 v6, v8\nv_mov_b32 v8, v3",
@@ -893,11 +894,39 @@ fn packed_leaf_m0_compaction_needs_dead_carry_and_local_space() {
     let fixed = repair(&asm).unwrap();
     assert!(fixed.contains("s_addk_i32 m0, 1040\ns_nop 0\nglobal_load_lds"));
     for bad in [
+        asm.replace("s_cmp_eq", "v_mov_b32 v0, src_scc\ns_cmp_eq"),
+        asm.replace("s_cmp_eq", "v_mov_b32 v0, scc\ns_cmp_eq"),
         asm.replace("s_cmp_eq_u32 s8, 1", "s_addc_u32 s8, s8, 1"),
         asm.replace("0x410", "0x8000"),
         asm.replace("global_load", "entry:\nglobal_load"),
         asm.replace("s_cmp_eq", "s_cbranch_scc0 done\ns_cmp_eq"),
     ] {
         assert!(repair(&bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn condition_sources_depend_on_their_entire_register() {
+    use super::{dep, equiv_indep::indep_rw};
+    for (writer, name) in [
+        ("s_mov_b32 vcc_lo, 1", "vccz"),
+        ("s_mov_b32 vcc_hi, 1", "vccz"),
+        ("s_mov_b32 exec_lo, 1", "execz"),
+        ("s_mov_b32 exec_hi, 1", "execz"),
+        ("s_cmp_eq_u32 s0, 1", "scc"),
+    ] {
+        for prefix in ["", "src_"] {
+            let asm = format!("{writer}\ns_mov_b32 s9, {prefix}{name}");
+            let cfg = crate::flow::flow(&asm).unwrap();
+            let a = &cfg.instrs[0];
+            let b = &cfg.instrs[1];
+            assert!(
+                dep::regs_conflict(&dep::full_rw(a), &dep::full_rw(b)),
+                "{asm}"
+            );
+            for t in [Target::Gfx942, Target::Gfx950] {
+                assert!(indep_rw(a, t).conflicts_with(&indep_rw(b, t)), "{asm}");
+            }
+        }
     }
 }

@@ -143,10 +143,10 @@ fn named_spec_bit(op: &ParsedOperand) -> u8 {
     let ParsedOperand::Named(name) = op else {
         return 0;
     };
-    match name.as_str() {
+    match name.strip_prefix("src_").unwrap_or(name) {
         "scc" => IND_SCC,
-        "vcc" | "vcc_lo" | "vcc_hi" => IND_VCC,
-        "exec" | "exec_lo" | "exec_hi" => IND_EXEC,
+        "vcc" | "vcc_lo" | "vcc_hi" | "vccz" => IND_VCC,
+        "exec" | "exec_lo" | "exec_hi" | "execz" => IND_EXEC,
         "m0" => IND_M0,
         _ => 0,
     }

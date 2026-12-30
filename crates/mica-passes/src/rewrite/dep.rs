@@ -28,9 +28,10 @@ fn named_special(op: &ParsedOperand) -> u8 {
         return 0;
     };
     match name.as_str() {
-        "scc" => SPEC_SCC,
-        "vcc" | "vcc_lo" | "vcc_hi" => SPEC_VCC,
-        "exec" | "exec_lo" | "exec_hi" => SPEC_EXEC,
+        "scc" | "src_scc" => SPEC_SCC,
+        // Zero predicates observe both words of the underlying mask.
+        "vcc" | "vcc_lo" | "vcc_hi" | "vccz" | "src_vccz" => SPEC_VCC,
+        "exec" | "exec_lo" | "exec_hi" | "execz" | "src_execz" => SPEC_EXEC,
         "m0" => SPEC_M0,
         _ => 0,
     }

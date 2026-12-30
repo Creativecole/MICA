@@ -1253,6 +1253,55 @@ def test_repack_rejects_unproven_store_address_motion(tmp_path, old, new):
         repair_waits(image, allow_repack=True)
 
 
+def test_packed_leaf_cannot_fill_dma_delay_with_vccz_producer(tmp_path):
+    from mica import repair_waits, verify_equivalence
+    from tests.test_emu_tier_a import _build_co
+
+    # The product has no carry on any lane, so the MAD clears a nonzero VCC.
+    init = """
+    s_load_dwordx2 s[6:7], s[0:1], 0
+    s_load_dwordx2 s[4:5], s[0:1], 8
+    s_mov_b64 vcc, -1
+    v_mov_b32 v14, 0
+    v_mov_b32 v15, 0
+    v_lshlrev_b32 v1, 2, v0
+    v_lshlrev_b32 v6, 4, v0
+    s_waitcnt lgkmcnt(0)
+    """
+    mad = "v_mad_u64_u32 v[2:3], vcc, v0, 0, v[14:15]\n"
+    read = "s_mov_b32 m0, src_vccz\n"
+    store = """
+    s_mov_b32 s9, m0
+    v_mov_b32 v8, s9
+    global_store_dword v1, v8, s[4:5]
+    s_endpgm
+    """
+    pair = [_build_co(tmp_path, "gfx950", init + order + store)
+            for order in (mad + read, read + mad)]
+    for co, expected in zip(pair, (1, 0), strict=True):
+        out = np.full(64, 2, dtype=np.uint32)
+        emulate_co(co, symbol="tier_a_probe", grid=(1, 1, 1), args=(out.copy(), out, 64))
+        np.testing.assert_array_equal(out, expected)
+    with pytest.raises(ValueError, match="dependency edge"):
+        verify_equivalence(*pair)
+
+    leaf = """
+    global_load_lds_dwordx4 v6, s[6:7]
+    s_waitcnt vmcnt(0)
+    s_getpc_b64 vcc
+    s_add_i32 vcc_lo, vcc_lo, 8
+    s_branch .Lsquare
+    s_branch .Ldone
+.Lsquare:
+    v_pk_mul_f32 v[2:3], v[2:3], v[2:3]
+    s_setpc_b64 vcc
+.Ldone:
+    """
+    damaged = _build_co(tmp_path, "gfx950", init + mad + read + leaf + store, lds_bytes=2048)
+    with pytest.raises(ValueError, match="unsafe local swap"):
+        repair_waits(damaged, allow_repack=True)
+
+
 def _packed_leaf_probe(tmp_path, *, tail="s_nop 4", reads=5, value="2.0"):
     from tests.test_emu_tier_a import _build_co
 
