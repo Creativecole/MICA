@@ -16,7 +16,28 @@ const UNSUPPORTED: &str = "unsupported control flow in packed leaf";
 
 /// Select the restricted path. The parser still validates every caller.
 pub fn applies(asm: &str, target: Target) -> bool {
-    target == Target::Gfx950 && asm.contains("s_setpc_b64 vcc")
+    if target != Target::Gfx950 {
+        return false;
+    }
+    let has_return = |text: &str| {
+        parse_asm(text).is_ok_and(|items| {
+            items.iter().any(|item| match item {
+                AsmItem::Instruction(ins) => flow::vcc_pc(ins, "s_setpc_b64"),
+                _ => false,
+            })
+        })
+    };
+    // Only metadata has multi-line parser state. For decoded listings,
+    // avoid parsing thousands of unrelated instructions twice.
+    if asm.contains(".amdgpu_metadata") {
+        return has_return(asm);
+    }
+    asm.lines().any(|line| {
+        line.split_ascii_whitespace()
+            .take(2)
+            .any(|word| word.eq_ignore_ascii_case("s_setpc_b64"))
+            && has_return(line)
+    })
 }
 
 pub(super) struct Listing {
@@ -39,9 +60,9 @@ impl Listing {
         let mut end = false;
         for (i, ins) in cfg.instrs.iter().enumerate() {
             let m = ins.mnemonic.as_str();
-            if ins.text == "s_setpc_b64 vcc" && ret.is_none() {
+            if flow::vcc_pc(ins, "s_setpc_b64") && ret.is_none() {
                 ret = Some(i);
-            } else if ins.text == "s_getpc_b64 vcc" {
+            } else if flow::vcc_pc(ins, "s_getpc_b64") {
                 calls.push(i + 3);
             } else if m.contains("pc_")
                 || m.starts_with("s_call")
@@ -371,7 +392,7 @@ fn schedule(
 /// Repair an audited listing without changing the address of any label,
 /// branch or saved PC. The caller re-encodes and checks the resulting bytes.
 pub fn repair(asm: &str, target: Target, allow_repack: bool) -> Result<String, String> {
-    if !applies(asm, target) {
+    if target != Target::Gfx950 {
         return Err(UNSUPPORTED.into());
     }
     let listing = Listing::parse(asm)?;

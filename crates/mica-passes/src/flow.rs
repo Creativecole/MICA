@@ -175,13 +175,13 @@ pub(crate) fn flow(text: &str) -> Result<Flow, String> {
 /// analysis, which needs the actual instructions between call and return.
 pub(crate) fn wait_flow(text: &str) -> Result<Flow, String> {
     let cfg = flow(text)?;
-    if !text.contains("s_setpc_b64") {
+    if !cfg.instrs.iter().any(|ins| vcc_pc(ins, "s_setpc_b64")) {
         return Ok(cfg);
     }
     let mut resume = vec![false; cfg.instrs.len()];
     let mut stop = vec![false; cfg.instrs.len()];
     for (i, ins) in cfg.instrs.iter().enumerate() {
-        if ins.text != "s_setpc_b64 vcc" {
+        if !vcc_pc(ins, "s_setpc_b64") {
             continue;
         }
         let start = packed_leaf_start(&cfg.instrs, i);
@@ -251,7 +251,7 @@ pub(crate) fn flow_from_instructions(
             encode_instruction(ins, None).map_err(|e| format!("line {}: {e}", ins.line))?;
         }
         if ins.mnemonic == "s_setpc_b64" {
-            if ins.text == "s_setpc_b64 vcc" {
+            if vcc_pc(ins, "s_setpc_b64") {
                 returns.push(i);
             }
             let destinations = pc_targets(&instrs, &labels, i)
@@ -335,6 +335,24 @@ fn connect(instrs: Vec<Instruction>, succs: Edges) -> Flow {
     }
 }
 
+fn unmodified(ins: &ParsedInstruction) -> bool {
+    ins.mods.is_empty() && ins.op_abs | ins.op_neg | ins.op_sext == 0
+}
+
+pub(crate) fn vcc_pc(ins: &ParsedInstruction, mnemonic: &str) -> bool {
+    ins.mnemonic == mnemonic
+        && unmodified(ins)
+        && matches!(ins.operands.as_slice(), [ParsedOperand::Named(dst)] if dst == "vcc")
+}
+
+fn adds_return_offset(ins: &ParsedInstruction) -> bool {
+    use ParsedOperand::{Int, Named};
+    ins.mnemonic == "s_add_i32"
+        && unmodified(ins)
+        && matches!(ins.operands.as_slice(), [Named(dst), Named(src), Int(8)]
+            if dst == "vcc_lo" && src == "vcc_lo")
+}
+
 fn packed_leaf_start(code: &[Instruction], end: usize) -> usize {
     let mut start = end;
     while start > 0 && code[start - 1].mnemonic.starts_with("v_pk_") {
@@ -352,13 +370,16 @@ fn pc_targets(
     use mica_isa::asm::RegFile::S;
     use ParsedOperand::{Int, Reg};
     let set = &code[i];
-    if set.text.trim() == "s_setpc_b64 vcc" {
+    if vcc_pc(set, "s_setpc_b64") {
         let start = packed_leaf_start(code, i);
         if start == 0
             || code[start - 1].mnemonic != "s_branch"
-            || code[start..i]
-                .iter()
-                .any(|s| !s.mnemonic.starts_with("v_pk_") || s.text.contains("vcc"))
+            || code[start..i].iter().any(|s| {
+                !s.mnemonic.starts_with("v_pk_")
+                    || s.operands
+                        .iter()
+                        .any(|op| matches!(op, ParsedOperand::Named(name) if name.contains("vcc")))
+            })
         {
             return None;
         }
@@ -369,8 +390,8 @@ fn pc_targets(
                 if j < 2
                     || j + 1 >= code.len()
                     || s.mnemonic != "s_branch"
-                    || code[j - 2].text.trim() != "s_getpc_b64 vcc"
-                    || code[j - 1].text.trim() != "s_add_i32 vcc_lo, vcc_lo, 8"
+                    || !vcc_pc(&code[j - 2], "s_getpc_b64")
+                    || !adds_return_offset(&code[j - 1])
                     || labels.values().any(|&l| l == j || l == j - 1)
                 {
                     return None;

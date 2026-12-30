@@ -930,3 +930,32 @@ fn condition_sources_depend_on_their_entire_register() {
         }
     }
 }
+
+#[test]
+fn packed_leaf_dispatch_uses_instructions_not_comments_or_spacing() {
+    let t = Target::Gfx950;
+    let ordinary = "// s_setpc_b64 vcc\ns_endpgm";
+    assert!(!super::leaf::applies(ordinary, t));
+    let metadata = ".amdgpu_metadata\ns_setpc_b64 vcc\n.end_amdgpu_metadata\ns_endpgm";
+    assert!(!super::leaf::applies(metadata, t));
+    super::optimize_binary_asm(ordinary, t).unwrap();
+    verify_asm_equivalence(ordinary, ordinary, t).unwrap();
+    let asm = PACKED_CALL
+        .replace("s_setpc_b64 vcc", "s_setpc_b64  vcc // return")
+        .replace("s_getpc_b64 vcc", "s_getpc_b64\tvcc")
+        .replace("vcc_lo, vcc_lo, 8", "vcc_lo,vcc_lo, 0x8");
+    let out = super::optimize_binary_asm(&asm, t).unwrap();
+    assert_eq!(out.stats.waits_merged, 1);
+    verify_asm_equivalence(&asm, &out.assembly, t).unwrap();
+    for invalid in [
+        asm.replace("0x8", "0xc"),
+        asm.replace("s_getpc_b64\tvcc", "s_getpc_b64\t-vcc"),
+        asm.replace("s_setpc_b64  vcc", "s_setpc_b64  vcc, s0"),
+        asm.replace("vcc_lo,vcc_lo", "vcc_lo,vcc_hi"),
+    ] {
+        assert!(
+            super::optimize_binary_asm(&invalid, t).is_err(),
+            "{invalid}"
+        );
+    }
+}
