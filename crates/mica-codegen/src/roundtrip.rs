@@ -8,7 +8,7 @@ use crate::elf::assemble_text_body_for_target;
 use mica_passes::rewrite::perf::{
     CycleStallReport, CycleTimelineReport, PerfConfig, PreparedKernel,
 };
-use mica_passes::rewrite::repair;
+use mica_passes::rewrite::{leaf, repair};
 
 /// A listing is returned only after re-parsing and re-encoding its instructions.
 pub struct VerifiedText {
@@ -340,6 +340,34 @@ fn repack_for_waits(bytes: &[u8], original: &VerifiedText) -> Result<Vec<u8>, St
     Ok(output)
 }
 
+fn repair_leaf(original: &VerifiedText, allow_repack: bool) -> Result<Vec<u8>, String> {
+    let target = original.target;
+    let asm = leaf::repair(&original.assembly, target, allow_repack)?;
+    if asm == original.assembly {
+        return Ok(original.encoded.clone());
+    }
+    let code = reencode_text(&format!("// {}\n.text\n{asm}", target.name()))?;
+    // Inspect the actual encodings. The canonical labels include their byte
+    // offsets and saving a PC also exposes the location of the next word.
+    let anchors = |bytes: &[u8]| {
+        decode_text_section(bytes, target)
+            .map_err(|e| e.to_string())
+            .map(|words| {
+                words
+                    .into_iter()
+                    .filter(|w| {
+                        w.text.contains(".L") || w.text.contains("pc_b64") || w.text == "s_endpgm"
+                    })
+                    .map(|w| (w.offset, w.text))
+                    .collect::<Vec<_>>()
+            })
+    };
+    if code.len() != original.encoded.len() || anchors(&code)? != anchors(&original.encoded)? {
+        return Err("packed leaf repair changed a control-flow address".into());
+    }
+    Ok(code)
+}
+
 /// Strengthen explicit counters or replace one-state NOPs at fixed offsets.
 /// This repairs a rejected baseline and makes no equivalence claim about its original races.
 pub fn repair_waits(image: &[u8]) -> Result<Vec<u8>, String> {
@@ -355,6 +383,11 @@ pub fn repair_waits_with_options(image: &[u8], allow_repack: bool) -> Result<Vec
         let bytes = &image[start..start + slice.len];
         let target = slice.target;
         let original = verify(bytes, target, start)?;
+        if leaf::applies(&original.assembly, target) {
+            let code = repair_leaf(&original, allow_repack)?;
+            result[start..start + slice.len].copy_from_slice(&code);
+            continue;
+        }
         let mut reference = None;
         let plan = match repair::plan(&original.assembly, target) {
             Ok(plan) => plan,

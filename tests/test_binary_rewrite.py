@@ -1251,3 +1251,63 @@ def test_repack_rejects_unproven_store_address_motion(tmp_path, old, new):
     image = _store_loop_image(tmp_path, _STORE_LOOP.replace(old, new, 1))
     with pytest.raises(ValueError, match="insufficient wait slots"):
         repair_waits(image, allow_repack=True)
+
+
+def _packed_leaf_probe(tmp_path, *, tail="s_nop 4", reads=5, value="2.0"):
+    from tests.test_emu_tier_a import _build_co
+
+    fillers = "\n".join(f"ds_read_b64 v[{k}:{k+1}], v1" for k in range(6, 6+2*reads, 2))
+    return _build_co(tmp_path, "gfx950", f"""
+    s_load_dwordx2 s[4:5], s[0:1], 8
+    v_lshlrev_b32 v1, 3, v0
+    v_mov_b32 v2, {value}
+    v_mov_b32 v3, 1.0
+    ds_write_b64 v1, v[2:3]
+    s_waitcnt vmcnt(0)
+    s_waitcnt lgkmcnt(0)
+    s_barrier
+    ds_read_b32 v4, v1
+    {fillers}
+    v_cmp_neq_f32 vcc, 1.0, v4
+    {tail}
+    s_cbranch_vccz .Lstore
+    s_getpc_b64 vcc
+    s_add_i32 vcc_lo, vcc_lo, 8
+    s_branch .Lsquare
+    s_branch .Lstore
+.Lsquare:
+    v_pk_mul_f32 v[2:3], v[2:3], v[2:3]
+    s_setpc_b64 vcc
+.Lstore:
+    s_waitcnt lgkmcnt(0)
+    v_lshrrev_b32 v1, 1, v1
+    global_store_dword v1, v2, s[4:5]
+    s_endpgm
+    """, lds_bytes=512)
+
+
+@pytest.mark.parametrize("value", ["1.0", "2.0"])
+def test_packed_leaf_repair_replays_both_return_paths(tmp_path, value):
+    from mica import optimize_binary, repair_waits, verify_equivalence
+
+    image = _packed_leaf_probe(tmp_path, value=value)
+    fixed = repair_waits(image, allow_repack=True)
+    candidate = optimize_binary(fixed).rebuilt
+    assert candidate != fixed and verify_equivalence(fixed, candidate)["verified"]
+    for co in (fixed, candidate):
+        out = np.zeros(64, dtype=np.float32)
+        emulate_co(co, symbol="tier_a_probe", grid=(1, 1, 1), args=(out.copy(), out, 64),
+                   check_async=True, async_schedules=3, async_seed=7)
+        np.testing.assert_array_equal(out, float(value)**2)
+    changed = _packed_leaf_probe(tmp_path, value="4.0")
+    with pytest.raises(ValueError):
+        verify_equivalence(fixed, repair_waits(changed, allow_repack=True))
+
+
+@pytest.mark.parametrize("kwargs", [{"tail": "s_nop 3"}, {"reads": 4}])
+def test_packed_leaf_refuses_unfunded_branch_delay(tmp_path, kwargs):
+    from mica import repair_waits
+
+    image = _packed_leaf_probe(tmp_path, **kwargs)
+    with pytest.raises(ValueError, match="independent LDS work"):
+        repair_waits(image, allow_repack=True)
