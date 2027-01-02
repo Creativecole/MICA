@@ -782,18 +782,71 @@ fn review_fixes_waitcnt_flat_store_sendmsg_and_hazards() {
         "s_barrier must not clear in-flight MFMA pipeline hazard"
     );
 
-    // 6. VALU write AGPR -> non-MFMA AGPR consumer, VALU write VCC -> VMEM, back-to-back s_setreg.
+    // 6. CDNA2+ unified VGPR/AGPR: v_accvgpr_write -> v_accvgpr_read needs 0 wait states (MFMA still needs 2).
+    // s_setreg MODE(fp_round) -> VALU needs 0 wait states; same-hwreg s_setreg/s_getreg & MODE.vskip -> VALU need 2.
     let agpr_read = "v_accvgpr_write_b32 a0, v0\nv_accvgpr_read_b32 v1, a0\ns_endpgm\n";
-    assert!(audit_asm_hazards_for_target(agpr_read, Target::Gfx942)
-        .iter()
-        .any(|d| d.message.contains("VALU_WRITE_AGPR_TO_USE")));
+    assert!(
+        audit_asm_hazards_for_target(agpr_read, Target::Gfx942).is_empty(),
+        "v_accvgpr_write -> v_accvgpr_read needs 0 wait states on CDNA2+"
+    );
     let setreg_pair =
         "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 2), 0\ns_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 2), 1\ns_endpgm\n";
     assert!(audit_asm_hazards_for_target(setreg_pair, Target::Gfx942)
         .iter()
         .any(|d| d.message.contains("SETREG_TO_USE")));
+    let setreg_mode_valu =
+        "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 2), 0\nv_fma_f32 v0, v1, v2, v3\ns_endpgm\n";
+    assert!(
+        audit_asm_hazards_for_target(setreg_mode_valu, Target::Gfx942).is_empty(),
+        "s_setreg MODE fp_round -> VALU needs 0 wait states on CDNA3/4"
+    );
+    let setreg_diff =
+        "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 2), 0\ns_getreg_b32 s4, hwreg(HW_REG_STATUS, 0, 2)\ns_endpgm\n";
+    assert!(audit_asm_hazards_for_target(setreg_diff, Target::Gfx942).is_empty());
+    let setreg_vskip =
+        "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 20, 1), 1\nv_add_f32 v0, v1, v2\ns_endpgm\n";
+    assert!(audit_asm_hazards_for_target(setreg_vskip, Target::Gfx942)
+        .iter()
+        .any(|d| d.message.contains("SETREG_TO_USE")));
+    let setvskip_pred = "s_setvskip s20, 0\ns_setvskip 0, 0\ns_setvskip s20, 0\ns_endpgm\n";
+    assert!(
+        audit_asm_hazards_for_target(setvskip_pred, Target::Gfx942).is_empty(),
+        "dedicated s_setvskip predication needs 0 wait states"
+    );
 
-    // 7. checks.rs paired() accepts s_mul_hi_u32 preceding s_mul_i32.
+    // 7. CDNA3/4 VALU transcendental forwarding, wide-store WAR, and v_cmpx EXEC hazards.
+    let trans_bad = "v_rcp_f32 v1, v0\nv_mul_f32 v2, v1, v0\ns_endpgm\n";
+    assert!(audit_asm_hazards_for_target(trans_bad, Target::Gfx942)
+        .iter()
+        .any(|d| d.message.contains("VALU_TRANS_TO_VALU")));
+    let trans_ok = "v_rcp_f32 v1, v0\ns_mov_b32 s4, 1\nv_mul_f32 v2, v1, v0\ns_endpgm\n";
+    assert!(audit_asm_hazards_for_target(trans_ok, Target::Gfx942).is_empty());
+    let trans_to_trans = "v_rcp_f32 v1, v0\nv_rsq_f32 v2, v1\ns_endpgm\n";
+    assert!(audit_asm_hazards_for_target(trans_to_trans, Target::Gfx942).is_empty());
+    let wide_imm_war =
+        "buffer_store_dwordx4 v[4:7], v0, s[0:3], 0 offen\nv_mov_b32 v4, 0\ns_endpgm\n";
+    assert!(audit_asm_hazards_for_target(wide_imm_war, Target::Gfx942)
+        .iter()
+        .any(|d| d.message.contains("VMEM_WIDE_STORE_WAR") && d.message.contains("2 more wait")));
+    let wide_sgpr_ok =
+        "buffer_store_dwordx4 v[4:7], v0, s[0:3], s4 offen\nv_mov_b32 v4, 0\ns_endpgm\n";
+    assert!(audit_asm_hazards_for_target(wide_sgpr_ok, Target::Gfx942).is_empty());
+    let global_wide_war = "global_store_dwordx4 v[0:1], v[4:7], off\nv_mov_b32 v6, 0\ns_endpgm\n";
+    assert!(
+        audit_asm_hazards_for_target(global_wide_war, Target::Gfx950)
+            .iter()
+            .any(|d| d.message.contains("VMEM_WIDE_STORE_WAR"))
+    );
+    let cmpx_lane = "v_cmpx_eq_u32 vcc, v0, v1\nv_readlane_b32 s4, v2, 0\ns_endpgm\n";
+    assert!(audit_asm_hazards_for_target(cmpx_lane, Target::Gfx942)
+        .iter()
+        .any(|d| d.message.contains("VALU_WRITE_EXEC_TO_LANE")));
+    let cmpx_exec = "v_cmpx_eq_u32 vcc, v0, v1\nv_add_u32 v2, exec_lo, v0\ns_endpgm\n";
+    assert!(audit_asm_hazards_for_target(cmpx_exec, Target::Gfx942)
+        .iter()
+        .any(|d| d.message.contains("VALU_WRITE_EXEC_TO_VALU")));
+
+    // 8. checks.rs paired() accepts s_mul_hi_u32 preceding s_mul_i32.
     let hi_before_lo = r#"
         s_mul_hi_u32 s62, s5, s72
         s_mul_i32 s61, s5, s72

@@ -586,6 +586,7 @@ fn classify_xml_mnemonic(norm: &str, has_lds_mod: bool) -> &'static OpSpec {
     static FALLBACK_SCRATCH_STORE: OpSpec =
         base_op("<scratch_store>", OpClass::ScratchStore, WaitQueue::Vmcnt);
     static FALLBACK_SMEM: OpSpec = base_op("<smem>", OpClass::Smem, WaitQueue::Lgkmcnt);
+    static FALLBACK_MFMA_2: OpSpec = mfma("<mfma_2p>", 2, 5, 5, 3, false);
     static FALLBACK_MFMA_4: OpSpec = mfma("<mfma_4p>", 4, 7, 7, 5, false);
     static FALLBACK_MFMA_8: OpSpec = mfma("<mfma_8p>", 8, 11, 11, 9, false);
     static FALLBACK_MFMA_4_950: OpSpec = mfma("<mfma_4p_950>", 4, 7, 7, 5, true);
@@ -669,11 +670,15 @@ fn classify_xml_mnemonic(norm: &str, has_lds_mod: bool) -> &'static OpSpec {
         return &FALLBACK_SMEM;
     }
     if norm.starts_with("v_mfma_") || norm.starts_with("v_smfmac_") {
+        let is_2pass = norm.contains("_4x4x4_16b_") || norm.contains("_4x4x1_16b_");
         let is_16pass = norm.contains("_32x32x1_2b_")
             || norm.contains("_32x32x4_2b_")
             || norm.contains("_32x32x2_f32")
             || norm.contains("_32x32x1_f32");
         let is_8pass = !is_16pass && norm.contains("_32x32x");
+        if is_2pass {
+            return &FALLBACK_MFMA_2;
+        }
         return match (is_16pass, is_8pass, is_950_only) {
             (true, _, true) => &FALLBACK_MFMA_16_950,
             (true, _, false) => &FALLBACK_MFMA_16,
@@ -774,6 +779,10 @@ mod tests {
         let sgemm = lookup_op("v_mfma_f32_16x16x4_f32", false).unwrap();
         assert_eq!(sgemm.matrix_waits(Target::Gfx942), (5, 4, 2));
         assert_eq!(sgemm.matrix_waits(Target::Gfx950), (5, 4, 2));
+        let m2 = lookup_op("v_mfma_f32_4x4x4_16b_bf16", false).unwrap();
+        assert_eq!(m2.mfma_passes, 2);
+        assert_eq!(m2.matrix_waits(Target::Gfx942), (5, 5, 3));
+        assert_eq!(m2.matrix_waits(Target::Gfx950), (5, 5, 3));
     }
 
     #[test]

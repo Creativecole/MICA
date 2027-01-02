@@ -2,12 +2,13 @@
 //!
 //! Covers:
 //! 1. `SALU write M0 -> VMEM-to-LDS DMA / DS`: requires 1 wait state (`s_nop 0`).
-//! 2. `s_setreg_* -> VALU / MFMA / s_getreg_* / s_setreg_*`: requires 2 wait states (`s_nop 1`).
-//! 3. `VALU write VGPR -> *_dpp / MFMA` (2 states) or `readlane / readfirstlane` (1 state).
-//! 4. `VALU write AGPR -> any AGPR consumer`: requires 2 wait states (`s_nop 1`).
+//! 2. `s_setreg_* -> s_getreg_* / s_setreg_*` (same hwreg) or `MODE.vskip -> VALU/MFMA`: requires 2 wait states (`s_nop 1`).
+//! 3. `VALU write VGPR -> *_dpp / MFMA` (2 states), `readlane / readfirstlane` (1 state), or transcendental VALU -> non-trans VALU (1 state).
+//! 4. `VALU write AGPR -> MFMA`: requires 2 wait states (`s_nop 1`); non-MFMA AGPR consumers need 0 on CDNA 2+.
 //! 5. `VALU write SGPR/VCC -> VMEM/Scratch` (5 states) or `readlane/writelane` lane-select (4 states).
-//! 6. `VALU write VCC/EXEC -> VALU read VCCZ/EXECZ` / `EXEC -> DPP` (5 states) / `EXEC -> permlane/readfirstlane` (4 states).
-//! 7. `MFMA write VGPR/AGPR -> dependent VALU/DS/VMEM or MFMA`: requires target MFMA pass wait states.
+//! 6. `VALU write VCC/EXEC -> VALU read VCCZ/EXECZ` / `EXEC -> DPP` (5 states) / `EXEC -> lane ops` (4 states) / `EXEC -> VALU read EXEC` (2 states).
+//! 7. Wide VMEM store (`dwordx3/x4`, non-SGPR `soffset` on `buffer_store`) -> VALU/MFMA overwrite of `vdata` (2 states).
+//! 8. `MFMA write VGPR/AGPR -> dependent VALU/DS/VMEM or MFMA`: requires target MFMA pass wait states.
 //!
 //! Insertion never reorders instructions; it inserts minimal `s_nop N` padding only where needed.
 
@@ -15,7 +16,10 @@ mod incremental;
 mod mask;
 pub use incremental::DynamicHazards;
 pub(crate) use incremental::HazardModel;
-use mask::RegMask;
+use mask::{
+    asm_hwreg_info, asm_wide_store_vdata, ir_hwreg_info, ir_wide_store_vdata, is_setreg_mnemonic,
+    is_valu_trans_mnemonic, RegMask,
+};
 
 use mica_ir::{Diag, DiagKind, Instr, Operand, Program, RegFile, Severity, Snapshot};
 use mica_isa::{
@@ -40,12 +44,14 @@ pub(super) struct ProducerEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ProducerKind {
     SaluM0,
-    SetReg,
+    SetReg(Option<u8>, bool),
     ValuVgpr,
+    ValuTrans,
     ValuAgpr,
     ValuSgpr,
     ValuVcc,
     ValuExec,
+    WideStoreData,
     Mfma(OpSpec, u8),
 }
 
@@ -158,12 +164,16 @@ fn ir_needs(snap: &Snapshot, insert: bool) -> Vec<(usize, u32, &'static str, Str
             }
             let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
             let mut events = Vec::new();
+            let hwreg = ir_hwreg_info(ins);
+            let wide_data = ir_wide_store_vdata(ins, add_ir_op);
             record_producer(
                 &mut events,
                 ins.source_line.map(|v| v as usize),
                 &ins.mnemonic,
                 spec,
                 &ir_reg_sets(ins, spec).1,
+                &wide_data,
+                hwreg,
                 ins.render(&prog.values).trim(),
             );
             let (step, mfma_passes) = instruction_wait_states(ins, spec);
@@ -184,6 +194,7 @@ fn ir_needs(snap: &Snapshot, insert: bool) -> Vec<(usize, u32, &'static str, Str
         let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
         let (reads, writes, ab, c) = ir_reg_sets(ins, spec);
         let lane_sel = ir_lane_select_mask(ins);
+        let cons_hwreg = ir_hwreg_info(ins).0;
         if let Some((need, rule, prod)) = check_consumer_need(
             &history(&mut seen, &sites, |at| &snap.preds[at], &snap.reachable, i),
             &ins.mnemonic,
@@ -194,6 +205,7 @@ fn ir_needs(snap: &Snapshot, insert: bool) -> Vec<(usize, u32, &'static str, Str
             &lane_sel,
             &ab,
             &c,
+            cons_hwreg,
         ) {
             if insert {
                 sites[i].padding = need;
@@ -324,12 +336,16 @@ pub(crate) fn pipeline_hazards(
         .map(|ins| {
             let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
             let mut events = Vec::new();
+            let hwreg = asm_hwreg_info(ins);
+            let wide_data = asm_wide_store_vdata(ins, add_asm_op);
             record_producer(
                 &mut events,
                 Some(ins.line),
                 &ins.mnemonic,
                 spec,
                 &asm_reg_sets(ins, spec).1,
+                &wide_data,
+                hwreg,
                 &ins.text,
             );
             let (step, mfma_passes) = asm_wait_states(ins, spec);
@@ -359,6 +375,7 @@ pub(crate) fn pipeline_hazards(
             let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
             let (reads, writes, is_mfma_ab, is_mfma_c) = asm_reg_sets(ins, spec);
             let lane_sel = asm_lane_select_mask(ins);
+            let cons_hwreg = asm_hwreg_info(ins).0;
             check_consumer_need(
                 &history,
                 &ins.mnemonic,
@@ -369,6 +386,7 @@ pub(crate) fn pipeline_hazards(
                 &lane_sel,
                 &is_mfma_ab,
                 &is_mfma_c,
+                cons_hwreg,
             )
             .map(|(need, rule, producer)| (instr_idx, need, rule, producer))
         })
@@ -409,6 +427,7 @@ pub(super) fn producer_deficits(
     lane_sel: &RegMask,
     mfma_ab: &RegMask,
     mfma_c: &RegMask,
+    cons_hwreg: Option<u8>,
 ) -> Option<(u32, &'static str)> {
     let check = |need: u32, rule: &'static str| -> Option<(u32, &'static str)> {
         (need > states_elapsed).then(|| (need - states_elapsed, rule))
@@ -420,10 +439,11 @@ pub(super) fn producer_deficits(
                 return check(1, "SALU_WRITE_M0_TO_LDS_DMA");
             }
         }
-        ProducerKind::SetReg => {
-            if spec.is_some_and(|s| matches!(s.class, OpClass::Valu | OpClass::Mfma))
-                || norm.starts_with("s_getreg_")
-                || is_setreg_mnemonic(mnemonic)
+        ProducerKind::SetReg(prod_id, writes_vskip) => {
+            let same_reg = prod_id.is_none() || cons_hwreg.is_none() || prod_id == cons_hwreg;
+            if ((norm.starts_with("s_getreg_") || is_setreg_mnemonic(mnemonic)) && same_reg)
+                || (writes_vskip
+                    && spec.is_some_and(|s| matches!(s.class, OpClass::Valu | OpClass::Mfma)))
             {
                 return check(2, "SETREG_TO_USE");
             }
@@ -450,14 +470,24 @@ pub(super) fn producer_deficits(
             }
             return worst;
         }
+        ProducerKind::ValuTrans => {
+            if spec.is_some_and(|s| s.class == OpClass::Valu)
+                && !is_valu_trans_mnemonic(mnemonic)
+                && reads.intersects_v(written)
+            {
+                return check(1, "VALU_TRANS_TO_VALU");
+            }
+        }
         ProducerKind::ValuAgpr => {
-            if reads.intersects_a(written) {
-                let rule = if spec.is_some_and(|s| s.is_mfma()) {
-                    "VALU_WRITE_AGPR_TO_MFMA"
-                } else {
-                    "VALU_WRITE_AGPR_TO_USE"
-                };
-                return check(2, rule);
+            if spec.is_some_and(|s| s.is_mfma()) && reads.intersects_a(written) {
+                return check(2, "VALU_WRITE_AGPR_TO_MFMA");
+            }
+        }
+        ProducerKind::WideStoreData => {
+            if spec.is_some_and(|s| matches!(s.class, OpClass::Valu | OpClass::Mfma))
+                && (writes.intersects_v(written) || writes.intersects_a(written))
+            {
+                return check(2, "VMEM_WIDE_STORE_WAR");
             }
         }
         ProducerKind::ValuSgpr => {
@@ -529,8 +559,16 @@ pub(super) fn producer_deficits(
             if is_dpp_mnemonic(mnemonic) {
                 upd(check(5, "VALU_WRITE_EXEC_TO_DPP"));
             }
-            if norm.starts_with("v_permlane") || norm == "v_readfirstlane_b32" {
+            if norm.starts_with("v_permlane")
+                || matches!(
+                    norm,
+                    "v_readfirstlane_b32" | "v_readlane_b32" | "v_writelane_b32"
+                )
+            {
                 upd(check(4, "VALU_WRITE_EXEC_TO_LANE"));
+            }
+            if spec.is_some_and(|s| s.class == OpClass::Valu) && reads.has_special(RegMask::EXEC) {
+                upd(check(2, "VALU_WRITE_EXEC_TO_VALU"));
             }
             return worst;
         }
@@ -552,7 +590,11 @@ pub(super) fn producer_deficits(
                 let same_c_chain = cspec.mfma_passes == matrix.mfma_passes
                     && cons_accum == prod_accum
                     && mfma_c == written;
-                if !same_c_chain && mfma_c.intersects(written) {
+                if same_c_chain {
+                    if matrix.mfma_passes == 2 {
+                        upd(check(2, "MFMA_RAW_TO_MFMA_C"));
+                    }
+                } else if mfma_c.intersects(written) {
                     upd(check(c, "MFMA_RAW_TO_MFMA_C"));
                 }
                 if writes.intersects(written)
@@ -587,6 +629,7 @@ pub(super) fn check_consumer_need(
     lane_sel: &RegMask,
     mfma_ab: &RegMask,
     mfma_c: &RegMask,
+    cons_hwreg: Option<u8>,
 ) -> Option<(u32, &'static str, String)> {
     let mut worst: Option<(u32, &'static str, String)> = None;
     for prod in history {
@@ -602,6 +645,7 @@ pub(super) fn check_consumer_need(
             lane_sel,
             mfma_ab,
             mfma_c,
+            cons_hwreg,
         ) {
             if worst.as_ref().is_none_or(|(w, _, _)| deficit > *w) {
                 let loc = match prod.producer_line {
@@ -661,10 +705,8 @@ pub(super) fn asm_wait_states(ins: &ParsedInstruction, spec: Option<&OpSpec>) ->
     (1, 0)
 }
 
-fn is_setreg_mnemonic(mnem: &str) -> bool {
-    mnem.trim()
-        .get(..9)
-        .is_some_and(|p| p.eq_ignore_ascii_case("s_setreg_"))
+pub(super) fn asm_wide_store_mask(ins: &ParsedInstruction) -> RegMask {
+    asm_wide_store_vdata(ins, add_asm_op)
 }
 
 fn ir_lane_select_mask(ins: &Instr) -> RegMask {
@@ -693,18 +735,25 @@ pub(super) fn asm_lane_select_mask(ins: &ParsedInstruction) -> RegMask {
     m
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn record_producer(
     history: &mut Vec<ProducerEvent>,
     line: Option<usize>,
     mnemonic: &str,
     spec: Option<&OpSpec>,
     writes: &RegMask,
+    wide_data: &RegMask,
+    hwreg: (Option<u8>, bool),
     text: &str,
 ) {
-    visit_producers(mnemonic, spec, writes, |kind| {
+    visit_producers(mnemonic, spec, writes, wide_data, hwreg, |kind| {
         history.push(ProducerEvent {
             kind,
-            written: *writes,
+            written: if matches!(kind, ProducerKind::WideStoreData) {
+                *wide_data
+            } else {
+                *writes
+            },
             states_elapsed: 0,
             producer_text: text.to_owned(),
             producer_line: line,
@@ -712,15 +761,20 @@ pub(super) fn record_producer(
     });
 }
 
-fn visit_producers(
+pub(super) fn visit_producers(
     mnemonic: &str,
     spec: Option<&OpSpec>,
     writes: &RegMask,
+    wide_data: &RegMask,
+    hwreg: (Option<u8>, bool),
     mut push: impl FnMut(ProducerKind),
 ) {
     let Some(s) = spec else { return };
     if is_setreg_mnemonic(mnemonic) {
-        push(ProducerKind::SetReg);
+        push(ProducerKind::SetReg(hwreg.0, hwreg.1));
+    }
+    if wide_data.has_any_v() || wide_data.has_any_a() {
+        push(ProducerKind::WideStoreData);
     }
     match s.class {
         OpClass::Salu if writes.has_special(RegMask::M0) => push(ProducerKind::SaluM0),
@@ -733,7 +787,10 @@ fn visit_producers(
                 push(ProducerKind::ValuExec)
             }
             if writes.has_any_v() {
-                push(ProducerKind::ValuVgpr)
+                push(ProducerKind::ValuVgpr);
+                if is_valu_trans_mnemonic(mnemonic) {
+                    push(ProducerKind::ValuTrans);
+                }
             }
             if writes.has_any_a() {
                 push(ProducerKind::ValuAgpr)

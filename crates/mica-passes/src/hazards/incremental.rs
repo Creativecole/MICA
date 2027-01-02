@@ -3,9 +3,9 @@
 use mica_isa::{asm::ParsedInstruction, lookup_op, OpSpec, Target};
 
 use super::{
-    asm_lane_select_mask, asm_reg_sets, asm_wait_states, check_consumer_need, producer_deficits,
-    record_producer, step_backward_node, visit_producers, ProducerEvent, ProducerKind, RegMask,
-    MAX_HAZARD_WINDOW, NO_MFMA_GAP,
+    asm_hwreg_info, asm_lane_select_mask, asm_reg_sets, asm_wait_states, asm_wide_store_mask,
+    check_consumer_need, producer_deficits, record_producer, step_backward_node, visit_producers,
+    ProducerEvent, ProducerKind, RegMask, MAX_HAZARD_WINDOW, NO_MFMA_GAP,
 };
 
 /// Zero-allocation incremental wait-state hazard model for local rewrite checks.
@@ -16,7 +16,7 @@ pub(crate) struct HazardModel<'a> {
     producers: Vec<ProducerKind>,
     steps: Vec<u32>,
     mfma_passes: Vec<u32>,
-    consumers: Vec<(RegMask, RegMask, RegMask, RegMask, RegMask)>,
+    consumers: Vec<(RegMask, RegMask, RegMask, RegMask, RegMask, Option<u8>)>,
     specs: Vec<Option<&'static OpSpec>>,
     mnemonics: Vec<&'a str>,
     fwd_dist: Vec<u32>,
@@ -44,15 +44,22 @@ impl<'a> HazardModel<'a> {
         let mut mnemonics = Vec::with_capacity(n);
         for ins in &flow.instrs {
             let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
-            let (reads, writes, ab, c) = asm_reg_sets(ins, spec);
+            let (reads, writes, mut ab, c) = asm_reg_sets(ins, spec);
             let lane_sel = asm_lane_select_mask(ins);
+            let hwreg = asm_hwreg_info(ins);
+            let wide_data = asm_wide_store_mask(ins);
             let start = producers.len();
-            visit_producers(&ins.mnemonic, spec, &writes, |kind| producers.push(kind));
+            visit_producers(&ins.mnemonic, spec, &writes, &wide_data, hwreg, |kind| {
+                producers.push(kind)
+            });
+            if wide_data.has_any_v() || wide_data.has_any_a() {
+                ab = wide_data;
+            }
             events.push(start..producers.len());
             let (step, mpasses) = asm_wait_states(ins, spec);
             steps.push(step);
             mfma_passes.push(mpasses);
-            consumers.push((reads, writes, lane_sel, ab, c));
+            consumers.push((reads, writes, lane_sel, ab, c, hwreg.0));
             specs.push(spec);
             mnemonics.push(ins.mnemonic.as_str());
         }
@@ -199,14 +206,29 @@ impl<'a> HazardModel<'a> {
         if self.mnemonics[consumer] == "s_nop" {
             return true;
         }
-        let (reads, writes, lane_sel, ab, c) = &self.consumers[consumer];
+        let (reads, writes, lane_sel, ab, c, cons_hwreg) = &self.consumers[consumer];
         let mnemonic = self.mnemonics[consumer];
         let spec = self.specs[consumer];
         let clean = |p: usize, age| {
-            let written = &self.consumers[p].1;
             self.producers[self.events[p].clone()].iter().all(|kind| {
+                let written = if matches!(*kind, ProducerKind::WideStoreData) {
+                    &self.consumers[p].3
+                } else {
+                    &self.consumers[p].1
+                };
                 producer_deficits(
-                    *kind, written, age, mnemonic, spec, target, reads, writes, lane_sel, ab, c,
+                    *kind,
+                    written,
+                    age,
+                    mnemonic,
+                    spec,
+                    target,
+                    reads,
+                    writes,
+                    lane_sel,
+                    ab,
+                    c,
+                    *cons_hwreg,
                 )
                 .is_none()
             })
@@ -297,6 +319,8 @@ impl DynamicHazards {
         let spec = lookup_op(&ins.mnemonic, ins.has_lds_mod());
         let (reads, writes, ab, c) = asm_reg_sets(ins, spec);
         let lane_sel = asm_lane_select_mask(ins);
+        let hwreg = asm_hwreg_info(ins);
+        let wide_data = asm_wide_store_mask(ins);
         let hazard = check_consumer_need(
             &self.events,
             &ins.mnemonic,
@@ -307,6 +331,7 @@ impl DynamicHazards {
             &lane_sel,
             &ab,
             &c,
+            hwreg.0,
         );
         let (step, mfma_passes) = asm_wait_states(ins, spec);
         let xdl_stall = if mfma_passes > 0 {
@@ -330,6 +355,8 @@ impl DynamicHazards {
             &ins.mnemonic,
             spec,
             &writes,
+            &wide_data,
+            hwreg,
             &ins.text,
         );
         hazard.map(|(n, rule, _)| (rule, n))

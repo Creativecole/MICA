@@ -498,13 +498,13 @@ fn parse_instruction(
     let mut op_sext = 0u8;
 
     if !rest.is_empty() {
-        // op_sel lists contain commas that do not separate operands.
+        // op_sel lists and hwreg(...)/sendmsg(...) contain commas that do not separate operands.
         let mut depth = 0usize;
         let comma_groups: Vec<&str> = rest
             .split(|c| {
                 match c {
-                    '[' => depth += 1,
-                    ']' => depth = depth.saturating_sub(1),
+                    '[' | '(' => depth += 1,
+                    ']' | ')' => depth = depth.saturating_sub(1),
                     _ => {}
                 }
                 c == ',' && depth == 0
