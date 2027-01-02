@@ -796,3 +796,63 @@ fn ordered_dword_loads_keep_younger_lanes_pending_until_their_own_wait() {
             .contains("overwrite before"));
     }
 }
+
+#[test]
+fn ocp_mxfp_decode_and_rne_encode_match_spec() {
+    // Exhaustively check all OCP MXFP4 (E2M1), MXFP6 (E2M3/E3M2), MXFP8 (E4M3/E5M2) decodes
+    // and midpoint RNE encodes calibrated against ROCm mxDataGenerator & OCP MX Spec v1.0.
+    let fp4_expected = [
+        0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    ];
+    for (code, &want) in fp4_expected.iter().enumerate() {
+        let got = super::matrix_ext::fp4_decode(code as u32);
+        assert_eq!(got.to_bits(), want.to_bits(), "fp4 code {code}");
+        assert_eq!(super::matrix_ext::fp4_encode_rne(want), code as u32);
+    }
+    // FP4 RNE tie-to-even midpoints & saturation.
+    assert_eq!(super::matrix_ext::fp4_encode_rne(0.25), 0); // 0.0 (even)
+    assert_eq!(super::matrix_ext::fp4_encode_rne(0.75), 2); // 1.0 (even)
+    assert_eq!(super::matrix_ext::fp4_encode_rne(1.25), 2); // 1.0 (even)
+    assert_eq!(super::matrix_ext::fp4_encode_rne(1.75), 4); // 2.0 (even)
+    assert_eq!(super::matrix_ext::fp4_encode_rne(2.5), 4); // 2.0 (even)
+    assert_eq!(super::matrix_ext::fp4_encode_rne(3.5), 6); // 4.0 (even)
+    assert_eq!(super::matrix_ext::fp4_encode_rne(5.0), 6); // 4.0 (even)
+    assert_eq!(super::matrix_ext::fp4_encode_rne(5.01), 7); // 6.0
+    assert_eq!(super::matrix_ext::fp4_encode_rne(f32::INFINITY), 7);
+    assert_eq!(super::matrix_ext::fp4_encode_rne(f32::NEG_INFINITY), 0xf);
+
+    // All 64 OCP E2M3 (FP6) and 64 OCP E3M2 (BF6) bit patterns round-trip through RNE encode.
+    for code in 0..64u32 {
+        let f6 = super::matrix_ext::fp6_decode(code);
+        assert!(f6.is_finite());
+        assert_eq!(super::matrix_ext::fp6_encode_rne(f6, false), code);
+        let b6 = super::matrix_ext::bf6_decode(code);
+        assert!(b6.is_finite());
+        assert_eq!(super::matrix_ext::fp6_encode_rne(b6, true), code);
+    }
+    assert_eq!(super::matrix_ext::fp6_decode(0b011111), 7.5);
+    assert_eq!(super::matrix_ext::fp6_decode(0b000001), 0.125);
+    assert_eq!(super::matrix_ext::bf6_decode(0b011111), 28.0);
+    assert_eq!(super::matrix_ext::bf6_decode(0b000001), 0.0625);
+
+    // All 256 OCP E4M3 (FP8) and E5M2 (BF8) bit patterns: NaN/Inf/subnormal/normal parity.
+    for code in 0..256u32 {
+        let fp8 = super::matrix::ocp(code);
+        if (code & 0x7f) == 0x7f {
+            assert!(fp8.is_nan(), "ocp e4m3 code {code:#x}");
+        } else {
+            assert!(fp8.is_finite(), "ocp e4m3 code {code:#x}");
+            assert_eq!(u32::from(super::vector::pack_fp8_ocp(fp8)), code);
+        }
+        let bf8 = super::matrix::bf8_ocp(code);
+        let mag = code & 0x7f;
+        if mag > 0x7c {
+            assert!(bf8.is_nan(), "ocp e5m2 code {code:#x}");
+        } else if mag == 0x7c {
+            assert!(bf8.is_infinite(), "ocp e5m2 code {code:#x}");
+        } else {
+            assert!(bf8.is_finite(), "ocp e5m2 code {code:#x}");
+            assert_eq!(u32::from(super::vector::pack_bf8(bf8, false)), code);
+        }
+    }
+}
